@@ -1,0 +1,13 @@
+{
+  "input": {
+    "tx_hex": "0100000001eccf7e3034189b851985d871f91384b8ee357cd47c3024736e5676eb2debb3f2010000001976a914010966776006953d5567439e5e39f86a0d273bee88acffffffff01605af405000000001976a914097072524438d003d23a2f23edb65aae1bb3e46988ac00000000",
+    "index": 0,
+    "wif": "5Hv67y5PVoY3CfjteM8pmWDHuTuknJ9eHpMv7eLVEHhnBMqnQCp",
+    "sighash_type": 1
+  },
+  "expected": {
+    "signature_hex": "3045022100acc14eecd29e249d62609260ea2a4c86da2c56db88311f2906cbdb36140b9f2d02207868da89e05598cfff89325195468e45bce14ef1a01d880367f9e265c157174e01"
+  },
+  "coinbin_fn": "coinjs.transaction().transactionSig",
+  "captured_from": "coinbin cda4559"
+}

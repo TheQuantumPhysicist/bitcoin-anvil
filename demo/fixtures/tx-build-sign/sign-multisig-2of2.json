@@ -1,0 +1,17 @@
+{
+  "input": {
+    "prevout_txid": "f2b3eb2deb76566e7324307cd47c35eeb88413f971d88519859b1834307ecfec",
+    "prevout_index": 0,
+    "input_script_hex": "5221023a7bc4718f411952d74a2a212892cd76328d9028aa3b1beaab76fcf02bcdd82021027c272b3eff7b924278fd930eb1098069f2f91334abf004aac16eb1edba54c45c52ae",
+    "spend_address": "1runeksijzfVxyrpiyCY2LCBvYsSiFsCm",
+    "spend_value_btc": "0.005",
+    "wif_first": "KwfKbkWNJ8PziVzJwqsXqRwFcZmrEvh9bE3KSKo1beizQfrFCa8M",
+    "wif_second": "L3eqQYrmzDg4BW9797CoJVuHuKhWjrAqP41jNp3vQk8GCQziRvFu",
+    "sighash_type": 1
+  },
+  "expected": {
+    "signed_tx_hex": "0100000001eccf7e3034189b851985d871f91384b8ee357cd47c3024736e5676eb2debb3f200000000db00483045022100e72a01376e61c5cac15d972dbc2b4e8a69203ec85efeb9f726c1aa4c0bffd89d022052e01fe40815a16bde868dd4c833b6bdaf78ac68c33ee2ec640e04290db889780148304502210099f391337b7c3242d623b74a647485eeb5e7c541ea248ddcbb0ede6f7d6b560a02202d1cb916ab52f93a4162918bd57d4a5240b2b156467cc538f0f1d74b965b82ee01475221023a7bc4718f411952d74a2a212892cd76328d9028aa3b1beaab76fcf02bcdd82021027c272b3eff7b924278fd930eb1098069f2f91334abf004aac16eb1edba54c45c52aeffffffff0120a10700000000001976a914097072524438d003d23a2f23edb65aae1bb3e46988ac00000000"
+  },
+  "coinbin_fn": "coinjs.transaction().signmultisig",
+  "captured_from": "coinbin cda4559"
+}

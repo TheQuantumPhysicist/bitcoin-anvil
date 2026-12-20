@@ -1,0 +1,16 @@
+{
+  "input": {
+    "prevout_txid": "f2b3eb2deb76566e7324307cd47c35eeb88413f971d88519859b1834307ecfec",
+    "prevout_index": 0,
+    "input_script_hex": "0320a107b17521023a7bc4718f411952d74a2a212892cd76328d9028aa3b1beaab76fcf02bcdd820ac",
+    "spend_address": "1runeksijzfVxyrpiyCY2LCBvYsSiFsCm",
+    "spend_value_btc": "0.005",
+    "wif": "KwfKbkWNJ8PziVzJwqsXqRwFcZmrEvh9bE3KSKo1beizQfrFCa8M",
+    "sighash_type": 1
+  },
+  "expected": {
+    "signed_tx_hex": "0100000001eccf7e3034189b851985d871f91384b8ee357cd47c3024736e5676eb2debb3f200000000734830450221008c10d49c424ffc1c85cbed77f25b695303604dd35235ea52feebde9c1f42e85602202073b4285c9d561398220b450a3cabcbe2ee00886d2664e35161d7693487f07601290320a107b17521023a7bc4718f411952d74a2a212892cd76328d9028aa3b1beaab76fcf02bcdd820acffffffff0120a10700000000001976a914097072524438d003d23a2f23edb65aae1bb3e46988ac00000000"
+  },
+  "coinbin_fn": "coinjs.transaction().signhodl",
+  "captured_from": "coinbin cda4559"
+}

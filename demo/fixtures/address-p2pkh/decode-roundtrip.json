@@ -1,0 +1,12 @@
+{
+  "input": {
+    "address": "1sCvbFP2xACBowcy6bJS6zdCDYeWyptET"
+  },
+  "expected": {
+    "type": "standard",
+    "version": 0,
+    "hash160_hex": "097ec070d2c2a9853c7c5a15dfcdc715f0bf5daf"
+  },
+  "coinbin_fn": "coinjs.addressDecode",
+  "captured_from": "coinbin cda4559"
+}

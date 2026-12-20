@@ -1,0 +1,20 @@
+{
+  "input": {
+    "prevout_txid": "f2b3eb2deb76566e7324307cd47c35eeb88413f971d88519859b1834307ecfec",
+    "prevout_index": 0,
+    "input_script_hex": "14aa46fd692ec0d39c49ddb4289a96ac3cd3a57075000860decb1d00000000",
+    "spend_address": "bc1q4fr066fwcrfecjwaks5f494v8nf62ur4q4mv0h",
+    "spend_value_btc": "0.004999",
+    "index": 0,
+    "sighash_type": 1
+  },
+  "expected": {
+    "result": {
+      "result": 1,
+      "hash": "c3c0e19e83fcff99ae7c4f88a920fe6f616a5fb06c2a1bc61e11104bd2c9579c",
+      "response": "hash generated"
+    }
+  },
+  "coinbin_fn": "coinjs.transaction().transactionHashSegWitV0",
+  "captured_from": "coinbin cda4559"
+}

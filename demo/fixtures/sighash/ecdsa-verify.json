@@ -1,0 +1,12 @@
+{
+  "input": {
+    "hash_hex": "9302bda273a887cb40c13e02a50b4071a31fd3aae3ae04021b0b843dd61ad18e",
+    "signature_hex": "3045022100acc14eecd29e249d62609260ea2a4c86da2c56db88311f2906cbdb36140b9f2d02207868da89e05598cfff89325195468e45bce14ef1a01d880367f9e265c157174e01",
+    "pubkey_hex": "043a7bc4718f411952d74a2a212892cd76328d9028aa3b1beaab76fcf02bcdd820f2668c876be4a49aa4de5241a9f6edc967541042cf70e8eaa14aa488926c0806"
+  },
+  "expected": {
+    "valid": true
+  },
+  "coinbin_fn": "coinjs.verifySignature",
+  "captured_from": "coinbin cda4559"
+}

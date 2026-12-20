@@ -1,0 +1,14 @@
+{
+  "input": {
+    "prevout_txid": "f2b3eb2deb76566e7324307cd47c35eeb88413f971d88519859b1834307ecfec",
+    "prevout_index": 1,
+    "prevout_script_hex": "76a914010966776006953d5567439e5e39f86a0d273bee88ac",
+    "spend_address": "1runeksijzfVxyrpiyCY2LCBvYsSiFsCm",
+    "spend_value_btc": "0.999"
+  },
+  "expected": {
+    "tx_hex": "0100000001eccf7e3034189b851985d871f91384b8ee357cd47c3024736e5676eb2debb3f2010000001976a914010966776006953d5567439e5e39f86a0d273bee88acffffffff01605af405000000001976a914097072524438d003d23a2f23edb65aae1bb3e46988ac00000000"
+  },
+  "coinbin_fn": "coinjs.transaction().addinput/addoutput + serialize",
+  "captured_from": "coinbin cda4559"
+}

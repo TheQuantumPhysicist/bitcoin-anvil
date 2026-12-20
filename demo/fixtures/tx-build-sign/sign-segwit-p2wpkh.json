@@ -1,0 +1,22 @@
+{
+  "input": {
+    "prevout_txid": "f2b3eb2deb76566e7324307cd47c35eeb88413f971d88519859b1834307ecfec",
+    "prevout_index": 0,
+    "input_script_hex": "14aa46fd692ec0d39c49ddb4289a96ac3cd3a57075000860decb1d00000000",
+    "spend_address": "bc1q4fr066fwcrfecjwaks5f494v8nf62ur4q4mv0h",
+    "spend_value_btc": "0.004999",
+    "wif": "KwfKbkWNJ8PziVzJwqsXqRwFcZmrEvh9bE3KSKo1beizQfrFCa8M",
+    "sighash_type": 1
+  },
+  "expected": {
+    "signed_tx_hex": "01000000000101eccf7e3034189b851985d871f91384b8ee357cd47c3024736e5676eb2debb3f20000000000ffffffff01bca0070000000000160014aa46fd692ec0d39c49ddb4289a96ac3cd3a5707502473044022042e939459c75afa0d9215fed8df2a4e9bd691c2ed39bb3ede9032084bb94108202202afa426dd01f64ec3a4e3d55fc3fde17f8b9dd2c7e6b599a4c96fcafc9b169710121023a7bc4718f411952d74a2a212892cd76328d9028aa3b1beaab76fcf02bcdd82000000000",
+    "witness": [
+      [
+        "3044022042e939459c75afa0d9215fed8df2a4e9bd691c2ed39bb3ede9032084bb94108202202afa426dd01f64ec3a4e3d55fc3fde17f8b9dd2c7e6b599a4c96fcafc9b1697101",
+        "023a7bc4718f411952d74a2a212892cd76328d9028aa3b1beaab76fcf02bcdd820"
+      ]
+    ]
+  },
+  "coinbin_fn": "coinjs.transaction().signsegwit",
+  "captured_from": "coinbin cda4559"
+}

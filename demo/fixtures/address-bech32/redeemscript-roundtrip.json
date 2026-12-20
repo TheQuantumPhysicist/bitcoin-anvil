@@ -1,0 +1,8 @@
+{
+  "input": {
+    "address": "bc1q4fr066fwcrfecjwaks5f494v8nf62ur4q4mv0h"
+  },
+  "expected": "aa46fd692ec0d39c49ddb4289a96ac3cd3a57075",
+  "coinbin_fn": "coinjs.bech32redeemscript",
+  "captured_from": "coinbin cda4559"
+}

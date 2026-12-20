@@ -1,0 +1,11 @@
+{
+  "input": {
+    "wif": "KwfKbkWNJ8PziVzJwqsXqRwFcZmrEvh9bE3KSKo1beizQfrFCa8M"
+  },
+  "expected": {
+    "address": "1GXLv5M688ZaVqzHUfLLSsU9YviWRmWKCS",
+    "compressed": true
+  },
+  "coinbin_fn": "coinjs.wif2address",
+  "captured_from": "coinbin cda4559"
+}

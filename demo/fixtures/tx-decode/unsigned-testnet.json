@@ -1,0 +1,28 @@
+{
+  "input": {
+    "tx_hex": "0100000001c72eabf9f208cacc908538e2609bbe665ffda680e2a6c39475941389dd5b14de000000001976a914b9e16a03bbf40ebb78cbc35e22d72a695f27624088acffffffff01703a0f00000000001976a914a447681601eef322926c0b3de5dfbb4157bbe40988ac00000000"
+  },
+  "expected": {
+    "version": 1,
+    "lock_time": 0,
+    "size_bytes": 110,
+    "ins": [
+      {
+        "txid": "de145bdd8913947594c3a6e280a6fd5f66be9b60e2388590ccca08f2f9ab2ec7",
+        "index": 0,
+        "script_hex": "76a914b9e16a03bbf40ebb78cbc35e22d72a695f27624088ac",
+        "sequence": 4294967295
+      }
+    ],
+    "outs": [
+      {
+        "value_sats": "998000",
+        "script_hex": "76a914a447681601eef322926c0b3de5dfbb4157bbe40988ac"
+      }
+    ],
+    "witness": false,
+    "roundtrip_hex": "0100000001c72eabf9f208cacc908538e2609bbe665ffda680e2a6c39475941389dd5b14de000000001976a914b9e16a03bbf40ebb78cbc35e22d72a695f27624088acffffffff01703a0f00000000001976a914a447681601eef322926c0b3de5dfbb4157bbe40988ac00000000"
+  },
+  "coinbin_fn": "coinjs.transaction().deserialize + serialize",
+  "captured_from": "coinbin cda4559"
+}

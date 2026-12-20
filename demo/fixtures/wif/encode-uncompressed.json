@@ -1,0 +1,8 @@
+{
+  "input": {
+    "privkey_hex": "0d2cd13ee49c98ed28468104a0ab630c9d5ce9c444b1f21ff1ddb62accad9555"
+  },
+  "expected": "5Hv67y5PVoY3CfjteM8pmWDHuTuknJ9eHpMv7eLVEHhnBMqnQCp",
+  "coinbin_fn": "coinjs.privkey2wif",
+  "captured_from": "coinbin cda4559"
+}

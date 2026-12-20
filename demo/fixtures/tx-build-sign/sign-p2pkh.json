@@ -1,0 +1,12 @@
+{
+  "input": {
+    "unsigned_tx_hex": "0100000001eccf7e3034189b851985d871f91384b8ee357cd47c3024736e5676eb2debb3f2010000001976a914010966776006953d5567439e5e39f86a0d273bee88acffffffff01605af405000000001976a914097072524438d003d23a2f23edb65aae1bb3e46988ac00000000",
+    "wif": "5Hv67y5PVoY3CfjteM8pmWDHuTuknJ9eHpMv7eLVEHhnBMqnQCp",
+    "sighash_type": 1
+  },
+  "expected": {
+    "signed_tx_hex": "0100000001eccf7e3034189b851985d871f91384b8ee357cd47c3024736e5676eb2debb3f2010000001976a914010966776006953d5567439e5e39f86a0d273bee88acffffffff01605af405000000001976a914097072524438d003d23a2f23edb65aae1bb3e46988ac00000000"
+  },
+  "coinbin_fn": "coinjs.transaction().sign (signinput, RFC6979 deterministicK)",
+  "captured_from": "coinbin cda4559"
+}

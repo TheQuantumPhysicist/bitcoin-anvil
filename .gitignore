@@ -6,6 +6,11 @@ client/target
 !LICENSE.md
 !INVARIANTS.md
 !DESIGN.md
+!SECURITY.md
+!AGENTS.md
+# Project documentation is tracked; root state docs stay uncommitted.
+!docs/**/*.md
+!demo/**/*.md
 */CLAUDE.md
 .agents/
 .claude/

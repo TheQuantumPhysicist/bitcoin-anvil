@@ -1,0 +1,17 @@
+{
+  "input": {
+    "pubkeys_hex": [
+      "023a7bc4718f411952d74a2a212892cd76328d9028aa3b1beaab76fcf02bcdd820",
+      "027c272b3eff7b924278fd930eb1098069f2f91334abf004aac16eb1edba54c45c",
+      "03bd07a203a0024d912b798e13eda5bce41bcdbcd20191e4787082910c678dac1c"
+    ],
+    "required": 2
+  },
+  "expected": {
+    "address": "36AzzGjyhRK8AAHAEpFrRhmKYyDFPnorfR",
+    "redeemScript": "5221023a7bc4718f411952d74a2a212892cd76328d9028aa3b1beaab76fcf02bcdd82021027c272b3eff7b924278fd930eb1098069f2f91334abf004aac16eb1edba54c45c2103bd07a203a0024d912b798e13eda5bce41bcdbcd20191e4787082910c678dac1c53ae",
+    "size": 105
+  },
+  "coinbin_fn": "coinjs.pubkeys2MultisigAddress",
+  "captured_from": "coinbin cda4559"
+}

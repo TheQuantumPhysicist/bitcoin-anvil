@@ -1,0 +1,8 @@
+{
+  "input": {
+    "pubkey_hex": "023a7bc4718f411952d74a2a212892cd76328d9028aa3b1beaab76fcf02bcdd820"
+  },
+  "expected": "043a7bc4718f411952d74a2a212892cd76328d9028aa3b1beaab76fcf02bcdd820f2668c876be4a49aa4de5241a9f6edc967541042cf70e8eaa14aa488926c0806",
+  "coinbin_fn": "coinjs.pubkeydecompress",
+  "captured_from": "coinbin cda4559"
+}

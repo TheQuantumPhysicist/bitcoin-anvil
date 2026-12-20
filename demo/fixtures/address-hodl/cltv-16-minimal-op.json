@@ -1,0 +1,12 @@
+{
+  "input": {
+    "pubkey_hex": "023a7bc4718f411952d74a2a212892cd76328d9028aa3b1beaab76fcf02bcdd820",
+    "checklocktimeverify": 16
+  },
+  "expected": {
+    "address": "3JTbM9P1pVnAycqyqrDnq9NVS3hZooUH6u",
+    "redeemScript": "60b17521023a7bc4718f411952d74a2a212892cd76328d9028aa3b1beaab76fcf02bcdd820ac"
+  },
+  "coinbin_fn": "coinjs.simpleHodlAddress",
+  "captured_from": "coinbin cda4559"
+}

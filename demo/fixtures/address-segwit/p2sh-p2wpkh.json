@@ -1,0 +1,12 @@
+{
+  "input": {
+    "pubkey_hex": "023a7bc4718f411952d74a2a212892cd76328d9028aa3b1beaab76fcf02bcdd820"
+  },
+  "expected": {
+    "address": "3Emti6A6Vm3S789eQFR8AyXBuQxkBURnNo",
+    "type": "segwit",
+    "redeemscript": "0014aa46fd692ec0d39c49ddb4289a96ac3cd3a57075"
+  },
+  "coinbin_fn": "coinjs.segwitAddress",
+  "captured_from": "coinbin cda4559"
+}
