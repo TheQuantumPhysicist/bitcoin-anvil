@@ -16,6 +16,7 @@ license = "MIT"
 anvil-chain = { path = "../anvil-chain" }
 anvil-core = { path = "../anvil-core" }
 anvil-keys = { path = "../anvil-keys" }
+anvil-node = { path = "../anvil-node" }
 anvil-psbt = { path = "../anvil-psbt" }
 anvil-script = { path = "../anvil-script" }
 # Engine's bitcoin pin (mirrors the root workspace's spec; the two

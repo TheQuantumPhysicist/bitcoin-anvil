@@ -1,1 +1,0 @@
-std::iter::Map<std::slice::Iter<'_, anvil_psbt::inspect::XpubReport>, fn(XpubReportFrb) -> XpubReportFrb {<XpubReportFrb as From<XpubReportFrb>>::from}>

@@ -18,6 +18,13 @@ pub enum CliError {
     /// I/O failed; exit code 4.
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
+    /// The probe's transport failed mid-handshake: the socket died or the
+    /// shared deadline expired (the phase is named by the error's own
+    /// Display); exit code 4. Not `Io` because no local `std::io::Error`
+    /// exists for the deadline case, and fabricating one would hide the
+    /// typed cause.
+    #[error("{0}")]
+    ProbeTransport(#[source] anvil_node::ProbeError),
 }
 
 impl CliError {

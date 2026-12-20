@@ -3,6 +3,10 @@
 //! serialization of one report struct here or in a library crate; money never
 //! appears as a float.
 
+use anvil_chain::ChainProfile;
+use bitcoin::hex::DisplayHex as _;
+use std::time::Duration;
+
 /// `anvil tx decode` JSON envelope for the optional views. Without
 /// `--structure`/`--prevout`, JSON is the decode report alone; each view
 /// appears only when requested, so `--structure` alone keeps its historical
@@ -339,4 +343,216 @@ pub struct ExtendedKeyFields {
     /// Public key of the extended key, hex; an xprv's key payload is a
     /// secret, so its derived public key is shown instead.
     pub pubkey: String,
+}
+
+/// `anvil node probe` report, printed as JSON on stderr for every run; the
+/// stdout channel carries the human form (the same split `psbt sign`
+/// uses). Mirrors anvil-node's Debug-only report types, which carry no
+/// serde surface of their own.
+#[derive(Debug, serde::Serialize)]
+pub struct NodeProbeReport {
+    /// Host as dialed.
+    pub host: String,
+    /// Port as dialed.
+    pub port: u16,
+    /// Canonical profile name the probe ran under (context labeling; the
+    /// profile is never guessed from the target).
+    pub profile: String,
+    /// Network magic of the requested profile, hex; every received frame
+    /// was checked against these bytes.
+    pub magic: String,
+    /// What the connection attempt and handshake produced.
+    pub outcome: NodeProbeOutcome,
+}
+
+impl NodeProbeReport {
+    /// Builds the report from the library's probe report plus the profile
+    /// that named the magic (the library report carries the magic bytes,
+    /// never the profile; several profiles share a magic, so the profile
+    /// cannot be recovered from them).
+    pub fn from_library(report: anvil_node::ProbeReport, profile: ChainProfile) -> Self {
+        Self {
+            host: report.host,
+            port: report.port,
+            profile: profile.to_string(),
+            magic: report.magic.as_hex().to_string(),
+            outcome: NodeProbeOutcome::from(report.outcome),
+        }
+    }
+}
+
+/// The probe's tagged verdict, mirrored. Unreachable is a verdict, not an
+/// error: the probe completed and learned the node is unreachable.
+#[derive(Debug, serde::Serialize)]
+#[serde(tag = "verdict", rename_all = "snake_case")]
+pub enum NodeProbeOutcome {
+    /// The connection could not be established at all.
+    Unreachable {
+        /// Why the connection failed.
+        cause: NodeUnreachableCause,
+    },
+    /// The node completed the P2P v1 handshake with us.
+    Handshaked {
+        /// Monotonic TCP connect latency, microseconds.
+        connect_latency_us: u64,
+        /// Everything the peer's `version` message carried.
+        peer: NodePeerInfo,
+        /// The peer sent `wtxidrelay` (BIP 339).
+        wtxidrelay: bool,
+        /// The peer sent `sendaddrv2`.
+        sendaddrv2: bool,
+        /// The peer sent a `ping`, which the probe answered with `pong`.
+        ping_received: bool,
+    },
+}
+
+impl From<anvil_node::SessionReport> for NodeProbeOutcome {
+    fn from(session: anvil_node::SessionReport) -> Self {
+        Self::Handshaked {
+            connect_latency_us: connect_latency_us(session.connect_latency),
+            peer: NodePeerInfo::from(session.peer),
+            wtxidrelay: session.wtxidrelay,
+            sendaddrv2: session.sendaddrv2,
+            ping_received: session.ping_received,
+        }
+    }
+}
+
+impl From<anvil_node::ProbeOutcome> for NodeProbeOutcome {
+    fn from(outcome: anvil_node::ProbeOutcome) -> Self {
+        match outcome {
+            anvil_node::ProbeOutcome::Unreachable(cause) => Self::Unreachable {
+                cause: NodeUnreachableCause::from(cause),
+            },
+            anvil_node::ProbeOutcome::Handshaked(session) => Self::from(session),
+        }
+    }
+}
+
+/// Why the node was unreachable, mirrored with the OS error kept as text
+/// (the error itself is not serializable data).
+#[derive(Debug, serde::Serialize)]
+#[serde(tag = "cause", rename_all = "snake_case")]
+pub enum NodeUnreachableCause {
+    /// The host name did not resolve to any address.
+    HostUnresolved,
+    /// The connect attempt ran past the probe deadline.
+    TimedOut,
+    /// The OS failed the connection attempt (refused, network
+    /// unreachable, ...).
+    Io {
+        /// The OS error's text.
+        error: String,
+    },
+}
+
+impl From<anvil_node::UnreachableCause> for NodeUnreachableCause {
+    fn from(cause: anvil_node::UnreachableCause) -> Self {
+        match cause {
+            anvil_node::UnreachableCause::HostUnresolved => Self::HostUnresolved,
+            anvil_node::UnreachableCause::TimedOut => Self::TimedOut,
+            anvil_node::UnreachableCause::Io(error) => Self::Io {
+                error: error.to_string(),
+            },
+        }
+    }
+}
+
+impl NodeUnreachableCause {
+    /// The human cause line: the library's own wording for the typed
+    /// causes, the OS error's text for I/O (the library's Display is
+    /// consumed by the conversion, so the wordings are pinned by tests).
+    pub fn cause_text(&self) -> &str {
+        match self {
+            Self::HostUnresolved => "host name did not resolve to any address",
+            Self::TimedOut => "connection attempt timed out",
+            Self::Io { error } => error,
+        }
+    }
+}
+
+/// The peer's `version` message fields, mirrored.
+#[derive(Debug, serde::Serialize)]
+pub struct NodePeerInfo {
+    /// The peer's protocol version (e.g. 70016).
+    pub protocol_version: i32,
+    /// The raw services bitmask; the named decode is in `services_named`.
+    pub services: u64,
+    /// The services bitmask decoded to Bitcoin Core's flag names.
+    pub services_named: String,
+    /// The peer's user agent, terminal-safe: control characters (a
+    /// hostile peer's terminal escape sequences) are escaped before any
+    /// terminal renders them.
+    pub user_agent: String,
+    /// The peer's claimed chain height at handshake time.
+    pub start_height: i32,
+    /// Whether the peer announced it will relay transactions to us.
+    pub relay: bool,
+}
+
+impl From<anvil_node::PeerInfo> for NodePeerInfo {
+    fn from(peer: anvil_node::PeerInfo) -> Self {
+        Self {
+            protocol_version: peer.protocol_version,
+            services: peer.services,
+            services_named: peer.services_named(),
+            user_agent: peer.user_agent_display(),
+            start_height: peer.start_height,
+            relay: peer.relay,
+        }
+    }
+}
+
+/// Connect latency in microseconds. The latency is bounded by the
+/// caller-named timeout, and a timeout the CLI can express is seconds-scale:
+/// u64 microseconds (a 584,942-year span) cannot be exceeded by a real
+/// connect against it.
+fn connect_latency_us(latency: Duration) -> u64 {
+    u64::try_from(latency.as_micros()).expect(
+        "latency is bounded by the caller-named timeout; u64 microseconds spans 584,942 years",
+    )
+}
+
+/// `anvil tx to-psbt` report, printed as JSON on stderr; the stdout
+/// channel carries the PSBT base64 (the same split `tx replay-mark` uses).
+#[derive(Debug, serde::Serialize)]
+pub struct ToPsbtReport {
+    /// Canonical profile name the command ran under (context labeling; a
+    /// transaction carries no network data, so the profile is never
+    /// guessed from the bytes).
+    pub profile: String,
+    /// txid of the unsigned transaction, display order.
+    pub txid: String,
+    /// Input count of the constructed PSBT.
+    pub input_count: usize,
+    /// Output count of the constructed PSBT.
+    pub output_count: usize,
+    /// Per-input facts, in input order.
+    pub inputs: Vec<ToPsbtInputReport>,
+}
+
+/// One constructed input's facts: what the transaction itself knows.
+#[derive(Debug, serde::Serialize)]
+pub struct ToPsbtInputReport {
+    /// Input index.
+    pub index: usize,
+    /// Outpoint txid of the spent output, display order.
+    pub outpoint_txid: String,
+    /// Outpoint index of the spent output.
+    pub outpoint_vout: u32,
+    /// Raw sequence value.
+    pub sequence: u32,
+    /// What the constructor knows about the spent output.
+    pub utxo: UtxoKnowledge,
+}
+
+/// What the constructor knows about an input's spent output. A raw
+/// unsigned transaction carries no UTXO data, so the creator role records
+/// none; the enum is the typed knowledge state, ready for an updater
+/// seam that supplies witness/non-witness UTXOs later.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(tag = "knowledge", rename_all = "snake_case")]
+pub enum UtxoKnowledge {
+    /// No UTXO information is knowable from the transaction itself.
+    Unknown,
 }

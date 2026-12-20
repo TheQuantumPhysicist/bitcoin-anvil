@@ -52,7 +52,9 @@ client/
 │           ├── script/   assemble/disassemble with typed items
 │           ├── sighash/  digest explanation + signature verification
 │           ├── address/  decode/compare, all forms of one pubkey
-│           └── key/      WIF/xkey inspection (no secret ever crosses)
+│           ├── key/      WIF/xkey inspection (no secret ever crosses)
+│           └── node/     probe request shape + report mirrors (the network
+│                         call is the host layer's, not a bridge function)
 └── build-tools/
     └── install-flutter/  pinned SDK installer + the linux-arm64 finding
 ```
@@ -70,6 +72,16 @@ client/
   widen the engine's re-export later.
 - Regenerate BOTH sides together (Dart bindings + Rust glue); a one-sided
   regen breaks the id/hash pairing.
+
+## UI-to-CLI parity mapping
+
+Every UI action maps to its CLI command (the CLI PARITY invariant: the UI
+feature set is a subset of the CLI's, always). Rows land as the app's
+sections are built; the mapping is checked at release.
+
+| UI section | CLI command |
+|---|---|
+| probe section (host/port/profile in; reachability, node version, user agent, named services, height out) | `anvil node probe <HOST> <PORT> --profile NAME [--timeout SECS]` |
 
 ## Codegen runbook (resume on a supported host)
 
@@ -104,6 +116,8 @@ client/
 
 - Web/e2e targets: deferred with the app crate; the 5-tab vertical slice
   runs on desktop targets first.
-- The anvil-node probe's bridge module slots into `src/api/` when it
-  lands (`rust_input: crate:api` covers new modules automatically);
-  the app gains a probe section in the same change.
+- The probe: the bridge api module is LANDED (`api/node/`: request shape +
+  exhaustive report mirrors); the UI probe section is deferred with the
+  app crate (no arm64 Flutter SDK on this host), and the actual network
+  call is documented as the bridge runtime/host layer's job -- the api
+  layer stays free of blocking I/O like every other module.

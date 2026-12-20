@@ -43,6 +43,9 @@ pub enum Command {
     Sighash(SighashCommand),
     /// Sign messages with a private key (Core's `signmessage` format).
     Sign(SignCommand),
+    /// Probe one node's reachability (one explicit connection, one P2P
+    /// handshake, one report).
+    Node(NodeCommand),
 }
 
 /// `anvil psbt ...`
@@ -365,6 +368,9 @@ pub enum TxSubcommand {
     /// Append the zero-value OP_RETURN replay mark (the replay-prevention
     /// convenience path; spec section 15's motivating workflow).
     ReplayMark(ReplayMarkArgs),
+    /// Construct a PSBT from a raw unsigned transaction (BIP 174's
+    /// creator role; the hardware handoff step of the replay recipe).
+    ToPsbt(TxToPsbtArgs),
 }
 
 /// Arguments of `anvil tx decode`.
@@ -442,6 +448,17 @@ pub struct ReplayMarkArgs {
     /// fabricated.
     #[arg(long = "prevout", value_name = "TXID:VOUT:SATS")]
     pub prevout: Vec<String>,
+}
+
+/// Arguments of `anvil tx to-psbt`.
+#[derive(Debug, Args)]
+pub struct TxToPsbtArgs {
+    /// Raw unsigned transaction hex, or `-` to read standard input.
+    pub tx: String,
+    /// Chain profile named as report context; a transaction carries no
+    /// network data, so the profile is never guessed from the bytes.
+    #[arg(long, value_parser = parse_profile)]
+    pub profile: ChainProfile,
 }
 
 /// The replay-mark payload sources: exactly one, chosen explicitly. There
@@ -789,6 +806,41 @@ pub struct SignMessageArgs {
     /// Output format.
     #[arg(long, value_enum, default_value_t = Format::Human)]
     pub format: Format,
+}
+
+/// `anvil node ...`
+#[derive(Debug, Args)]
+pub struct NodeCommand {
+    #[command(subcommand)]
+    pub subcommand: NodeSubcommand,
+}
+
+/// Node subcommands.
+#[derive(Debug, Subcommand)]
+pub enum NodeSubcommand {
+    /// Probe one node: one explicit TCP connection, one P2P v1 handshake,
+    /// one report, then a clean close. An unreachable node is a verdict
+    /// (exit 0); a connected node that misbehaves is a data error (3).
+    Probe(NodeProbeArgs),
+}
+
+/// Arguments of `anvil node probe`.
+#[derive(Debug, Args)]
+pub struct NodeProbeArgs {
+    /// Host name or IP of the node to probe. Name resolution happens
+    /// before the timeout budget starts (std name resolution has no
+    /// timeout); pass an IP literal to keep the budget exact.
+    pub host: String,
+    /// TCP port of the node.
+    pub port: u16,
+    /// Chain profile whose network magic authenticates every received
+    /// frame; the profile is never guessed from the target.
+    #[arg(long, value_parser = parse_profile)]
+    pub profile: ChainProfile,
+    /// Shared timeout budget, in seconds, for the connect attempt and the
+    /// whole handshake, counted from the call.
+    #[arg(long, default_value_t = 10)]
+    pub timeout: u64,
 }
 
 /// `anvil key ...`

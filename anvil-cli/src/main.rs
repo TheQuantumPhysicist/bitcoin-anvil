@@ -43,6 +43,10 @@ fn main() -> ExitCode {
             eprintln!("anvil: I/O error: {error}");
             ExitCode::from(4)
         }
+        Err(CliError::ProbeTransport(error)) => {
+            eprintln!("anvil: {error}");
+            ExitCode::from(4)
+        }
     }
 }
 

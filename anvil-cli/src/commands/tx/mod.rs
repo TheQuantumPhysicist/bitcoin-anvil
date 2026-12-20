@@ -5,6 +5,7 @@
 
 pub mod edit;
 pub mod replay_mark;
+pub mod to_psbt;
 
 use crate::cli::{Format, TxCommand, TxDecodeArgs, TxDiffArgs, TxSubcommand, TxValidateArgs};
 use crate::error::CliError;
@@ -21,6 +22,7 @@ pub fn run(command: TxCommand) -> Result<Output, CliError> {
         TxSubcommand::Diff(args) => diff(args),
         TxSubcommand::Edit(args) => edit::run(args),
         TxSubcommand::ReplayMark(args) => replay_mark::run(args),
+        TxSubcommand::ToPsbt(args) => to_psbt::run(args),
     }
 }
 

@@ -17,6 +17,7 @@
 
 pub mod address;
 pub mod key;
+pub mod node;
 pub mod psbt;
 pub mod script;
 pub mod sighash;

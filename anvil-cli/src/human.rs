@@ -513,6 +513,48 @@ fn hex_field(hex: &str) -> &str {
     if hex.is_empty() { "(empty)" } else { hex }
 }
 
+/// Renders the node probe report: one fact per line. The full report also
+/// goes to stderr as JSON (the same channel split `psbt sign` uses), so
+/// every rendered fact mirrors a DTO field.
+pub fn probe(report: &crate::reports::NodeProbeReport) -> String {
+    let mut out = String::new();
+    out.push_str(&format!("profile: {}\n", report.profile));
+    out.push_str(&format!(
+        "target: {}:{} (magic {})\n",
+        report.host, report.port, report.magic
+    ));
+    match &report.outcome {
+        crate::reports::NodeProbeOutcome::Unreachable { cause } => {
+            out.push_str("verdict: unreachable\n");
+            out.push_str(&format!("cause: {}\n", cause.cause_text()));
+        }
+        crate::reports::NodeProbeOutcome::Handshaked {
+            connect_latency_us,
+            peer,
+            wtxidrelay,
+            sendaddrv2,
+            ping_received,
+        } => {
+            out.push_str("verdict: reachable\n");
+            out.push_str(&format!("protocol version: {}\n", peer.protocol_version));
+            out.push_str(&format!("user agent: {}\n", peer.user_agent));
+            out.push_str(&format!("services: {}\n", peer.services_named));
+            out.push_str(&format!("start height: {}\n", peer.start_height));
+            out.push_str(&format!("relay: {}\n", yes_no(peer.relay)));
+            out.push_str(&format!("wtxidrelay: {}\n", yes_no(*wtxidrelay)));
+            out.push_str(&format!("sendaddrv2: {}\n", yes_no(*sendaddrv2)));
+            out.push_str(&format!("ping answered: {}\n", yes_no(*ping_received)));
+            out.push_str(&format!("connect latency: {connect_latency_us} us\n"));
+        }
+    }
+    out
+}
+
+/// The yes/no rendering every boolean fact line uses.
+fn yes_no(flag: bool) -> &'static str {
+    if flag { "yes" } else { "no" }
+}
+
 /// Renders a full-field PSBT inspection: global map, every input and output
 /// field, the per-input missing-for-signing/finalization report, and the fee
 /// view over the PSBT's own UTXO values. One fact per line; money only as

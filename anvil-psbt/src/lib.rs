@@ -17,6 +17,7 @@
 
 mod base64;
 mod combine;
+mod construct;
 mod edit;
 mod finalize;
 mod inspect;
@@ -26,6 +27,7 @@ mod roundtrip;
 
 pub use anvil_core::EditWarning;
 pub use combine::{CombineError, Conflict, ConflictingField, combine};
+pub use construct::{ConstructError, from_unsigned_tx};
 pub use edit::{
     EditError, InvalidatedSignature, PsbtEditOutcome, PsbtEditReport, SignatureMetadata, add_input,
     add_op_return, add_op_return_with_value, add_output, remove_input, remove_output, set_locktime,

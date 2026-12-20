@@ -59,6 +59,9 @@ anvil tx replay-mark <TX|-> --profile <NAME> \
     (--default-mark | --payload-hex <HEX> | --message <TEXT>) \
     [--prevout TXID:VOUT:SATS ...]
 
+# Raw unsigned transaction -> PSBT (BIP 174 creator: no UTXO data recorded)
+anvil tx to-psbt <TX|-> --profile <NAME>
+
 # Script laboratory
 anvil script assemble "OP_RETURN 0xdeadbeef" [--mode minimal|non-minimal]
 anvil script disassemble <SCRIPT-HEX>
@@ -109,6 +112,10 @@ anvil psbt sign <BASE64|HEX|-> --profile mainnet --input 0 -   # key on stdin
 # Signature-hash laboratory: what a signature commits to (spec section 12)
 anvil sighash explain <TX-HEX|-> --input <IDX> --sighash-type <NAME>
     [--prevout TXID:VOUT:SATS:SCRIPT-HEX ...] [--sig SIGHEX --pubkey KEY]
+
+# Node reachability probe: one explicit connection, one P2P v1 handshake
+# (spec section 16: checking network identity)
+anvil node probe <HOST> <PORT> --profile <NAME> [--timeout SECS]
 ```
 
 ## Required config
@@ -158,6 +165,26 @@ None. No environment variables, no config files, no network.
   before/after when `--prevout TXID:VOUT:SATS` values cover every input -- a
   zero-value mark never changes the fee in satoshis, only the rate), or
   `unknown (N missing)`; never a fabricated number.
+- `tx to-psbt` converts a raw unsigned transaction into a PSBT (BIP 174's
+  creator role, through anvil-psbt): PSBT base64 on stdout, JSON report on
+  stderr. The constructor records only what the transaction itself knows --
+  outpoints and sequences; every input's UTXO data is reported as unknown,
+  and an input still carrying a scriptSig or witness data is a data error
+  (3). Segwit/taproot inputs cannot be signed until an updater supplies the
+  UTXO data; `psbt inspect`'s missing-for-signing report names it.
+- `node probe` dials one node (explicit user action, nothing dials on its
+  own), runs one P2P v1 handshake, and prints the human report on stdout
+  (verdict, protocol version, user agent, named services, start height,
+  relay/wtxidrelay/sendaddrv2, connect latency) with the full report as
+  JSON on stderr. An unreachable node is a VERDICT (exit 0, the cause
+  named); a connected peer that sent malformed data or violated the
+  handshake is a data error (3); a transport failure (socket I/O or the
+  shared deadline expiring mid-handshake) is an I/O error (4). `--profile`
+  is required and never guessed; `--timeout SECS` (default 10) is one
+  shared budget for the connect attempt and the whole handshake, counted
+  from the call; name resolution happens first and is not bounded by it
+  (pass an IP literal to keep the budget exact). The user agent renders
+  terminal-safe (a hostile peer's control characters are escaped).
 - Profile names parse case-insensitively (`mainnet`, `MAINNET`, ...).
 
 ### PSBT
@@ -333,21 +360,21 @@ anvil tx decode "$(cat marked-tx.hex)" --profile mainnet        # the OP_RETURN 
   81-byte domain tag + zero padding), `--payload-hex HEX`, or
   `--message TEXT`; exactly one, no silent default.
 - Raw-tx form: `anvil tx replay-mark <TX|-> --profile NAME [...]` marks a
-  raw transaction the same way and reports the fee/size delta on stderr.
+  raw transaction the same way and reports the fee/size delta on stderr;
+  `anvil tx to-psbt <MARKED-TX|-> --profile NAME` then produces the
+  hardware-handoff PSBT directly (the constructed PSBT carries no UTXO
+  data -- a raw transaction carries none -- so a signing wallet that
+  requires the input UTXO data still needs it added, BIP 174's updater
+  role, or supplied from the wallet's own view).
 - Honest limits: whether the 81-byte mark violates the XBT chain's
   restriction is NOT verified by the CLI (the replay analysis is the Phase 4
-  deliverable against pinned reference nodes); the CLI cannot yet convert a
-  raw unsigned transaction into a PSBT, so the hardware handoff runs through
-  the wallet's own PSBT export.
+  deliverable against pinned reference nodes).
 
 ## Deferred
 
 - File-based input/output (spec section 18): stdin `-` covers scripting
   today, including every PSBT command; `--in`/`--out` file flags remain
   deferred.
-- A raw-unsigned-transaction -> PSBT construct seam: the recipe's hardware
-  handoff therefore runs through the wallet's PSBT export; the tx-level
-  mark/inspect path needs no PSBT.
 - BIP 322 message signatures and taproot script-path PSBT signing are not
   deferred, just outside the shipped surface: `psbt sign` refuses taproot
   (key-path and script-path) inputs with typed errors, and BIP 322 is a

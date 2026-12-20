@@ -1,4 +1,5 @@
 /target
+client/target
 
 *.md
 !README.md
