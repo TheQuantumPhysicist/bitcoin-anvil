@@ -79,6 +79,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "anvil-node"
+version = "0.1.0"
+dependencies = [
+ "anvil-chain",
+ "anvil-core",
+ "bitcoin",
+ "randomness",
+ "rstest",
+ "strum",
+ "thiserror",
+]
+
+[[package]]
 name = "anvil-psbt"
 version = "0.1.0"
 dependencies = [

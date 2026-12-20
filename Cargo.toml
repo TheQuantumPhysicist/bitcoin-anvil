@@ -9,6 +9,7 @@ members = [
     "anvil-psbt",
     "anvil-cli",
     "anvil-sign",
+    "anvil-node",
 ]
 
 [workspace.package]
@@ -40,6 +41,7 @@ anvil-script = { path = "anvil-script" }
 anvil-core = { path = "anvil-core" }
 anvil-keys = { path = "anvil-keys" }
 anvil-psbt = { path = "anvil-psbt" }
+anvil-node = { path = "anvil-node" }
 
 [profile.dev]
 panic = "abort"

@@ -1,0 +1,30 @@
+[package]
+name = "anvil-node"
+version = { workspace = true }
+edition = { workspace = true }
+license = { workspace = true }
+
+# Library-only: the probe ships as a public API; the `anvil` CLI gains the
+# `node probe` command in its own change (see README.md).
+
+[dependencies]
+# Chain profiles and the per-profile network magic.
+anvil-chain = { workspace = true }
+# Raw-byte cursor and canonical varint writer (the workspace's one varint seam).
+anvil-core = { workspace = true }
+# Double-SHA256 message checksums (bitcoin::hashes::sha256d).
+bitcoin = { workspace = true }
+# Phase name display on timeout errors.
+strum = { workspace = true }
+# Typed library errors.
+thiserror = { workspace = true }
+# OS-entropy nonce for the version message (the sanctioned RNG seam).
+randomness = { workspace = true }
+
+[dev-dependencies]
+rstest = { workspace = true }
+
+[lints.rust]
+# The method linter enables its rules behind the `samlinter` cfg; declare
+# the cfg so rustc's unexpected-cfgs check accepts the expect attributes.
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(samlinter)'] }
