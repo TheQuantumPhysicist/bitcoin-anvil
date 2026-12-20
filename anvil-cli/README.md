@@ -64,6 +64,20 @@ anvil tx replay-mark <TX|-> --profile <NAME> \
 # Raw unsigned transaction -> PSBT (BIP 174 creator: no UTXO data recorded)
 anvil tx to-psbt <TX|-> --profile <NAME>
 
+# BIP 125 replacement check: the candidate against the transactions it
+# replaces; every verdict (allowed AND rejected) exits 0 -- it is analysis
+anvil tx rbf-check <CANDIDATE_TX|-> --profile <NAME> [--replaced TX...] \
+    [--incremental-relay N] [--prevout TXID:VOUT:SATS ...] \
+    [--confirmed TXID:VOUT ...] [--format json|human]
+
+# CPFP package fee analysis: the child's fee lifts the parents' rate
+anvil tx cpfp <CHILD_TX|-> --parent TX... --target N --profile <NAME> \
+    [--prevout TXID:VOUT:SATS ...] [--format json|human]
+
+# Replay exposure of two transactions (structural facts only)
+anvil tx replay-check <TX_A|-> <TX_B|-> --profile <NAME> \
+    [--against-profile NAME] [--format json|human]
+
 # Script laboratory
 anvil script assemble "OP_RETURN 0xdeadbeef" [--mode minimal|non-minimal]
 anvil script disassemble <SCRIPT-HEX>
@@ -188,6 +202,41 @@ standard input at run time.
   and an input still carrying a scriptSig or witness data is a data error
   (3). Segwit/taproot inputs cannot be signed until an updater supplies the
   UTXO data; `psbt inspect`'s missing-for-signing report names it.
+- `tx rbf-check` runs the BIP 125 replacement rules (anvil-analysis) over
+  raw transactions and renders the typed verdict: `allowed`, or `rejected`
+  with EVERY failed rule and its evidence (signaling, conflicts, the
+  100-conflict bound, absolute fee, fee-plus-bandwidth rate, new unconfirmed
+  inputs). Prevout values (`--prevout TXID:VOUT:SATS`, repeatable) must
+  cover every input of the candidate AND of every replaced transaction:
+  without full coverage the fee rules are UNDECIDABLE and the verdict says
+  so (`fee_undecidable`, the missing outpoints named) -- no fee is ever
+  fabricated. `--confirmed TXID:VOUT` (repeatable) carries the caller's
+  confirmation knowledge: an outpoint no replaced transaction spends and
+  this list does not name counts as a new unconfirmed input (missing
+  knowledge rejects, never allows). `--incremental-relay N` is the
+  bandwidth rule's whole sat/vbyte rate (default 1, Core's default). Every
+  verdict exits 0: allowed and rejected are ANALYSIS results; only
+  malformed input exits 3.
+- `tx cpfp` pools the child's and parents' fees and sizes into the
+  package's effective fee rate (exact satoshis over vbytes, floor rounding
+  named) and the exact lift requirement for `--target N` (whole sat/vbyte):
+  `already_at_target`, or the exact additional satoshis the sponsor side
+  must add. Prevout coverage rules are the same as `tx rbf-check`: without
+  full coverage the verdict is `fee_unknown` with the missing outpoints,
+  never a fabricated rate. Exit 0 for every verdict.
+- `tx replay-check` compares two transactions as a replay pair (structural
+  facts only, anvil-analysis): `same-tx` (identical bytes), `distinct`
+  (no shared outpoint), `replayable-pair` (shared outpoints, no mark), or
+  `marked` (the candidate carries zero-value OP_RETURN marks, counted
+  canonical vs other). The report lists the shared outpoints and the
+  output relation (identical / appended with each appended output
+  classified / changed). `--profile` names the first transaction's chain,
+  `--against-profile` the candidate's; the default is Mainnet, the Bitcoin
+  counterpart of every current profile, and the chosen pair is echoed in
+  the report -- never guessed silently. Verdicts are STRUCTURAL: whether
+  the mark actually invalidates a transaction on the restrictive chain is
+  not verified locally (the pinned-node analysis, spec section 15). Every
+  verdict exits 0; malformed input exits 3.
 - `node probe` dials one node (explicit user action, nothing dials on its
   own), runs one P2P v1 handshake, and prints the human report on stdout
   (verdict, protocol version, user agent, named services, start height,
@@ -423,6 +472,13 @@ anvil psbt finalize <SIGNED-BASE64> > finalized.base64          # local
 anvil psbt extract "$(cat finalized.base64)" > marked-tx.hex    # local
 anvil tx validate "$(cat marked-tx.hex)" --profile mainnet      # local
 anvil tx decode "$(cat marked-tx.hex)" --profile mainnet        # the OP_RETURN row
+
+# Final local verification: the original spend against the marked
+# candidate. `marked` (canonical mark 1) is the expected verdict;
+# `replayable-pair` means the mark is missing, `same-tx` that nothing was
+# appended.
+anvil tx replay-check <ORIGINAL-TX-HEX|-> "$(cat marked-tx.hex)" \
+    --profile mainnet                                            # local
 ```
 
 - The mark payload is ALWAYS explicit: `--default-mark` (the documented
@@ -435,6 +491,12 @@ anvil tx decode "$(cat marked-tx.hex)" --profile mainnet        # the OP_RETURN 
   data -- a raw transaction carries none -- so a signing wallet that
   requires the input UTXO data still needs it added, BIP 174's updater
   role, or supplied from the wallet's own view).
+- Verification: `anvil tx replay-check <ORIGINAL-TX|-> <MARKED-TX|->
+  --profile NAME` is the recipe's final local verification step -- a
+  `marked` verdict with the canonical mark proves the pair still shares
+  the outpoints AND carries the mark. It is a STRUCTURAL check: the
+  chain-restriction effect stays unverified until the pinned-node analysis
+  (docs/CHAIN_PROFILES.md).
 - Honest limits: whether the 81-byte mark violates the XBT chain's
   restriction is NOT verified by the CLI (the replay analysis is the Phase 4
   deliverable against pinned reference nodes).
@@ -459,6 +521,11 @@ anvil tx decode "$(cat marked-tx.hex)" --profile mainnet        # the OP_RETURN 
   mismatch, auth rejection, node refusal, or strict-parse failure is here)
 - `4` I/O failure (standard input or output, the rpc transport dying mid-call:
   socket I/O or the deadline, and unreadable `--config` files)
+
+Analysis verdicts (`tx rbf-check`, `tx cpfp`, `tx replay-check`) are NOT
+validation verdicts: allowed, rejected, and undecidable all exit 0, because
+the command's job is stating the facts, not gating on them. Only malformed
+input exits 3.
 
 ## Relation to other components
 

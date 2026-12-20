@@ -3,16 +3,21 @@
 //! anvil-core; this module adapts parsed arguments to those seams and formats
 //! the results.
 
+pub mod cpfp;
 pub mod edit;
+pub mod rbf_check;
+pub mod replay_check;
 pub mod replay_mark;
 pub mod to_psbt;
 
 use crate::cli::{Format, TxCommand, TxDecodeArgs, TxDiffArgs, TxSubcommand, TxValidateArgs};
 use crate::error::CliError;
 use crate::output::{self, Output};
-use crate::reports::{DecodeEnvelope, FeeReport, ValidityEnvelope};
+use crate::reports::{AnalysisTxRow, DecodeEnvelope, FeeReport, ValidityEnvelope};
 use bitcoin::hex::FromHex;
-use bitcoin::{Amount, Transaction};
+use bitcoin::{Amount, OutPoint, Transaction};
+use core::num::NonZeroU64;
+use std::collections::HashMap;
 
 /// Runs one `anvil tx ...` invocation.
 pub fn run(command: TxCommand) -> Result<Output, CliError> {
@@ -23,6 +28,9 @@ pub fn run(command: TxCommand) -> Result<Output, CliError> {
         TxSubcommand::Edit(args) => edit::run(args),
         TxSubcommand::ReplayMark(args) => replay_mark::run(args),
         TxSubcommand::ToPsbt(args) => to_psbt::run(args),
+        TxSubcommand::RbfCheck(args) => rbf_check::run(args),
+        TxSubcommand::Cpfp(args) => cpfp::run(args),
+        TxSubcommand::ReplayCheck(args) => replay_check::run(args),
     }
 }
 
@@ -163,6 +171,75 @@ fn fee_report(tx: &Transaction, specs: &[String]) -> Result<FeeReport, CliError>
         .map(|input| values.get(&input.previous_output).copied())
         .collect();
     super::fee_view(tx, &prevouts)
+}
+
+/// One transaction operand: hex, or `-` for standard input. Malformed hex
+/// and a failed parse are data errors (3). Shared by the analysis commands
+/// (`rbf-check`, `cpfp`, `replay-check`).
+fn parse_tx_operand(arg: &str) -> Result<Transaction, CliError> {
+    let raw = raw_tx(arg)?;
+    anvil_core::parse_tx(&raw).map_err(CliError::data)
+}
+
+/// One transaction's analysis row: identity, engine vsize, and the fee view
+/// over the supplied prevout values (exact or unknown-with-missing-count,
+/// never fabricated). Shared by `rbf-check` and `cpfp`.
+fn analysis_row(
+    tx: &Transaction,
+    values: &HashMap<OutPoint, Amount>,
+) -> Result<AnalysisTxRow, CliError> {
+    let prevouts: Vec<Option<Amount>> = tx
+        .input
+        .iter()
+        .map(|input| values.get(&input.previous_output).copied())
+        .collect();
+    Ok(AnalysisTxRow {
+        txid: tx.compute_txid().to_string(),
+        vsize: tx.vsize(),
+        fee: crate::commands::fee_view(tx, &prevouts)?,
+    })
+}
+
+/// The row's exact fee when the prevout coverage made it decidable; `None`
+/// when unknown. The caller reports the gap, never a guessed fee.
+fn row_fee(row: &AnalysisTxRow) -> Option<Amount> {
+    match row.fee {
+        FeeReport::Exact {
+            fee_sats,
+            sat_per_vbyte_floor: _,
+        } => Some(Amount::from_sat(fee_sats)),
+        FeeReport::Unknown { missing_count: _ } => None,
+    }
+}
+
+/// The transaction's inputs whose prevout value was not supplied: the gap
+/// that keeps every fee rule undecided. Shared by `rbf-check` and `cpfp`.
+fn missing_prevouts(tx: &Transaction, values: &HashMap<OutPoint, Amount>) -> Vec<OutPoint> {
+    tx.input
+        .iter()
+        .map(|input| input.previous_output)
+        .filter(|outpoint| !values.contains_key(outpoint))
+        .collect()
+}
+
+/// The transaction's vsize as the nonzero type the analysis library uses.
+/// A parsed transaction always has positive vsize (version, counts, and
+/// locktime alone exceed one vbyte).
+fn analysis_vsize(tx: &Transaction) -> NonZeroU64 {
+    NonZeroU64::new(u64::try_from(tx.vsize()).expect("a parsed transaction's vsize fits u64"))
+        .expect("a parsed transaction has positive vsize")
+}
+
+/// Satoshi evidence from the analysis library's u128 arithmetic: exact
+/// money fits u64 by consensus (the money cap); a value beyond it can only
+/// come from an absurd parameter product and is refused loudly, never
+/// truncated.
+fn evidence_sats(value: u128) -> Result<u64, CliError> {
+    u64::try_from(value).map_err(|_| {
+        CliError::msg(format!(
+            "fee evidence {value} sat exceeds the representable satoshi range"
+        ))
+    })
 }
 
 /// Indices of inputs that carry signature material in the source transaction,

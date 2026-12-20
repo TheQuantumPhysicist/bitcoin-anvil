@@ -106,6 +106,7 @@ fn layer_of(error: &ParseError) -> ParseErrorLayer {
         ParseError::TrailingBytes { offset: _ } => ParseErrorLayer::Wire,
         ParseError::Wire(_) => ParseErrorLayer::Wire,
         ParseError::Semantic(_) => ParseErrorLayer::Semantic,
+        ParseError::VersionMixing { field: _, map: _ } => ParseErrorLayer::Semantic,
     }
 }
 

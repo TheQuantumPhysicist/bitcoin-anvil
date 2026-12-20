@@ -45,6 +45,7 @@ dependencies = [
 name = "anvil-cli"
 version = "0.1.0"
 dependencies = [
+ "anvil-analysis",
  "anvil-chain",
  "anvil-core",
  "anvil-keys",
@@ -145,6 +146,7 @@ dependencies = [
  "bitcoin",
  "randomness",
  "rstest",
+ "strum",
  "thiserror",
 ]
 
@@ -159,6 +161,7 @@ dependencies = [
  "randomness",
  "rstest",
  "secp256k1",
+ "strum",
  "thiserror",
 ]
 

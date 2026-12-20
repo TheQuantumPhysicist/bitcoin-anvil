@@ -25,6 +25,7 @@ mod metadata;
 mod parse;
 mod roundtrip;
 mod signatures;
+mod v2;
 
 pub use anvil_core::EditWarning;
 pub use combine::{CombineError, Conflict, ConflictingField, combine};
@@ -48,6 +49,10 @@ pub use parse::{ParseError, parse_base64, parse_hex, parse_wire};
 pub use roundtrip::{to_base64, to_hex};
 pub use signatures::{
     PartialSignatureError, PartialSignatureOutcome, PartialSignatureWarning, set_partial_signature,
+};
+pub use v2::{
+    FieldMap, V2Error, V2Field, V2Input, V2Output, V2Psbt, parse_base64 as parse_base64_v2,
+    parse_hex as parse_hex_v2, parse_wire as parse_wire_v2, serialize as serialize_v2,
 };
 
 #[cfg(test)]

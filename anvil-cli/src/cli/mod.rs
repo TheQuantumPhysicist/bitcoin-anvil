@@ -6,6 +6,7 @@
 //! command modules so failures classify as data errors (exit code 3), not
 //! usage errors.
 
+use anvil_analysis::DEFAULT_INCREMENTAL_RELAY_FEE_SAT_PER_VBYTE;
 use anvil_chain::ChainProfile;
 use anvil_core::SighashMode;
 use clap::{Args, Parser, Subcommand, ValueEnum};
@@ -374,6 +375,15 @@ pub enum TxSubcommand {
     /// Construct a PSBT from a raw unsigned transaction (BIP 174's
     /// creator role; the hardware handoff step of the replay recipe).
     ToPsbt(TxToPsbtArgs),
+    /// BIP 125 replacement check: does the candidate validly replace the
+    /// named transactions (anvil-analysis's typed per-rule verdict).
+    RbfCheck(RbfCheckArgs),
+    /// Child-pays-for-parent package fee analysis: the package's effective
+    /// rate and the exact fee the sponsor side must add for a target.
+    Cpfp(CpfpArgs),
+    /// Cross-chain replay exposure of two transactions (structural facts
+    /// only; spec section 15).
+    ReplayCheck(ReplayCheckArgs),
 }
 
 /// Arguments of `anvil tx decode`.
@@ -462,6 +472,90 @@ pub struct TxToPsbtArgs {
     /// network data, so the profile is never guessed from the bytes.
     #[arg(long, value_parser = parse_profile)]
     pub profile: ChainProfile,
+}
+
+/// Arguments of `anvil tx rbf-check`.
+#[derive(Debug, Args)]
+pub struct RbfCheckArgs {
+    /// Candidate replacement transaction hex, or `-` to read standard input.
+    pub candidate_tx: String,
+    /// Transactions the candidate replaces, hex (repeatable). Omitting the
+    /// flag means the candidate replaces nothing, and the verdict reports
+    /// exactly that (the BIP 125 conflicts failure).
+    #[arg(long = "replaced", value_name = "TX")]
+    pub replaced: Vec<String>,
+    /// Chain profile shown as report context; the BIP 125 rules are
+    /// profile-independent.
+    #[arg(long, value_parser = parse_profile)]
+    pub profile: ChainProfile,
+    /// Incremental relay fee in whole satoshis per vbyte for the bandwidth
+    /// rule (Core's default 1).
+    #[arg(long, default_value_t = DEFAULT_INCREMENTAL_RELAY_FEE_SAT_PER_VBYTE)]
+    pub incremental_relay: u64,
+    /// Previous output value per outpoint as TXID:VOUT:SATS (repeatable),
+    /// covering every input of the candidate AND of every replaced
+    /// transaction. Without full coverage the fee rules are UNDECIDABLE and
+    /// the verdict says so; no fee is ever fabricated.
+    #[arg(long = "prevout", value_name = "TXID:VOUT:SATS")]
+    pub prevout: Vec<String>,
+    /// Outpoints known to be confirmed, TXID:VOUT (repeatable). A candidate
+    /// input that no replaced transaction spends and this list does not
+    /// name counts as a new unconfirmed input: missing knowledge rejects,
+    /// never allows.
+    #[arg(long = "confirmed", value_name = "TXID:VOUT")]
+    pub confirmed: Vec<String>,
+    /// Output format.
+    #[arg(long, value_enum, default_value_t = Format::Human)]
+    pub format: Format,
+}
+
+/// Arguments of `anvil tx cpfp`.
+#[derive(Debug, Args)]
+pub struct CpfpArgs {
+    /// Child transaction hex (the fee sponsor), or `-` to read standard
+    /// input.
+    pub child_tx: String,
+    /// Parent transactions the child lifts, hex (repeatable, at least one).
+    #[arg(long = "parent", required = true, value_name = "TX")]
+    pub parents: Vec<String>,
+    /// Target fee rate in whole satoshis per vbyte.
+    #[arg(long)]
+    pub target: u64,
+    /// Chain profile shown as report context; the fee arithmetic is
+    /// profile-independent.
+    #[arg(long, value_parser = parse_profile)]
+    pub profile: ChainProfile,
+    /// Previous output value per outpoint as TXID:VOUT:SATS (repeatable),
+    /// covering every input of the child AND of every parent. Without full
+    /// coverage the package fee is unknown and no rate is fabricated.
+    #[arg(long = "prevout", value_name = "TXID:VOUT:SATS")]
+    pub prevout: Vec<String>,
+    /// Output format.
+    #[arg(long, value_enum, default_value_t = Format::Human)]
+    pub format: Format,
+}
+
+/// Arguments of `anvil tx replay-check`.
+#[derive(Debug, Args)]
+pub struct ReplayCheckArgs {
+    /// First transaction hex (the original), or `-` to read standard input.
+    pub tx_a: String,
+    /// Second transaction hex (the candidate), or `-` to read standard
+    /// input.
+    pub tx_b: String,
+    /// Chain profile the first transaction belongs to (report context: the
+    /// analysis is structural and reads no rule data).
+    #[arg(long, value_parser = parse_profile)]
+    pub profile: ChainProfile,
+    /// Chain profile the second (candidate) transaction belongs to.
+    /// Defaults to Mainnet, the Bitcoin counterpart of every current
+    /// profile (all are Bitcoin-family chains). The chosen pair is echoed
+    /// in the report, never guessed silently.
+    #[arg(long, value_parser = parse_profile)]
+    pub against_profile: Option<ChainProfile>,
+    /// Output format.
+    #[arg(long, value_enum, default_value_t = Format::Human)]
+    pub format: Format,
 }
 
 /// The replay-mark payload sources: exactly one, chosen explicitly. There

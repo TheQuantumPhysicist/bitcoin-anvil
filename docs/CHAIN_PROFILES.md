@@ -84,6 +84,13 @@ anvil psbt extract "$(cat finalized.base64)" > marked-tx.hex
 # 7. Validate and read back the mark locally.
 anvil tx validate "$(cat marked-tx.hex)" --profile mainnet
 anvil tx decode "$(cat marked-tx.hex)" --profile mainnet   # the OP_RETURN row
+
+# 8. Verify the mark locally (the replay-check step): the original spend
+#    against the marked candidate. The expected verdict is `marked` with
+#    the canonical mark counted once; `replayable-pair` means the mark is
+#    missing, `same-tx` that nothing was appended, `distinct` that the two
+#    transactions do not even share an outpoint.
+anvil tx replay-check <ORIGINAL-TX-HEX|-> "$(cat marked-tx.hex)" --profile mainnet
 ```
 
 Raw-transaction variant: when the wallet exported raw hex instead of a PSBT,
@@ -100,8 +107,8 @@ creator semantics; see the boundary note below).
 Honest boundaries of today's surface:
 
 - Local (offline): inspection, marking, construction, finalization,
-  extraction, validation, decode -- steps 2, 3, 4, 6, 7, plus the raw-tx
-  variant's `to-psbt` construction.
+  extraction, validation, decode, and the replay-check verification --
+  steps 2, 3, 4, 6, 7, 8, plus the raw-tx variant's `to-psbt` construction.
 - Needs the wallet/hardware: the initial unsigned PSBT export, the device
   signing, and the import of the signed PSBT -- steps 1 and 5.
 - The raw-tx path's `to-psbt` construction records what the transaction
@@ -116,5 +123,8 @@ Honest boundaries of today's surface:
   (and which rule, and since which activation) is NOT verified by this
   recipe: the replay analysis that answers it is the Phase 4 deliverable
   and must be checked against the pinned reference node implementations.
-  Until then, treat the mark as a structural change whose replay effect is
-  unproven; never claim replay protection without that evidence.
+  `anvil tx replay-check` (step 8) verifies the mark's STRUCTURE only --
+  the marked candidate shares the original's outpoints and carries the
+  mark -- and states that boundary in its report; until the pinned-node
+  verification lands, treat the mark as a structural change whose replay
+  effect is unproven; never claim replay protection without that evidence.

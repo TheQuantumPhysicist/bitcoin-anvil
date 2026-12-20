@@ -27,8 +27,9 @@
 //!   anvil-chain profiles) validates networks before handing material over.
 //!
 //! Scope of this pass: ECDSA input signing (legacy + segwit v0), BIP 340
-//! key-path signing (taproot), PSBT partial signatures for P2PKH, P2WPKH,
-//! and P2SH-P2WPKH inputs, plain BIP 32 xprv derivation, and legacy
+//! key-path signing (taproot), BIP 341/342 script-path signing over the
+//! taptree seam, PSBT partial signatures for P2PKH, P2WPKH, and
+//! P2SH-P2WPKH inputs, plain BIP 32 xprv derivation, and legacy
 //! Bitcoin signed-message format. BIP 322 is NOT implemented:
 //! TODO(phase-5): BIP 322 message signatures are on the spec's "evaluate"
 //! list; the plan is a separate `bip322` module once the to_spend/to_sign
@@ -44,6 +45,8 @@ mod message;
 mod mode;
 mod psbt;
 mod taproot;
+mod taproot_script;
+mod taptree;
 
 pub use derive::derive_xprv;
 pub use ecdsa::{EcdsaInputSignature, sign_ecdsa_input};
@@ -53,6 +56,8 @@ pub use message::sign_message;
 pub use mode::{ecdsa_type, sighash_type_byte};
 pub use psbt::{PsbtInputSignature, sign_psbt_input};
 pub use taproot::{SchnorrInputSignature, sign_schnorr_input};
+pub use taproot_script::{ScriptPathSignature, sign_script_path_input, validate_control_block};
+pub use taptree::{Taptree, TaptreeError, TaptreeSpend};
 
 #[cfg(test)]
 mod fixtures;

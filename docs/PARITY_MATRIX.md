@@ -20,12 +20,12 @@
 | P2WSH address | test vector only (P2WSH creation absent from tx builder) | Phase 1 | Full support, unlike Coinbin. |
 | Bech32m (BIP350) / witness v1 | absent | Phase 1 (encoding), Phase 5 (taproot addresses) | |
 | BIP32 xprv/xpub inspect + derive | `coinjs.hd()` (master = `SHA256(passphrase)` or RNG; no BIP39) | Phase 1 (inspect), Phase 5 (derivation) | BIP39 evaluated separately in Phase 5. |
-| BIP39 mnemonics | absent | Phase 5, evaluate | Spec section 13: evaluate optional support. |
+| BIP39 mnemonics | absent | Phase 5, evaluate | Spec section 13: evaluate optional support. Evaluated (T5, deferred): the engine has no BIP 39 support; a correct implementation needs the 2048-word list plus PBKDF2-HMAC-SHA512, i.e. an audited external crate or a reviewed vendored wordlist and KDF — a new dependency, which lands only after docs/DEPENDENCIES.md review and approval. Hand-rolling PBKDF2 would violate the no-homegrown-crypto rule. Deferred; see KNOWN_LIMITATIONS.md. |
 | Multisig P2SH address + redeem script | `coinjs.pubkeys2MultisigAddress` (UI allows 15 keys, code caps M at 8 silently) | Phase 1 (script), Phase 2 (workbench) | No silent cap; explicit error past limits. Implemented: bare-multisig output builder (`anvil tx edit` / `psbt edit add-multisig-output`, assembler-built, m in 1..=n, n at most 20, >3-key standardness warning) + P2SH-from-redeem-script address encode (`anvil address encode p2sh-script`). |
 | CLTV timelocked P2SH ("hodl") | `coinjs.simpleHodlAddress` | Phase 2 | Add CSV too (absent in Coinbin). |
 | Stealth addresses (v42) | `tx.addstealth` | Not planned initially | Niche; revisit on request. |
 | Message sign/verify (Bitcoin signed message) | absent | Phase 5, evaluate incl. BIP 322 | |
-| Output descriptors | absent | Phase 5 | Via rust-miniscript, separate dependency review. |
+| Output descriptors | absent | Phase 5 | Via rust-miniscript, separate dependency review. Evaluated (T5, deferred): descriptor parsing, the checksum, and miniscript policy semantics are exactly the interoperability surface a hand-rolled subset gets subtly wrong; the capable implementation is `rust-miniscript` (new dependency, section 2 of DEPENDENCIES.md) — deferred until that dependency is reviewed and approved. |
 
 ## 2. Transaction operations
 
@@ -36,7 +36,7 @@
 | Edit any field (version, inputs, outputs, sequence, locktime) | partial (UI subset) | Phase 1 | Spec section 8 is the contract; never auto-reorder. Implemented: tx-layer set/remove/reorder ops, psbt-layer add/remove/set ops, both with typed invalidation reports. |
 | Sign legacy (ECDSA, RFC 6979, low-S) | `r.transactionSig`, `deterministicK` | Phase 5 | Signing is isolated from editing per spec section 6. |
 | Sign SegWit v0 | `signsegwit` (has a SIGHASH_SINGLE bug, stale loop var) | Phase 5 | Correct implementation; fuzz BIP 143 vectors. |
-| Sighash types ALL/NONE/SINGLE/ANYONECANPAY | UI selector, SIGHASH_SINGLE legacy path crashes on index >= outs | Phase 2 (sighash lab) | Also SIGHASH_DEFAULT for taproot. |
+| Sighash types ALL/NONE/SINGLE/ANYONECANPAY | UI selector, SIGHASH_SINGLE legacy path crashes on index >= outs | Phase 2 (sighash lab) | Also SIGHASH_DEFAULT for taproot. Evaluated (T5, deferred): SIGHASH_UNIFIED is a draft (non-deployed) proposal with no consensus activation and no engine support; the mode layer already refuses it as a typed error. Revisit only if standardized. |
 | Fee display (inputs - outputs) | readonly field | Phase 1 | Integer satoshis only; no float. |
 | Fee estimation (sat/vbyte) | `feeStats()` from coinb.in API | Phase 4 (node RPC only) | No third-party APIs. Implemented: `anvil rpc fee --target N` over the node's `estimatesmartfee` (anvil-rpc); the decimal feerate token is parsed into integer sat/kvB with integer arithmetic (no float on the path) and reported as exact sat/kvB + floor sat/vB; an insufficient estimate is a typed refusal quoting the node's errors, never a fabricated rate. |
 | RBF signaling toggle | sequence `0xfffffffe` | Phase 1 (field), Phase 4 (RBF workflows) | |
@@ -45,14 +45,15 @@
 | Nonzero-value OP_RETURN | possible, no warning | Phase 1 | Default 0 + unrecoverable-funds warning. Implemented (`NonzeroOpReturnValue` warning, both layers). |
 | Timelock (nLockTime) | field + auto-set from hodl script | Phase 1 | |
 | Tx rebuild for RBF (replace by txid) | `tx.getTransaction` via coinb.in | Phase 4 | Requires UTXO source: node RPC only. |
-| RBF replacement check (BIP 125 rules) | absent | Phase 4 | Library slice landed: `anvil-analysis::check_replacement` -- signal detection (explicit + legacy paths), conflicts non-empty, 100-conflict bound, strictly-higher absolute fee, fee-plus-bandwidth rate, no new unconfirmed inputs; typed per-rule failures, no bools. CLI wiring queued. |
-| CPFP package analysis | absent | Phase 4 | Library slice landed: `anvil-analysis::effective_fee_rate` / `lift_requirement` over the (child, parents) or (parent, children) shape; exact integer satoshis over integer vbytes, rational rates, exact lift amounts. CLI wiring queued. |
+| RBF replacement check (BIP 125 rules) | absent | Phase 4 | Library slice landed: `anvil-analysis::check_replacement` -- signal detection (explicit + legacy paths), conflicts non-empty, 100-conflict bound, strictly-higher absolute fee, fee-plus-bandwidth rate, no new unconfirmed inputs; typed per-rule failures, no bools. CLI wired: `anvil tx rbf-check <CANDIDATE_TX|-> --replaced TX... --profile NAME [--incremental-relay N]` renders the typed verdict (allowed / rejected with each rule's evidence; fee-undecidable without full prevout coverage, missing outpoints named) as human + JSON; every verdict exits 0, malformed input 3. |
+| CPFP package analysis | absent | Phase 4 | Library slice landed: `anvil-analysis::effective_fee_rate` / `lift_requirement` over the (child, parents) or (parent, children) shape; exact integer satoshis over integer vbytes, rational rates, exact lift amounts. CLI wired: `anvil tx cpfp <CHILD_TX|-> --parent TX... --target N --profile NAME` reports the package effective rate (sats over vbytes, floor named) and the exact lift (already-at-target / additional satoshis) as human + JSON; unknown prevout coverage renders fee-unknown with the missing outpoints, never a fabricated rate. |
 | TXID computation | absent (shows API-returned txid) | Phase 1 | Compute locally, always. |
 | Byte-level structural view (offsets, varints) | absent | Phase 1 | Spec section 7. |
 | Tx diff view | absent | Phase 3 | Spec section 8. |
 | Undo/redo edits | absent | Phase 3 (UI), core ops pure in Phase 1 | |
 | Structurally parse SegWit/Taproot txs | segwit yes; taproot no | Phase 1 (parse), Phase 5 (taproot full) | |
-| PSBT | absent entirely | Phase 2 | Spec section 10: BIP 174/370/371. Implemented: parse/inspect/combine/finalize/extract/edit/sign over `anvil-psbt` (BIP 174 v0), plus the construct seam (`anvil tx to-psbt`: BIP 174 creator semantics -- unsigned tx in, empty maps, no UTXO data recorded, scriptSig/witness-carrying inputs refused). |
+| Taproot signing (BIP 341/342 key-path and script-path) | absent | Phase 5 (taproot full) | Anvil-only capability (Coinbin predates taproot). Implemented (T5): `anvil-sign` — taptree construction with duplicate-leaf refusal and control-block build/verify (`taptree`), key-path signing with the tweaked keypair and output-key check (`taproot`; BIP 341 wallet test vectors reproduce witness bytes exactly), script-path signing with control-block validation and per-leaf sighash (`taproot_script`; BIP 341/342 digest via the engine's sighash cache), typed refusals for unmodeled corners (OP_CODESEPARATOR or malformed leaves, future leaf versions, output-key mismatch), randomized all-mode round trips. |
+| PSBT | absent entirely | Phase 2 | Spec section 10: BIP 174/370/371. Implemented: parse/inspect/combine/finalize/extract/edit/sign over `anvil-psbt` (BIP 174 v0), plus the construct seam (`anvil tx to-psbt`: BIP 174 creator semantics -- unsigned tx in, empty maps, no UTXO data recorded, scriptSig/witness-carrying inputs refused). Implemented (T5): minimal PSBT v2 (BIP 370) in `anvil-psbt` `v2` — structural parse/validate/serialize against the BIP's own valid and invalid vectors (byte-exact round trips, unmodeled pairs preserved verbatim, required-field/locktime-range rules, unsigned-tx prohibition, v0-parse refusal of v2 global fields); the v2 sign/update/finalize WORKFLOW stays on v0 (see KNOWN_LIMITATIONS.md). BIP 371 taproot PSBT fields pass through unmodeled. |
 | External signer flow (Sparrow) | absent | Phase 2 | Mandatory test workflow, spec section 19. |
 
 ## 3. Script operations
@@ -62,7 +63,7 @@
 | Redeem script classify (multisig / segwit / hodl) | `decodeRedeemScript` | Phase 2 |
 | Script hex <-> asm | partial (verify tab display) | Phase 2 (full assembler + disassembler) |
 | Arbitrary custom ScriptPubKey / ScriptSig | limited (raw hex outputs) | Phase 2 |
-| Script debugger | absent | Later milestone, spec section 11 |
+| Script debugger | absent | Later milestone, spec section 11. Implemented (T5): `anvil-script` `trace` — a single-step interpreter TRACE (recorded pc, opcode form, observed stack/altstack sizes), typed per-rule failure classes traced to interpreter.cpp line numbers, a `Truncated` verdict at the 1000-step lab bound, and transaction-context opcodes (CHECKSIG family, CLTV/CSV) refused at a typed boundary; randomized never-panic runs over arbitrary scripts. |
 | Nonminimal pushes / nonstandard scripts | rejected implicitly | Phase 2: allowed with explicit warnings |
 
 ## 4. Network surface (rejected by design)
@@ -87,7 +88,7 @@
 | Litecoin, Dogecoin, Shadowcash (version bytes only) | yes | Not planned; spec section 15 scope is Bitcoin networks + XBT investigation |
 | Custom version bytes | yes (settings) | Phase 4 (chain profiles make this structural) | The per-profile version-byte tables (pubkey-hash / script-hash / WIF / xprv / xpub) are now data in one home (`anvil-chain` `versions` module); user-supplied custom bytes stay Phase 4. |
 | Testnet4 / Signet / Regtest | no | Phase 1 (params), Phase 4 (regtest integration tests) |
-| BTC/XBT replay analysis | absent | Phase 4 (spec section 15 motivating use case). Implemented: the replay-mark recipe (`anvil tx replay-mark` / `psbt edit replay-mark` + the docs/CHAIN_PROFILES.md recipe) and the rule-level structural analysis library slice (`anvil-analysis::replay_exposure`: Distinct / SameTx / ReplayablePair / Marked, shared-outpoint and output-relation report); CLI rendering of the report is queued. Whether the mark invalidates a transaction on the restrictive chain stays UNVERIFIED until checked against pinned reference nodes. |
+| BTC/XBT replay analysis | absent | Phase 4 (spec section 15 motivating use case). Implemented: the replay-mark recipe (`anvil tx replay-mark` / `psbt edit replay-mark` + the docs/CHAIN_PROFILES.md recipe), the rule-level structural analysis library slice (`anvil-analysis::replay_exposure`: Distinct / SameTx / ReplayablePair / Marked, shared-outpoint and output-relation report), and its CLI rendering `anvil tx replay-check <TX_A|-> <TX_B|-> --profile NAME [--against-profile NAME]` -- the recipe's final local verification step. Whether the mark invalidates a transaction on the restrictive chain stays UNVERIFIED until checked against pinned reference nodes. |
 | Consensus vs policy distinction | absent (no local validation at all) | Phase 1 onward (explicit validity layers, spec section 7) |
 
 ## 6. Legacy Coinbin behaviors deliberately rejected

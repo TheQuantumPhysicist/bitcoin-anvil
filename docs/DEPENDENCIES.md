@@ -8,7 +8,7 @@
 
 | Crate | Version | Provenance | Purpose | Notes |
 |---|---|---|---|---|
-| `bitcoin` | 0.32.102 (stable track) | rust-bitcoin organization, CC0-1.0 | Transaction/Script/Amount/BIP32 types, consensus serialization | serde feature enabled for CLI JSON. Pulls: `secp256k1 0.29.x`, `bech32 0.11.x`, `bitcoin_hashes 0.14.x`, `bitcoin-units`, `hex-conservative`. The 0.33 series is beta; stay on 0.32.x until stable. |
+| `bitcoin` | 0.32.103 (stable track) | rust-bitcoin organization, CC0-1.0 | Transaction/Script/Amount/BIP32 types, consensus serialization | serde feature enabled for CLI JSON. Pulls: `secp256k1 0.29.x`, `bech32 0.11.x`, `bitcoin_hashes 0.14.x`, `bitcoin-units`, `hex-conservative`. The 0.33 series is beta; stay on 0.32.x until stable. (Version note: the lockfile carries 0.32.103; the 0.32 line's Psbt is v0-only — BIP 370 v2 is implemented natively in anvil-psbt, no new dependency.) |
 | `secp256k1` | 0.29.x (pulled by bitcoin) | rust-bitcoin org; FFI to Bitcoin Core's C libsecp256k1 | ECDSA/Schnorr verification, key types | C library is the reference implementation used by Bitcoin Core; built from source via `cc`. |
 | `strum` | 0.28 | Peternator (MIT) | Derives for enum<->name, EnumIter per RULES.md | |
 | `thiserror` | 2.x | dtolnay (Apache-2.0/MIT) | Library error enums | |
@@ -33,6 +33,16 @@
 - `openssl` / `ring`: unnecessary; libsecp256k1 + `bitcoin_hashes` cover the primitive set.
 - Any crate implementing Bitcoin script/tx logic from scratch (we would duplicate rust-bitcoin).
 - Procedural-macro-heavy stacks beyond the four above.
+
+## 3a. Evaluated and deferred (T5)
+
+Evaluations written per the dependency law (evaluate before anything lands); NONE of these was added.
+
+| Crate | Evaluated for | Verdict | Rationale |
+|---|---|---|---|
+| `bitcoinconsensus` (libbitcoinconsensus via the maintained Rust binding) | Script debugger consensus verdicts (spec section 11) | Deferred | It would give a C-linked consensus `VerifyScript` verdict, but NOT a step-level trace; the two are complementary. The trace module implements the interpreter model against the assembler's types with the deviation boundary documented in KNOWN_LIMITATIONS.md. Adding it later is additive (one typed verdict source), so nothing here blocks it. NOT added: no C-library build dependency is taken without explicit approval. |
+| `bip39` crate | BIP 39 mnemonic evaluation (Phase 5) | Deferred | Brings its own wordlist + PBKDF2 via `sha2`/`hmac` stacks; the transitive crypto surface duplicates `bitcoin_hashes` and needs its own review. Without it, BIP 39 stays unavailable (PARITY_MATRIX row). |
+| `miniscript` (`rust-miniscript`) | Output descriptors + miniscript analysis (Phase 5) | Deferred | Already listed in section 2 as a Phase 5 candidate; T5's evaluation confirms there is no lighter dependency that implements the descriptor CHECKSUM and policy semantics correctly. Stays a candidate requiring review; not landed. |
 
 ## 4. Review process
 

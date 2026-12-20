@@ -1078,3 +1078,193 @@ fn signature_layer_line(layer: &anvil_core::SignatureLayer) -> String {
         }
     }
 }
+
+/// Renders the BIP 125 replacement check: the event (candidate, replaced
+/// set, relay parameter) and the verdict with every failure's evidence.
+/// Both allowed and rejected are analysis results; the undecidable state
+/// names the missing prevout outpoints.
+pub fn rbf_check(report: &crate::reports::RbfCheckReport) -> String {
+    let mut out = String::new();
+    out.push_str(&format!("profile: {}\n", report.profile));
+    out.push_str(&format!(
+        "incremental relay: {} sat/vbyte\n",
+        report.incremental_relay_sat_per_vbyte
+    ));
+    out.push_str(&format!(
+        "candidate: {} vsize {} vbytes fee {}\n",
+        report.candidate.txid,
+        report.candidate.vsize,
+        fee_line(&report.candidate.fee).trim_end()
+    ));
+    for (index, row) in report.replaced.iter().enumerate() {
+        out.push_str(&format!(
+            "replaced {index}: {} vsize {} vbytes, {}",
+            row.txid,
+            row.vsize,
+            fee_line(&row.fee)
+        ));
+    }
+    match &report.verdict {
+        crate::reports::RbfVerdictReport::Allowed => out.push_str("verdict: allowed\n"),
+        crate::reports::RbfVerdictReport::Rejected { failures } => {
+            out.push_str("verdict: rejected\n");
+            for failure in failures {
+                out.push_str(&failure_line(failure));
+            }
+        }
+        crate::reports::RbfVerdictReport::FeeUndecidable { missing_prevouts } => {
+            out.push_str(&format!(
+                "verdict: fee undecidable (fee rules undecided; {} prevout value(s) missing)\n",
+                missing_prevouts.len()
+            ));
+            for outpoint in missing_prevouts {
+                out.push_str(&format!("missing prevout: {outpoint}\n"));
+            }
+        }
+    }
+    out
+}
+
+/// One failed BIP 125 rule with its evidence, same facts as the JSON.
+fn failure_line(failure: &crate::reports::RbfFailureReport) -> String {
+    match failure {
+        crate::reports::RbfFailureReport::ReplacedTxNotSignaled { txids } => {
+            format!(
+                "failure: replaced_tx_not_signaled (txids: {})\n",
+                txids.join(", ")
+            )
+        }
+        crate::reports::RbfFailureReport::NoConflicts => {
+            String::from("failure: no_conflicts (the candidate replaces nothing)\n")
+        }
+        crate::reports::RbfFailureReport::AbsoluteFee {
+            candidate_fee_sat,
+            minimum_fee_sat,
+        } => format!(
+            "failure: absolute_fee (candidate {candidate_fee_sat} sat, minimum {minimum_fee_sat} sat)\n"
+        ),
+        crate::reports::RbfFailureReport::FeeRate {
+            candidate_fee_sat,
+            minimum_fee_sat,
+        } => format!(
+            "failure: fee_rate (candidate {candidate_fee_sat} sat, minimum {minimum_fee_sat} sat)\n"
+        ),
+        crate::reports::RbfFailureReport::ConflictCount { count, max } => {
+            format!("failure: conflict_count (count {count}, max {max})\n")
+        }
+        crate::reports::RbfFailureReport::NewUnconfirmedInputs { outpoints } => format!(
+            "failure: new_unconfirmed_inputs (outpoints: {})\n",
+            outpoints.join(", ")
+        ),
+    }
+}
+
+/// Renders the CPFP package analysis: members, target, effective rate,
+/// and the exact lift requirement.
+pub fn cpfp(report: &crate::reports::CpfpCheckReport) -> String {
+    let mut out = String::new();
+    out.push_str(&format!("profile: {}\n", report.profile));
+    out.push_str(&format!(
+        "target: {} sat/vbyte\n",
+        report.target_sat_per_vbyte
+    ));
+    out.push_str(&format!(
+        "child: {} vsize {} vbytes, {}",
+        report.child.txid,
+        report.child.vsize,
+        fee_line(&report.child.fee)
+    ));
+    for (index, row) in report.parents.iter().enumerate() {
+        out.push_str(&format!(
+            "parent {index}: {} vsize {} vbytes, {}",
+            row.txid,
+            row.vsize,
+            fee_line(&row.fee)
+        ));
+    }
+    match &report.verdict {
+        crate::reports::CpfpVerdictReport::Analyzed {
+            effective_fee_rate,
+            lift,
+        } => {
+            out.push_str("verdict: analyzed\n");
+            out.push_str(&format!(
+                "effective fee rate: {} sat over {} vbytes ({} sat/vbyte floor)\n",
+                effective_fee_rate.fee_sats,
+                effective_fee_rate.vsize,
+                effective_fee_rate.sat_per_vbyte_floor
+            ));
+            match lift {
+                crate::reports::LiftReport::AlreadyAtTarget => {
+                    out.push_str("lift: already at target\n");
+                }
+                crate::reports::LiftReport::Requires { additional_fee_sat } => {
+                    out.push_str(&format!("lift: requires {additional_fee_sat} more sat\n"))
+                }
+            }
+        }
+        crate::reports::CpfpVerdictReport::FeeUnknown { missing_prevouts } => {
+            out.push_str(&format!(
+                "verdict: fee unknown (package rate and lift undecided; {} prevout value(s) missing)\n",
+                missing_prevouts.len()
+            ));
+            for outpoint in missing_prevouts {
+                out.push_str(&format!("missing prevout: {outpoint}\n"));
+            }
+        }
+    }
+    out
+}
+
+/// Renders the replay exposure: the profile pair, what the transactions
+/// share, how their outputs relate, and the structural verdict.
+pub fn replay_check(report: &crate::reports::ReplayCheckReport) -> String {
+    let mut out = String::new();
+    out.push_str(&format!(
+        "profiles: {} vs {}\n",
+        report.first_profile, report.second_profile
+    ));
+    out.push_str(&format!(
+        "shared outpoints: {}\n",
+        report.shared_outpoints.len()
+    ));
+    for (index, outpoint) in report.shared_outpoints.iter().enumerate() {
+        out.push_str(&format!("outpoint {index}: {outpoint}\n"));
+    }
+    match &report.outputs_relation {
+        crate::reports::OutputsRelationReport::Identical => out.push_str("outputs: identical\n"),
+        crate::reports::OutputsRelationReport::Changed => out.push_str("outputs: changed\n"),
+        crate::reports::OutputsRelationReport::Appended { appended } => {
+            out.push_str("outputs: appended\n");
+            for (index, output) in appended.iter().enumerate() {
+                let shape = match output {
+                    crate::reports::AppendedOutputReport::CanonicalMark => "canonical-mark",
+                    crate::reports::AppendedOutputReport::OtherOpReturn => "other-op-return",
+                    crate::reports::AppendedOutputReport::Other => "other",
+                };
+                out.push_str(&format!("appended {index}: {shape}\n"));
+            }
+        }
+    }
+    match &report.verdict {
+        crate::reports::ReplayVerdictReport::Distinct => {
+            out.push_str("verdict: distinct (no shared outpoint)\n");
+        }
+        crate::reports::ReplayVerdictReport::SameTx => {
+            out.push_str("verdict: same-tx (one transaction, rebroadcast is a no-op)\n");
+        }
+        crate::reports::ReplayVerdictReport::ReplayablePair => {
+            out.push_str("verdict: replayable-pair (shared outpoints, no mark)\n");
+        }
+        crate::reports::ReplayVerdictReport::Marked { coverage } => {
+            out.push_str(&format!(
+                "verdict: marked (canonical marks {}, other marks {})\n",
+                coverage.canonical_marks, coverage.other_marks
+            ));
+            out.push_str(
+                "note: structural fact only; the chain-restriction effect is unverified (docs/CHAIN_PROFILES.md)\n",
+            );
+        }
+    }
+    out
+}

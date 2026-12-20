@@ -50,6 +50,17 @@ pub enum ParseError {
         /// Byte offset where the trailing data begins.
         offset: usize,
     },
+    /// A PSBTv0 carries a PSBTv2-only field type (BIP 370's invalid
+    /// vectors: versions must not mix).
+    #[error(
+        "semantic layer: PSBTv0 carries the PSBTv2 field {field} in the {map} map (BIP 370: versions must not mix)"
+    )]
+    VersionMixing {
+        /// The v2-only field the v0 PSBT carries.
+        field: crate::v2::V2Field,
+        /// Which map carries it.
+        map: crate::v2::FieldMap,
+    },
 }
 
 /// Parse a base64 PSBT, tolerating embedded whitespace and newlines.
@@ -79,7 +90,40 @@ pub fn parse_wire(bytes: &[u8]) -> Result<psbt::Psbt, ParseError> {
     if consumed < bytes.len() {
         return Err(ParseError::TrailingBytes { offset: consumed });
     }
+    refuse_v2_fields(&parsed)?;
     Ok(parsed)
+}
+
+/// Refuse PSBTv2-only field types in the v0 GLOBAL map (BIP 370's
+/// invalid vectors: a v0 PSBT carrying v2 global fields mixes versions).
+/// The input and output maps are deliberately NOT scanned: BIP 174's own
+/// valid vectors use the types BIP 370 later assigned (e.g. 0x0f) as
+/// unknown input fields, so refusing them would reject valid BIP 174
+/// PSBTs; the v2 parser enforces the assigned semantics where the PSBT
+/// declares version 2. The global version field itself (0xfb) is already
+/// refused by the engine's v0 parse.
+fn refuse_v2_fields(parsed: &psbt::Psbt) -> Result<(), ParseError> {
+    for key in parsed.unknown.keys() {
+        if let Some(field) = global_v2_field(key.type_value) {
+            return Err(ParseError::VersionMixing {
+                field,
+                map: crate::v2::FieldMap::Global,
+            });
+        }
+    }
+    Ok(())
+}
+
+/// The v2-only global field with this type, if any.
+fn global_v2_field(type_value: u8) -> Option<crate::v2::V2Field> {
+    match type_value {
+        crate::v2::GLOBAL_TX_VERSION => Some(crate::v2::V2Field::TxVersion),
+        crate::v2::GLOBAL_FALLBACK_LOCKTIME => Some(crate::v2::V2Field::FallbackLocktime),
+        crate::v2::GLOBAL_INPUT_COUNT => Some(crate::v2::V2Field::InputCount),
+        crate::v2::GLOBAL_OUTPUT_COUNT => Some(crate::v2::V2Field::OutputCount),
+        crate::v2::GLOBAL_TX_MODIFIABLE => Some(crate::v2::V2Field::TxModifiable),
+        _ => None,
+    }
 }
 
 /// The magic is `psbt` followed by the 0xff separator.

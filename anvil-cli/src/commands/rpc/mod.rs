@@ -24,8 +24,7 @@ use anvil_rpc::{
     estimate_smart_fee, expected_chain_name, get_blockchain_info, get_tx_out, send_raw_transaction,
 };
 use bitcoin::hex::FromHex as _;
-use bitcoin::{Amount, Network, OutPoint, ScriptBuf, Txid};
-use std::str::FromStr as _;
+use bitcoin::{Amount, Network, OutPoint, ScriptBuf};
 
 /// Runs one `anvil rpc ...` invocation.
 pub fn run(command: RpcCommand) -> Result<Output, CliError> {
@@ -79,7 +78,7 @@ pub fn utxos(args: RpcUtxosArgs) -> Result<Output, CliError> {
     let outpoints: Vec<OutPoint> = args
         .outpoints
         .iter()
-        .map(|spec| parse_outpoint(spec))
+        .map(|spec| super::parse_outpoint(spec))
         .collect::<Result<_, _>>()?;
     let config = load_config(&args.config)?;
     let client = build_client(&config, args.profile)?;
@@ -321,23 +320,6 @@ fn user_pass_from_text(text: &str) -> Result<(String, String), CliError> {
     };
     let password = rest.trim();
     Ok((username.to_owned(), password.to_owned()))
-}
-
-/// One `TXID:VOUT` outpoint; content-level validation is a data error (3),
-/// like every other value the CLI interprets.
-fn parse_outpoint(spec: &str) -> Result<OutPoint, CliError> {
-    let Some((txid, vout)) = spec.split_once(':') else {
-        return Err(CliError::msg(format!(
-            "malformed outpoint {spec:?}: expected TXID:VOUT"
-        )));
-    };
-    let txid = Txid::from_str(txid).map_err(CliError::data)?;
-    let vout: u32 = vout.parse().map_err(|_| {
-        CliError::msg(format!(
-            "malformed outpoint {spec:?}: vout {vout:?} is not a u32"
-        ))
-    })?;
-    Ok(OutPoint::new(txid, vout))
 }
 
 /// The exit-code classification of an RPC failure: the transport failing

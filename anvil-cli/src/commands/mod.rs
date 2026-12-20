@@ -76,6 +76,24 @@ fn parse_txid(txid: &str) -> Result<Txid, CliError> {
     Txid::from_str(txid).map_err(CliError::data)
 }
 
+/// One `TXID:VOUT` outpoint; content-level validation is a data error (3),
+/// like every other value the CLI interprets. Shared by `rpc utxos` and
+/// `tx rbf-check --confirmed`.
+fn parse_outpoint(spec: &str) -> Result<OutPoint, CliError> {
+    let Some((txid, vout)) = spec.split_once(':') else {
+        return Err(CliError::msg(format!(
+            "malformed outpoint {spec:?}: expected TXID:VOUT"
+        )));
+    };
+    let txid = parse_txid(txid)?;
+    let vout: u32 = vout.parse().map_err(|_| {
+        CliError::msg(format!(
+            "malformed outpoint {spec:?}: vout {vout:?} is not a u32"
+        ))
+    })?;
+    Ok(OutPoint::new(txid, vout))
+}
+
 /// Output value in satoshis, guarded against the engine's consensus money
 /// cap so an impossible amount never reaches an edit or a spec.
 fn checked_amount(value_sats: u64) -> Result<Amount, CliError> {

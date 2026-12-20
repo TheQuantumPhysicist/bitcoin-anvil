@@ -91,6 +91,41 @@ pub enum SignError {
         /// The algorithm the digest was computed with.
         found: SighashAlgorithm,
     },
+    /// The control block's leaf version is a reserved future version; BIP
+    /// 342 defines CHECKSIG semantics only for 0xC0, so the signature's
+    /// meaning at spend time is undefined.
+    #[error("tapscript leaf version {version:#04x} is a reserved future version")]
+    TaprootFutureLeafVersion {
+        /// The rejected leaf-version byte.
+        version: u8,
+    },
+    /// The tweaked output key does not match the prevout scriptPubKey's
+    /// output key: the caller's merkle root or secret does not belong to
+    /// the output being spent, so the signature could never verify.
+    #[error("the tweaked output key does not match the prevout's output key")]
+    TaprootOutputKeyMismatch,
+    /// The control block does not prove the leaf script inside the prevout
+    /// output key's taptree (BIP 341's script-path validation fails).
+    #[error("control block does not commit the leaf script to the prevout's output key")]
+    TaprootControlBlockNotCommitted,
+    /// The prevout scriptPubKey is not a P2TR output, so it carries no
+    /// output key for control-block validation.
+    #[error("input {input}: prevout scriptPubKey is not P2TR")]
+    TaprootPrevoutNotTaproot {
+        /// The input whose prevout script is not P2TR.
+        input: usize,
+    },
+    /// The leaf script executes OP_CODESEPARATOR, which shifts the sighash
+    /// to the executed separator position; the engine's digest models no
+    /// separator executed, so the digest would not match the spend.
+    #[error(
+        "leaf script contains OP_CODESEPARATOR; the digest depends on the executed separator position"
+    )]
+    TaprootLeafScriptCodeSeparator,
+    /// The leaf script is not a parseable script (a push runs past the
+    /// end), so it can never execute as written.
+    #[error("leaf script is not parseable (a push runs past the script end)")]
+    TaprootLeafScriptMalformed,
     /// Deriving `requested` more steps would push the BIP 32 depth byte
     /// past its 255 maximum (depth is one byte).
     #[error(

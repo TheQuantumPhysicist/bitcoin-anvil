@@ -424,7 +424,10 @@ fn profile_names_parse_case_insensitively() {
             | crate::cli::TxSubcommand::Diff(_)
             | crate::cli::TxSubcommand::Edit(_)
             | crate::cli::TxSubcommand::ReplayMark(_)
-            | crate::cli::TxSubcommand::ToPsbt(_) => panic!("wrong subcommand"),
+            | crate::cli::TxSubcommand::ToPsbt(_)
+            | crate::cli::TxSubcommand::RbfCheck(_)
+            | crate::cli::TxSubcommand::Cpfp(_)
+            | crate::cli::TxSubcommand::ReplayCheck(_) => panic!("wrong subcommand"),
         },
         crate::cli::Command::Script(_)
         | crate::cli::Command::Address(_)

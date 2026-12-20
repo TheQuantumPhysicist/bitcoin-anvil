@@ -105,6 +105,241 @@ pub enum ReplayMarkFee {
     },
 }
 
+/// One transaction's analysis facts for `tx rbf-check` and `tx cpfp`:
+/// identity, size, and the fee view over the supplied prevout values
+/// (exact or unknown-with-missing-count, never fabricated).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct AnalysisTxRow {
+    /// txid, display order.
+    pub txid: String,
+    /// Virtual size in vbytes.
+    pub vsize: usize,
+    /// Fee view over the supplied prevout values.
+    pub fee: FeeReport,
+}
+
+/// `anvil tx rbf-check` report: the parsed event (candidate, replaced set,
+/// relay parameter) and the BIP 125 verdict. Mirrors anvil-analysis's
+/// typed verdict, which carries no serde surface of its own.
+#[derive(Debug, serde::Serialize)]
+pub struct RbfCheckReport {
+    /// Requested profile (context labeling; the rules are
+    /// profile-independent).
+    pub profile: String,
+    /// The incremental relay fee the bandwidth rule used, whole sat/vbyte.
+    pub incremental_relay_sat_per_vbyte: u64,
+    /// The candidate replacement transaction.
+    pub candidate: AnalysisTxRow,
+    /// The replaced transactions, in command-line order.
+    pub replaced: Vec<AnalysisTxRow>,
+    /// The BIP 125 decision.
+    pub verdict: RbfVerdictReport,
+}
+
+/// The BIP 125 verdict, mirrored from anvil-analysis's `RbfVerdict` plus
+/// the CLI's third state: without full prevout coverage the fee rules are
+/// UNDECIDABLE (the library's plain-data shape has no unknown-fee state,
+/// so the check runs only over fully covered fee data).
+#[derive(Debug, serde::Serialize)]
+#[serde(tag = "verdict", rename_all = "snake_case")]
+pub enum RbfVerdictReport {
+    /// Every rule passes; the replacement is valid per BIP 125.
+    Allowed,
+    /// At least one rule fails; every failure is reported, in rule order.
+    Rejected {
+        /// The failed rules with their evidence.
+        failures: Vec<RbfFailureReport>,
+    },
+    /// Fee rules undecided: some input's prevout value was not supplied.
+    /// The missing outpoints are named; nothing is guessed.
+    FeeUndecidable {
+        /// The outpoints whose prevout value was not supplied, sorted.
+        missing_prevouts: Vec<String>,
+    },
+}
+
+/// One failed BIP 125 rule with its evidence, mirrored from
+/// anvil-analysis's `RbfRuleFailure` (exhaustively, so an upstream rule
+/// addition fails the build here too).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(tag = "rule", rename_all = "snake_case")]
+pub enum RbfFailureReport {
+    /// Every replaced transaction must signal replaceability.
+    ReplacedTxNotSignaled {
+        /// The txids of the replaced transactions that did not signal.
+        txids: Vec<String>,
+    },
+    /// The candidate replaces nothing.
+    NoConflicts,
+    /// The candidate's fee is not strictly higher than the replaced fees.
+    AbsoluteFee {
+        /// The candidate's fee in satoshis.
+        candidate_fee_sat: u64,
+        /// The smallest qualifying fee in satoshis.
+        minimum_fee_sat: u64,
+    },
+    /// The candidate's fee does not cover its own bandwidth at the
+    /// incremental relay fee.
+    FeeRate {
+        /// The candidate's fee in satoshis.
+        candidate_fee_sat: u64,
+        /// The smallest qualifying fee in satoshis.
+        minimum_fee_sat: u64,
+    },
+    /// Too many replaced transactions (BIP 125's anti-DoS bound).
+    ConflictCount {
+        /// How many transactions the event replaces.
+        count: usize,
+        /// The BIP 125 bound.
+        max: usize,
+    },
+    /// Candidate inputs that are neither spent by a replaced transaction
+    /// nor known confirmed.
+    NewUnconfirmedInputs {
+        /// The candidate inputs that satisfy neither condition, sorted.
+        outpoints: Vec<String>,
+    },
+}
+
+/// `anvil tx cpfp` report: the package members, the target, and the
+/// package verdict (effective rate + exact lift, or the unknown-fee
+/// state).
+#[derive(Debug, serde::Serialize)]
+pub struct CpfpCheckReport {
+    /// Requested profile (context labeling; the arithmetic is
+    /// profile-independent).
+    pub profile: String,
+    /// The target rate the lift is measured against, whole sat/vbyte.
+    pub target_sat_per_vbyte: u64,
+    /// The paying child.
+    pub child: AnalysisTxRow,
+    /// The lifted parents, in command-line order.
+    pub parents: Vec<AnalysisTxRow>,
+    /// The package decision.
+    pub verdict: CpfpVerdictReport,
+}
+
+/// The CPFP package verdict: the fee analysis when every member's fee is
+/// decidable, the explicit unknown state otherwise (never a fabricated
+/// rate).
+#[derive(Debug, serde::Serialize)]
+#[serde(tag = "verdict", rename_all = "snake_case")]
+pub enum CpfpVerdictReport {
+    /// The package's effective fee rate and the exact lift requirement.
+    Analyzed {
+        /// Every member's fee over every member's vsize.
+        effective_fee_rate: PackageRateReport,
+        /// What the sponsor side must add for the target.
+        lift: LiftReport,
+    },
+    /// Fee undecided: some input's prevout value was not supplied.
+    FeeUnknown {
+        /// The outpoints whose prevout value was not supplied, sorted.
+        missing_prevouts: Vec<String>,
+    },
+}
+
+/// The package's effective fee rate as an exact sat/vbyte fraction plus
+/// its named floor rounding (sats over vbytes, no float).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+pub struct PackageRateReport {
+    /// Pooled package fee in integer satoshis.
+    pub fee_sats: u64,
+    /// Pooled package vsize in vbytes.
+    pub vsize: u64,
+    /// The rate rounded DOWN to whole sat/vbyte.
+    pub sat_per_vbyte_floor: u64,
+}
+
+/// The exact lift requirement, mirrored from anvil-analysis's
+/// `LiftRequirement`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(tag = "lift", rename_all = "snake_case")]
+pub enum LiftReport {
+    /// The package already meets the target.
+    AlreadyAtTarget,
+    /// The sponsor side must add exactly this many satoshis of fee.
+    Requires {
+        /// Additional fee in integer satoshis.
+        additional_fee_sat: u64,
+    },
+}
+
+/// `anvil tx replay-check` report: the replay exposure of a transaction
+/// pair, mirrored from anvil-analysis's `ReplayExposure`. The profiles
+/// name the compared chains; the verdict is a STRUCTURAL fact only and
+/// makes no replay-protection claim.
+#[derive(Debug, PartialEq, Eq, serde::Serialize)]
+pub struct ReplayCheckReport {
+    /// Profile the first transaction belongs to.
+    pub first_profile: String,
+    /// Profile the second (candidate) transaction belongs to.
+    pub second_profile: String,
+    /// Outpoints both transactions spend, sorted and deduplicated,
+    /// TXID:VOUT (display order).
+    pub shared_outpoints: Vec<String>,
+    /// How the two output lists relate.
+    pub outputs_relation: OutputsRelationReport,
+    /// The structural verdict.
+    pub verdict: ReplayVerdictReport,
+}
+
+/// How the two output lists relate, mirrored.
+#[derive(Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(tag = "relation", rename_all = "snake_case")]
+pub enum OutputsRelationReport {
+    /// Identical outputs in identical order.
+    Identical,
+    /// Common prefix preserved; each appended output is classified.
+    Appended {
+        /// The appended outputs in order.
+        appended: Vec<AppendedOutputReport>,
+    },
+    /// Reordered, removed, or modified outputs.
+    Changed,
+}
+
+/// One appended output's shape, mirrored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AppendedOutputReport {
+    /// The canonical zero-value OP_RETURN replay mark.
+    CanonicalMark,
+    /// A zero-value OP_RETURN that is not the canonical mark.
+    OtherOpReturn,
+    /// Any other output, including a nonzero-value OP_RETURN.
+    Other,
+}
+
+/// The structural replay verdict, mirrored.
+#[derive(Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(tag = "verdict", rename_all = "snake_case")]
+pub enum ReplayVerdictReport {
+    /// No shared outpoint: independent spends.
+    Distinct,
+    /// Same txid: one transaction on both chains, rebroadcast is a no-op.
+    SameTx,
+    /// Shared outpoints and no mark: a signature valid on one chain
+    /// replays on the other.
+    ReplayablePair,
+    /// Shared outpoints and the candidate carries at least one mark.
+    /// STRUCTURAL ONLY: the chain-restriction effect stays unverified
+    /// (docs/CHAIN_PROFILES.md).
+    Marked {
+        /// Which marks the candidate carries.
+        coverage: MarkCoverageReport,
+    },
+}
+
+/// The candidate's zero-value OP_RETURN marks, counted by payload.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+pub struct MarkCoverageReport {
+    /// Marks carrying the canonical 81-byte payload.
+    pub canonical_marks: usize,
+    /// Marks carrying any other payload.
+    pub other_marks: usize,
+}
+
 /// `anvil psbt inspect` JSON envelope: the library's full-field inspection
 /// report (flattened, serialized verbatim) plus the fee view computed on the
 /// same seam as `tx decode` -- exact when every input's value is known from

@@ -148,6 +148,9 @@ fn push_total_len(form: u8, data_len: usize) -> usize {
 
 /// Core's `CheckMinimalPush`: would `push_slice`/`push_int` have emitted
 /// this exact encoding?
+///
+/// Shared with the execution trace (the other consumer of the assembler's
+/// model), hence parent-scoped visibility.
 #[cfg_attr(
     samlinter,
     expect(
@@ -155,7 +158,7 @@ fn push_total_len(form: u8, data_len: usize) -> usize {
         reason = "&[u8] is open-ended raw input; the slice wildcard absorbs every non-single-byte shape"
     )
 )]
-fn is_minimal_push(form: u8, data: &[u8]) -> bool {
+pub fn is_minimal_push(form: u8, data: &[u8]) -> bool {
     match form {
         0x00 => data.is_empty(),
         // Direct push: minimal unless a small-number opcode would express

@@ -9,6 +9,7 @@ name = "anvil"
 path = "src/main.rs"
 
 [dependencies]
+anvil-analysis = { workspace = true }
 anvil-chain = { workspace = true }
 anvil-core = { workspace = true }
 anvil-keys = { workspace = true }
