@@ -76,12 +76,65 @@ client/
 ## UI-to-CLI parity mapping
 
 Every UI action maps to its CLI command (the CLI PARITY invariant: the UI
-feature set is a subset of the CLI's, always). Rows land as the app's
-sections are built; the mapping is checked at release.
+feature set is a subset of the CLI's, always). The table is read
+bridge-side: one row per public api function in
+`client/anvil-ui-bridge/src/api/`, naming the runnable CLI command it
+corresponds to. Rows marked **PARITY-GAP** expose a capability NO CLI
+command has yet: surfacing one in the app would break the invariant
+until the CLI gains the op (flagged to the orchestrator; do not surface
+them in the app). The mapping is checked at release.
 
-| UI section | CLI command |
+| Bridge api fn | CLI command (runnable) |
 |---|---|
-| probe section (host/port/profile in; reachability, node version, user agent, named services, height out) | `anvil node probe <HOST> <PORT> --profile NAME [--timeout SECS]` |
+| `api::init_app` | none (bridge lifecycle bootstrap, not a UI capability) |
+| `api::chain_profiles` | the `--profile NAME` flag every command takes (the parser echoes the valid names) |
+| `api/tx::tx_decode` | `anvil tx decode <TX|-> [--profile NAME] [--format json]` |
+| `api/tx::tx_structure` | `anvil tx decode <TX|-> --structure` |
+| `api/tx::tx_validity` | `anvil tx validate <TX|-> --profile NAME` |
+| `api/tx::tx_fee` | `anvil tx decode <TX|-> --prevout TXID:VOUT:SATS...` (the fee view; `tx validate --prevout` too) |
+| `api/tx::tx_dust` | **PARITY-GAP**: no CLI command (dust surfaces only as an `rpc broadcast` `DustOutput` warning) |
+| `api/tx::tx_diff` | `anvil tx diff <A|-> <B|->` |
+| `api/tx::tx_edit_add_input` | `anvil tx edit add-input TXID VOUT SCRIPTSIG SEQ --tx ...` |
+| `api/tx::tx_edit_remove_input` | `anvil tx edit remove-input IDX --tx ...` |
+| `api/tx::tx_edit_replace_input` | **PARITY-GAP**: no `tx edit replace-input` op |
+| `api/tx::tx_edit_reorder_input` | `anvil tx edit reorder-inputs ORDER... --tx ...` |
+| `api/tx::tx_edit_add_output` | `anvil tx edit add-script-output SCRIPTHEX SATS --tx ...` (raw scriptPubKey hex on both sides; `add-output` also takes addresses) |
+| `api/tx::tx_edit_remove_output` | `anvil tx edit remove-output IDX --tx ...` |
+| `api/tx::tx_edit_replace_output` | **PARITY-GAP**: no `tx edit replace-output` op |
+| `api/tx::tx_edit_reorder_output` | `anvil tx edit reorder-outputs ORDER... --tx ...` |
+| `api/tx::tx_edit_set_version` | `anvil tx edit set-version V --tx ...` |
+| `api/tx::tx_edit_set_locktime` | `anvil tx edit set-locktime LT --tx ...` |
+| `api/tx::tx_edit_set_sequence` | `anvil tx edit set-sequence IDX SEQ --tx ...` |
+| `api/psbt::psbt_inspect_base64` | `anvil psbt inspect <PSBT|-> --profile NAME --encoding base64` |
+| `api/psbt::psbt_inspect_hex` | `anvil psbt inspect <PSBT|-> --profile NAME --encoding hex` |
+| `api/psbt::psbt_combine` | `anvil psbt combine <A|-> <B> [MORE...]` |
+| `api/psbt::psbt_finalizability` | `anvil psbt inspect` (the per-input missing-for-finalization report; `anvil psbt finalize` refuses typed) |
+| `api/psbt::psbt_finalize` | `anvil psbt finalize <PSBT|->` (the verdict carries the extracted transaction) |
+| `api/psbt::psbt_add_output` | `anvil psbt edit add-script-output SCRIPTHEX SATS --psbt ...` (also `add-output ADDR\|SCRIPT`) |
+| `api/psbt::psbt_set_value` | `anvil psbt edit set-value IDX SATS --psbt ...` |
+| `api/psbt::psbt_set_script_pubkey` | **PARITY-GAP**: no `psbt edit set-script-pubkey` op |
+| `api/psbt::psbt_set_redeem_script` | **PARITY-GAP**: no `psbt edit set-redeem-script` op |
+| `api/psbt::psbt_set_witness_script` | **PARITY-GAP**: no `psbt edit set-witness-script` op |
+| `api/psbt::psbt_set_locktime` | `anvil psbt edit set-locktime LT --psbt ...` |
+| `api/psbt::psbt_set_sequence` | `anvil psbt edit set-sequence IDX SEQ --psbt ...` |
+| `api/psbt::psbt_add_op_return` | `anvil psbt edit add-op-return DATAHEX --psbt ...` |
+| `api/script::script_assemble` | `anvil script assemble <TOKENS> [--mode non-minimal]` |
+| `api/script::script_disassemble` | `anvil script disassemble <HEX>` |
+| `api/sighash::sighash_explain` | `anvil sighash explain <TX|-> --input N [--sighash-type NAME] [--prevout TXID:VOUT:SATS:SCRIPT]` |
+| `api/sighash::sighash_verify` | `anvil sighash explain ... --sig SIG --pubkey KEY` |
+| `api/address::address_decode` | `anvil address decode <ADDR> --profile NAME` |
+| `api/address::address_compare` | **PARITY-GAP**: no `anvil address compare` command |
+| `api/address::address_from_pubkey` | `anvil key inspect - --profile NAME` (all five address kinds of one key) and per-form `anvil address encode p2wpkh\|p2sh-p2wpkh\|p2tr <PUBKEY> --profile NAME` |
+| `api/key::key_wif_inspect` | `anvil key inspect - --profile NAME` (WIF input) |
+| `api/key::key_xkey_inspect` | `anvil key inspect - --profile NAME` (xprv/xpub input) |
+| `api/node` mirror shapes (`ProbeRequestFrb`, `ProbeReportFrb`, ...) | `anvil node probe <HOST> <PORT> --profile NAME [--timeout SECS]` (the network call is the host layer's, not a bridge fn) |
+| **Bridge-gap**: signing | `anvil psbt sign ... -` and `anvil sign message ... -` exist on the CLI; there is NO `api/sign` module this phase (the rule above); deferred with the app crate (no arm64 Flutter SDK on this host, `build-tools/install-flutter/README.md`) |
+
+CLI-only surface the bridge does not mirror this phase (no UI capability
+exists for it, so no row above): `tx replay-mark`, `tx to-psbt`,
+`tx rbf-check`, `tx cpfp`, `tx replay-check`, `psbt extract` as a
+standalone op, `psbt edit add-multisig-output`, `script inspect`,
+`key derive`, `key decompress`, and every `anvil rpc` command.
 
 ## Codegen runbook (resume on a supported host)
 
