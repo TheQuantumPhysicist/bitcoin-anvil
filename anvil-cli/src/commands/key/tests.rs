@@ -282,10 +282,11 @@ fn derive_output_carries_the_secret_xprv_by_design() {
     }
 }
 
-/// The stdin form resolves through the shared `-` resolver and produces
-/// byte-identical output to the argv form.
+/// The stdin form resolves through the shared `-` resolver; the argv form
+/// for key material no longer exists (the slot refuses every value but
+/// `-`, exit 2).
 #[test]
-fn derive_stdin_path_matches_argv() {
+fn derive_stdin_path_matches_direct_derivation() {
     let from_stdin =
         crate::commands::read_trimmed(&mut format!("\n{BIP32_MASTER_XPRV}\n").as_bytes())
             .expect("stdin read succeeds");
@@ -295,13 +296,13 @@ fn derive_stdin_path_matches_argv() {
         Format::Json,
     ))
     .expect("stdin form derives");
-    let via_argv = derive(derive_args(
+    let direct = derive(derive_args(
         BIP32_MASTER_XPRV,
         "m/0'/1/2'/2/1000000000",
         Format::Json,
     ))
-    .expect("argv form derives");
-    assert_eq!(via_stdin.stdout, via_argv.stdout);
+    .expect("derives");
+    assert_eq!(via_stdin.stdout, direct.stdout);
 }
 
 /// A malformed path string is a data error (exit 3): content-level
@@ -315,12 +316,43 @@ fn derive_bad_path_is_data_error() {
 }
 
 /// A missing --path flag is a usage error (exit 2): argument shape, clap's
-/// domain.
+/// domain. The key slot carries `-` so the slot parser is not the error
+/// that fires.
 #[test]
 fn derive_missing_path_flag_is_usage_error() {
-    let error = Cli::try_parse_from(["anvil", "key", "derive", BIP32_MASTER_XPRV])
-        .expect_err("--path is required");
+    let error =
+        Cli::try_parse_from(["anvil", "key", "derive", "-"]).expect_err("--path is required");
     assert_eq!(error.exit_code(), 2);
+    assert!(!error.to_string().contains("no argv form for key material"));
+}
+
+/// Both key subcommands' key slots accept only `-`: there is no argv form
+/// for key material at all (spec section 18). A key-looking value in the
+/// slot is a usage error (exit 2) carrying the explanation.
+#[test]
+fn key_slots_accept_only_dash() {
+    for argv in [
+        vec![
+            "anvil",
+            "key",
+            "inspect",
+            COINBIN_WIF_COMPRESSED,
+            "--profile",
+            "mainnet",
+        ],
+        vec![
+            "anvil",
+            "key",
+            "derive",
+            BIP32_MASTER_XPRV,
+            "--path",
+            "m/0'",
+        ],
+    ] {
+        let error = Cli::try_parse_from(argv).expect_err("a key on argv must not parse");
+        assert_eq!(error.exit_code(), 2);
+        assert!(error.to_string().contains("no argv form for key material"));
+    }
 }
 
 /// An xpub names no spendable key: refused with a data error naming the

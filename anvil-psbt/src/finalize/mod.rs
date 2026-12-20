@@ -192,6 +192,15 @@ fn finalize_input(
     input: &psbt::Input,
     t: InputType,
 ) -> Result<(Option<ScriptBuf>, Option<Witness>), Vec<BlockageReason>> {
+    // Verification boundary: finalization serializes the partial
+    // signatures it finds into final fields and verifies nothing -- the
+    // digest recomputation and the kept-signature warning live in the
+    // recording seam (set_partial_signature), which is the only path new
+    // or re-signed entries take. An entry that arrived in the PSBT
+    // unverified (crafted out of band) embeds here as-is; the
+    // finalization report and the signing summary are the surfaces that
+    // must carry validity claims, never this pass-through.
+    //
     // An already-finalized input (combine of a finalized PSBT) passes
     // through untouched when the final fields cover what its type spends
     // through; re-running finalization on it is a no-op. A partial final

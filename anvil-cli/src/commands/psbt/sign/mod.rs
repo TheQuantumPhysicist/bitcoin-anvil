@@ -2,10 +2,13 @@
 //!
 //! - Signing goes through anvil-sign's `sign_psbt_input` (the only signer
 //!   seam; RFC 6979 deterministic nonces, engine strict-DER). The resulting
-//!   BIP 174 partial signature (key + signature) is inserted into the
-//!   input's `partial_sigs` map -- the one targeted write this command
-//!   makes -- and the PSBT is re-serialized to base64, the interchange
-//!   format, on stdout.
+//!   BIP 174 partial signature (key + signature) is recorded through
+//!   anvil-psbt's `set_partial_signature` workbench seam, which verifies
+//!   fresh signatures against the recomputed digest before insertion (a
+//!   non-verifying fresh signature is refused, never reported as added)
+//!   and verifies kept ones (a non-verifying kept entry warns and stays);
+//!   the PSBT is re-serialized to base64, the interchange format, on
+//!   stdout.
 //! - The per-input summary (type, signature added, warnings) goes to stderr
 //!   as JSON on every run, the channel `psbt edit` reports on.
 //! - Key material (WIF or xprv) enters through the shared stdin-only slot:
@@ -87,30 +90,36 @@ fn sign_input(
         }
         None => SighashMode::All,
     };
-    let signed = anvil_sign::sign_psbt_input(psbt, index, mode, &signing_key.secret)
+    let signed = anvil_sign::sign_psbt_input(
+        psbt,
+        index,
+        mode,
+        &signing_key.secret,
+        signing_key.compressed,
+    )
+    .map_err(CliError::data)?;
+    // Keep/verify/insert is the workbench seam's tested decision, never a
+    // raw map write here: a fresh signature that does not verify against
+    // the recomputed digest is refused (never reported as added), and a
+    // kept entry is verified, with a loud typed warning when it does not.
+    let recorded = anvil_psbt::set_partial_signature(psbt, index, signed.pubkey, signed.signature)
         .map_err(CliError::data)?;
-    // One targeted write, and never over another signer's entry: a partial
-    // signature for this key is kept unchanged (deterministic signing would
-    // reproduce it byte for byte). The map insert lives here because
-    // anvil-psbt exposes no partial-signature edit seam yet (reported gap);
-    // anvil-sign's contract puts the merge at the workbench edge.
+    *psbt = recorded.psbt;
     let mut warnings = Vec::new();
-    let signature_added = match psbt.inputs[index].partial_sigs.get(&signed.pubkey) {
-        Some(_) => {
-            warnings.push(PsbtSignWarning::ExistingSignatureKept);
-            false
-        }
-        None => {
-            psbt.inputs[index]
-                .partial_sigs
-                .insert(signed.pubkey, signed.signature);
-            true
-        }
-    };
+    if !recorded.signature_added {
+        warnings.push(PsbtSignWarning::ExistingSignatureKept);
+    }
+    for warning in recorded.warnings {
+        warnings.push(match warning {
+            anvil_psbt::PartialSignatureWarning::KeptSignatureNotVerifying => {
+                PsbtSignWarning::KeptSignatureNotVerifying
+            }
+        });
+    }
     Ok(PsbtSignInputReport {
         index,
         input_type,
-        signature_added,
+        signature_added: recorded.signature_added,
         warnings,
     })
 }

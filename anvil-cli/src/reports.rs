@@ -179,6 +179,11 @@ pub enum PsbtSignWarning {
     /// A partial signature for this key was already present; it is kept
     /// unchanged (deterministic signing would reproduce it).
     ExistingSignatureKept,
+    /// The kept partial signature does not verify against the input's
+    /// recomputed digest: it is stale or foreign, and it is reported so it
+    /// is never presented as spendable (it stays: BIP 174 co-signing
+    /// preserves another signer's entry).
+    KeptSignatureNotVerifying,
 }
 
 /// `anvil sign message` report.

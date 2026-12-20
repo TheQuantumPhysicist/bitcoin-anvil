@@ -17,10 +17,12 @@ use std::thread::JoinHandle;
 /// formed signed transaction (provenance in tests/security_regression.rs).
 const SIGNED_TX_HEX: &str = "0100000001eccf7e3034189b851985d871f91384b8ee357cd47c3024736e5676eb2debb3f2010000008a4730440220299fffaf20745458111e7826e5c2cca3b78dd27c97e0a513aab807f0d724103402203247498cfb019bbbd3d629814c8703e974f177478f6fde53503a9b1088852fad01410450863ad64a87ae8a2fe83c1af1a8403cb53f53e486d8511dad8a04887e5b23522cd470243453a299fa9e77237716103abc11a1df38855ed6f2ee187e9c582ba6ffffffff01605af405000000001976a914097072524438d003d23a2f23edb65aae1bb3e46988ac00000000";
 
-/// The Coinbin vector's prevout value: 1.0 satoshi less than the output's
-/// 0.94000000 BTC... in fact the vector's input value: 0.999 BTC.
+/// The Coinbin vector's prevout value: the input spends 1 BTC
+/// (100000000 sats); the transaction's output is 0.999 BTC (99900000
+/// sats), so the fee is exactly 100000 sats (same fixture as
+/// anvil-core's COINBIN_MAINNET_UNSIGNED_HEX).
 const PREVOUT_SPEC: &str =
-    "f2b3eb2deb76566e7324307cd47c35eeb88413f971d88519859b1834307ecfec:1:99900000";
+    "f2b3eb2deb76566e7324307cd47c35eeb88413f971d88519859b1834307ecfec:1:100000000";
 
 /// One request the mock received.
 #[derive(Debug, Clone)]

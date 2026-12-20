@@ -30,8 +30,9 @@ pub fn run(command: KeyCommand) -> Result<Output, CliError> {
 /// `anvil key inspect`: recognize the input encoding, then report public
 /// material only.
 pub fn inspect(args: KeyInspectArgs) -> Result<Output, CliError> {
-    // `-` resolves through the shared stdin resolver so secrets stay out of
-    // argv (spec section 18); any other value is used verbatim and trimmed.
+    // `-` resolves through the shared stdin resolver so secrets stay out
+    // of argv (spec section 18); the slot's value parser admits only `-`,
+    // so no other value can reach here. Resolved material is trimmed.
     let key_input = super::read_input(&args.key)?;
     let key_input = key_input.trim();
     let profile = args.profile;
@@ -74,7 +75,8 @@ pub fn inspect(args: KeyInspectArgs) -> Result<Output, CliError> {
 /// shared files.
 pub fn derive(args: KeyDeriveArgs) -> Result<Output, CliError> {
     // `-` resolves through the shared stdin resolver (secrets stay out of
-    // argv, spec section 18); the resolved material is trimmed.
+    // argv, spec section 18); the slot's value parser admits only `-`, so
+    // no other value can reach here. Resolved material is trimmed.
     let xprv_input = super::read_input(&args.xprv)?;
     let xprv_input = xprv_input.trim();
     let path = super::parse_derivation_path(&args.path)?;

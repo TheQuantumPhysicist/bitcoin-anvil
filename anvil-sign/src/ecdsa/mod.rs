@@ -14,6 +14,7 @@
 //!   same transaction.
 
 use anvil_core::{SighashAlgorithm, SighashMode, explain};
+use anvil_keys::pubkey::from_secret;
 use bitcoin::hex::FromHex;
 use bitcoin::secp256k1::{Message, Secp256k1, SecretKey};
 use bitcoin::{Transaction, TxOut};
@@ -28,7 +29,9 @@ pub struct EcdsaInputSignature {
     /// DER plus the sighash-type suffix byte: the scriptSig push or witness
     /// item exactly as it goes into the transaction.
     pub encoded: Vec<u8>,
-    /// The 33-byte compressed public key matching the signature.
+    /// The public key matching the signature, compressed (33-byte) or
+    /// uncompressed (65-byte) per the signing key's flag: a legacy UTXO
+    /// paying an uncompressed key only accepts that form in the scriptSig.
     pub pubkey: Vec<u8>,
 }
 
@@ -36,12 +39,15 @@ pub struct EcdsaInputSignature {
 ///
 /// `prevouts` follows anvil-core's explain discipline: one slot per input,
 /// `None` where unknown (legacy needs no prevout; segwit v0 needs its own).
+/// `compressed` picks the public key form reported and pushed: it must
+/// match the encoding the signing key entered through.
 pub fn sign_ecdsa_input(
     tx: &Transaction,
     index: usize,
     mode: SighashMode,
     prevouts: &[Option<TxOut>],
     secret: &SecretKey,
+    compressed: bool,
 ) -> Result<EcdsaInputSignature, crate::SignError> {
     let explanation = explain(tx, index, mode.to_consensus_u32(), prevouts)?;
     if explanation.algorithm == SighashAlgorithm::Taproot {
@@ -62,7 +68,7 @@ pub fn sign_ecdsa_input(
         sighash_hex: explanation.digest_hex,
         der,
         encoded,
-        pubkey: secret.public_key(&secp).serialize().to_vec(),
+        pubkey: from_secret(secret, compressed).to_bytes(),
     })
 }
 

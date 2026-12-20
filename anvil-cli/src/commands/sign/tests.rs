@@ -232,14 +232,15 @@ fn message_sign_wrong_network_wif_is_data_error() {
 #[test]
 fn message_sign_stdin_key_path_works_end_to_end() {
     // What `printf '\n<WIF>\n' | anvil sign message <MSG> -` hands the
-    // resolver.
+    // resolver: the same key material signs identically however it entered
+    // the function (the clap boundary refuses every argv form but `-`).
     let from_stdin = read_trimmed(&mut format!("\n{COINBIN_WIF_COMPRESSED}\n").as_bytes())
         .expect("stdin read succeeds");
     let via_stdin = message(message_args("hello", &from_stdin, Format::Json)).expect("stdin signs");
-    let via_argv =
-        message(message_args("hello", COINBIN_WIF_COMPRESSED, Format::Json)).expect("argv signs");
-    assert_eq!(via_stdin.stdout, via_argv.stdout);
-    assert_eq!(via_stdin.exit_code, via_argv.exit_code);
+    let direct =
+        message(message_args("hello", COINBIN_WIF_COMPRESSED, Format::Json)).expect("signs");
+    assert_eq!(via_stdin.stdout, direct.stdout);
+    assert_eq!(via_stdin.exit_code, direct.exit_code);
 }
 
 #[test]

@@ -169,10 +169,11 @@ fn keypath_vector_reports_origins_and_taproot() {
     let psbt = parse_hex(BIP174_INPUT2_KEYPATHS_HEX).unwrap();
     let report = inspect(&psbt, MAINNET).unwrap();
 
-    // The vector carries no global xpubs; a crafted one (BIP 32 vector 1
-    // master xpub) renders with its fingerprint and path.
+    // The vector carries no global xpubs; a crafted one (BIP 32 test
+    // vector 1's master xpub, the string pinned in anvil-keys'
+    // bip32/tests.rs V1_XPUB) renders with its fingerprint and path.
     let mut crafted = psbt.clone();
-    let xpub = "xpub661MyMwAqRbcFW31YEwpkMuc5THy2PSt5bDMsktWQcFF8syAmRUapSCGu8ED9W6oDMSgv6Zz8idoc4a6mr8BDzTJY47LJhkJ8UB7WEGuduB";
+    let xpub = "xpub661MyMwAqRbcFtXgS5sYJABqqG9YLmC4Q1Rdap9gSE8NqtwybGhePY2gZ29ESFjqJoCu1Rupje8YtGqsefD265TMg7usUDFdp6W1EGMcet8";
     crafted.xpub.insert(
         bitcoin::bip32::Xpub::from_str(xpub).unwrap(),
         (
@@ -198,8 +199,10 @@ fn keypath_vector_reports_origins_and_taproot() {
     assert_eq!(output_origin.fingerprint, "b4a6ba67");
     assert_eq!(output_origin.derivation_path, "0'/0'/2'");
 
-    // Derivation origins render: one crafted on input 0 (BIP 32 vector 1
-    // keypair), one on output 0.
+    // Derivation origins render: one crafted on input 0 (a
+    // deterministic-random keypair: the harness's seeded ChaCha stream
+    // seeds a master xprv -- NOT a published vector's key), one on output
+    // 0.
     let (secret, _) = crate::test_util::random_keypair(&mut crate::test_util::rng_from(9));
     let secp = bitcoin::secp256k1::Secp256k1::signing_only();
     let (xpub, fingerprint, path) = {

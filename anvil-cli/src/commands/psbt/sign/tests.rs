@@ -18,7 +18,7 @@ use bitcoin::hashes::Hash;
 use bitcoin::hashes::hash160::Hash as Hash160;
 use bitcoin::hex::DisplayHex as _;
 use bitcoin::psbt::PsbtSighashType;
-use bitcoin::secp256k1::{Secp256k1, SecretKey};
+use bitcoin::secp256k1::{Message, Secp256k1, SecretKey};
 use bitcoin::{
     Amount, OutPoint, ScriptBuf, ScriptHash, Sequence, Transaction, TxIn, TxOut, Txid, WPubkeyHash,
     Witness, absolute::LockTime, blockdata::transaction::Version,
@@ -42,6 +42,10 @@ const BIP174_UNKNOWN_FIELD_HEX: &str = "70736274ff01003f0200000001ffffffffffffff
 
 /// The Coinbin key (secret scalar 1) as compressed WIF, mainnet.
 const COINBIN_WIF_COMPRESSED: &str = "KwDiBf89QgGbjEhKnhXJuH7LrciVrZi3qYjgd9M7rFU73sVHnoWn";
+
+/// The same key as UNCOMPRESSED WIF, mainnet: the encoding a legacy
+/// uncompressed-key workflow uses.
+const COINBIN_WIF_UNCOMPRESSED: &str = "5HpHagT65TZzG1PH3CSu63k8DbpvD8s5ip4nEB3kEsreAnchuDf";
 
 /// The same key as testnet WIF (for wrong-network refusals).
 const COINBIN_WIF_TESTNET: &str = "91avARGdfge8E4tZfYLoxeJ5sGBdNJQH4kvjJoQFacbgwmaKkrx";
@@ -72,13 +76,16 @@ fn sign_args(psbt: &str, key: &str, inputs: &[usize]) -> PsbtSignArgs {
 
 /// The BIP 174 UTXO-stage vector with input 0's spent output re-pointed to
 /// the Coinbin key's P2PKH, so the vector's own deterministic key can sign
-/// it. Returns the PSBT base64 and the (mutated) spent output for
-/// verification. The vector stays immutable on disk; the mutation builds
-/// the signable scenario in memory.
-fn p2pkh_scenario() -> (String, TxOut) {
+/// it. `compressed` picks the pubkey form the prevout pays. Returns the
+/// PSBT base64 and the (mutated) spent output for verification. The vector
+/// stays immutable on disk; the mutation builds the signable scenario in
+/// memory.
+fn p2pkh_scenario(compressed: bool) -> (String, TxOut) {
     let mut psbt = anvil_psbt::parse_base64(BIP174_UTXO_STAGE_BASE64).expect("fixture parses");
-    let pubkey_hash =
-        anvil_keys::pubkey::hash160(&anvil_keys::pubkey::from_secret(&coinbin_secret(), true));
+    let pubkey_hash = anvil_keys::pubkey::hash160(&anvil_keys::pubkey::from_secret(
+        &coinbin_secret(),
+        compressed,
+    ));
     let script_pubkey = ScriptBuf::new_p2pkh(&pubkey_hash);
     let funding = psbt.inputs[0]
         .non_witness_utxo
@@ -123,21 +130,20 @@ fn p2wpkh_scenario(secret: &SecretKey) -> (String, TxOut) {
 }
 
 /// The single partial signature of input 0 as (pubkey bytes, sig hex).
+/// The pubkey is the map key's own serialized form (compressed or
+/// uncompressed per the flag it carries).
 fn first_partial_sig(psbt: &bitcoin::psbt::Psbt) -> (Vec<u8>, String) {
     let entry = psbt.inputs[0]
         .partial_sigs
         .iter()
         .next()
         .expect("one partial signature");
-    (
-        entry.0.inner.serialize().to_vec(),
-        entry.1.to_vec().as_hex().to_string(),
-    )
+    (entry.0.to_bytes(), entry.1.to_vec().as_hex().to_string())
 }
 
 #[test]
 fn psbt_sign_p2pkh_adds_partial_signature_and_verifies() {
-    let (psbt_base64, spent) = p2pkh_scenario();
+    let (psbt_base64, spent) = p2pkh_scenario(true);
     let output = run(sign_args(&psbt_base64, COINBIN_WIF_COMPRESSED, &[0])).expect("signs");
     assert_eq!(output.exit_code, EXIT_OK);
     // stdout is the signed PSBT in the interchange format; the partial
@@ -171,6 +177,69 @@ fn psbt_sign_p2pkh_adds_partial_signature_and_verifies() {
     // The key material never reaches either channel.
     assert!(!output.stdout.contains(COINBIN_WIF_COMPRESSED));
     assert!(!output.stderr.contains(COINBIN_WIF_COMPRESSED));
+}
+
+/// Regression: an uncompressed WIF signing an uncompressed-key P2PKH UTXO
+/// finalizes to a scriptSig whose key hashes to the prevout's pubkey hash
+/// (the OP_EQUALVERIFY property checked at broadcast) and the signature
+/// verifies through anvil-core. A compressed map key here survives every
+/// digest check and fails only at the prevout script.
+#[test]
+fn psbt_sign_uncompressed_wif_p2pkh_finalizes_and_verifies() {
+    let (psbt_base64, spent) = p2pkh_scenario(false);
+    let output = run(sign_args(&psbt_base64, COINBIN_WIF_UNCOMPRESSED, &[0])).expect("signs");
+    assert_eq!(output.exit_code, EXIT_OK);
+    let signed = anvil_psbt::parse_base64(output.stdout.trim()).expect("stdout is base64 PSBT");
+    let (pubkey_bytes, sig_hex) = first_partial_sig(&signed);
+    assert_eq!(
+        pubkey_bytes.len(),
+        65,
+        "the map key is the uncompressed form"
+    );
+
+    // Finalize, then check BOTH layers of the broadcast property: the
+    // scriptSig's pushed key hashes to the prevout's pubkey hash, and the
+    // signature verifies through anvil-core on the final form.
+    let outcome = anvil_psbt::finalize(&signed).expect("signed input finalizes");
+    let final_tx = &outcome.transaction;
+    let pushes: Vec<Vec<u8>> = final_tx.input[0]
+        .script_sig
+        .instructions()
+        .map(|item| match item {
+            Ok(bitcoin::blockdata::script::Instruction::PushBytes(data)) => {
+                data.as_bytes().to_vec()
+            }
+            // The finalizer's P2PKH scriptSig is two pushes by
+            // construction; anything else is a construction bug.
+            Ok(bitcoin::blockdata::script::Instruction::Op(_)) | Err(_) => {
+                panic!("the finalizer's scriptSig is push-only")
+            }
+        })
+        .collect();
+    assert_eq!(pushes.len(), 2);
+    assert_eq!(
+        pushes[1], pubkey_bytes,
+        "the scriptSig pushes the map key's form"
+    );
+    let key = anvil_keys::pubkey::from_bytes(&pushes[1]).expect("the pushed key parses");
+    let expected_hash =
+        anvil_keys::pubkey::hash160(&anvil_keys::pubkey::from_secret(&coinbin_secret(), false));
+    assert_eq!(anvil_keys::pubkey::hash160(&key), expected_hash);
+
+    let validity = verify(
+        final_tx,
+        0,
+        SighashMode::All.to_consensus_u32(),
+        &sig_hex,
+        &pubkey_bytes,
+        &[Some(spent)],
+    )
+    .expect("digest computes");
+    assert_eq!(validity, SignatureValidity::Valid);
+    // The summary reports the same facts.
+    let summary: Value = serde_json::from_str(&output.stderr).expect("stderr is valid JSON");
+    assert_eq!(summary["inputs"][0]["input_type"], "P2pkh");
+    assert_eq!(summary["inputs"][0]["signature_added"], true);
 }
 
 #[test]
@@ -243,6 +312,43 @@ fn psbt_sign_is_idempotent_on_an_existing_signature() {
     );
 }
 
+/// A kept signature that no longer verifies (stale: made over a different
+/// digest) is reported loudly and kept, never presented as added.
+#[test]
+fn psbt_sign_warns_when_a_kept_signature_does_not_verify() {
+    let secret = coinbin_secret();
+    let (first_unsigned, _) = p2wpkh_scenario(&secret);
+    let first = run(sign_args(&first_unsigned, COINBIN_WIF_COMPRESSED, &[0])).expect("signs");
+    // Corrupt the kept entry in place: a validly encoded signature over a
+    // different digest, under the same key.
+    let mut stale = anvil_psbt::parse_base64(first.stdout.trim()).expect("base64 PSBT");
+    let (stale_pubkey, _) = first_partial_sig(&stale);
+    let secp = Secp256k1::signing_only();
+    let foreign = bitcoin::ecdsa::Signature::sighash_all(
+        secp.sign_ecdsa(&Message::from_digest([0xAA; 32]), &secret),
+    );
+    let key = bitcoin::key::PublicKey::from_slice(&stale_pubkey).expect("map key parses");
+    stale.inputs[0].partial_sigs.insert(key, foreign);
+    let stale_base64 = anvil_psbt::to_base64(&stale);
+
+    let second = run(sign_args(&stale_base64, COINBIN_WIF_COMPRESSED, &[0])).expect("re-signs");
+    let summary: Value = serde_json::from_str(&second.stderr).expect("stderr is valid JSON");
+    assert_eq!(summary["inputs"][0]["signature_added"], false);
+    let warnings = summary["inputs"][0]["warnings"]
+        .as_array()
+        .expect("warnings array");
+    assert_eq!(warnings.len(), 2, "keep fact + validity fact: {warnings:?}");
+    assert_eq!(warnings[0], "existing_signature_kept");
+    assert_eq!(warnings[1], "kept_signature_not_verifying");
+    // The stale entry is kept byte-identical, never overwritten by the
+    // fresh signature.
+    let second_signed = anvil_psbt::parse_base64(second.stdout.trim()).expect("base64 PSBT");
+    assert_eq!(
+        second_signed.inputs[0].partial_sigs.get(&key),
+        stale.inputs[0].partial_sigs.get(&key)
+    );
+}
+
 #[test]
 fn psbt_sign_two_requested_inputs_signs_both() {
     let secret = coinbin_secret();
@@ -295,7 +401,7 @@ fn psbt_sign_two_requested_inputs_signs_both() {
 
 #[test]
 fn psbt_sign_wrong_network_wif_is_data_error() {
-    let (psbt_base64, _) = p2pkh_scenario();
+    let (psbt_base64, _) = p2pkh_scenario(true);
     let error = run(sign_args(&psbt_base64, COINBIN_WIF_TESTNET, &[0]))
         .expect_err("a testnet WIF must not sign on mainnet");
     assert!(matches!(error, CliError::Data(_)), "exit code 3: {error}");
@@ -357,7 +463,7 @@ fn psbt_sign_refuses_unsupported_input_shapes() {
 
 #[test]
 fn psbt_sign_out_of_range_index_is_data_error() {
-    let (psbt_base64, _) = p2pkh_scenario();
+    let (psbt_base64, _) = p2pkh_scenario(true);
     let error = run(sign_args(&psbt_base64, COINBIN_WIF_COMPRESSED, &[7]))
         .expect_err("index 7 does not exist on a 1-input PSBT");
     assert!(matches!(error, CliError::Data(_)), "exit code 3: {error}");
@@ -366,7 +472,7 @@ fn psbt_sign_out_of_range_index_is_data_error() {
 
 #[test]
 fn psbt_sign_wif_with_path_is_data_error() {
-    let (psbt_base64, _) = p2pkh_scenario();
+    let (psbt_base64, _) = p2pkh_scenario(true);
     let mut args = sign_args(&psbt_base64, COINBIN_WIF_COMPRESSED, &[0]);
     args.path = Some("m/0'/1".to_owned());
     let error = run(args).expect_err("a WIF carries no derivation path");
@@ -508,15 +614,16 @@ fn psbt_sign_key_slot_documents_the_stdin_only_design() {
 
 #[test]
 fn psbt_sign_stdin_key_path_works_end_to_end() {
-    // What `printf '\n<WIF>\n' | anvil psbt sign ... -` hands the resolver.
+    // What `printf '\n<WIF>\n' | anvil psbt sign ... -` hands the resolver:
+    // the same key material signs identically however it entered the
+    // function (the clap boundary refuses every argv form but `-`).
     let from_stdin = read_trimmed(&mut format!("\n{COINBIN_WIF_COMPRESSED}\n").as_bytes())
         .expect("stdin read succeeds");
-    let (psbt_base64, _) = p2pkh_scenario();
+    let (psbt_base64, _) = p2pkh_scenario(true);
     let via_stdin = run(sign_args(&psbt_base64, &from_stdin, &[0])).expect("stdin form signs");
-    let via_argv =
-        run(sign_args(&psbt_base64, COINBIN_WIF_COMPRESSED, &[0])).expect("argv form signs");
-    assert_eq!(via_stdin.stdout, via_argv.stdout);
-    assert_eq!(via_stdin.exit_code, via_argv.exit_code);
+    let direct = run(sign_args(&psbt_base64, COINBIN_WIF_COMPRESSED, &[0])).expect("signs");
+    assert_eq!(via_stdin.stdout, direct.stdout);
+    assert_eq!(via_stdin.exit_code, direct.exit_code);
 }
 
 #[test]

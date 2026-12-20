@@ -566,10 +566,11 @@ fn add_script_output_malformed_hex_is_data_error() {
     assert!(matches!(error, CliError::Data(_)));
 }
 
-/// The compressed generator point and twice the generator point; valid
-/// keys, fixed bytes (pinned multisig script below).
+/// The compressed generator point and three times the generator point
+/// (BIP 340 test vector 0's public key); valid keys, fixed bytes (pinned
+/// multisig script below).
 const GENERATOR_PUBKEY: &str = "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798";
-const GENERATOR_TWICE_PUBKEY: &str =
+const GENERATOR_3G_PUBKEY: &str =
     "02f9308a019258c31049344f85f89d5229b531c845836f99b08601f113bce036f9";
 
 #[test]
@@ -578,10 +579,7 @@ fn add_multisig_output_pins_the_script() {
         |tx_source| EditOp::AddMultisigOutput {
             tx_source,
             required: 1,
-            pubkeys: vec![
-                GENERATOR_PUBKEY.to_owned(),
-                GENERATOR_TWICE_PUBKEY.to_owned(),
-            ],
+            pubkeys: vec![GENERATOR_PUBKEY.to_owned(), GENERATOR_3G_PUBKEY.to_owned()],
             value_sats: 1000,
         },
         BIP143_P2WPKH_UNSIGNED_HEX,
@@ -589,7 +587,7 @@ fn add_multisig_output_pins_the_script() {
     .expect("edit succeeds");
     assert!(output.stderr.is_empty(), "2 keys: within standardness");
     let edited = parse_output(&output);
-    let expected = format!("5121{GENERATOR_PUBKEY}21{GENERATOR_TWICE_PUBKEY}52ae");
+    let expected = format!("5121{GENERATOR_PUBKEY}21{GENERATOR_3G_PUBKEY}52ae");
     assert_eq!(edited.output[2].value.to_sat(), 1000);
     assert_eq!(
         edited.output[2]

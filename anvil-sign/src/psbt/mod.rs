@@ -14,13 +14,18 @@
 //!   redeem script in the scriptSig, which stays empty until finalization);
 //!   both paths end in the same engine digest, and tests cross-check them.
 //! - The result is the BIP 174 partial signature (map value) plus the
-//!   matching compressed public key (map key). Merging it into the PSBT is
-//!   an editing operation and belongs to the workbench, not here.
+//!   matching public key (map key) in the form the signing key's encoding
+//!   marks: a WIF's compression flag decides compressed (33-byte) versus
+//!   uncompressed (65-byte). A legacy UTXO paying an uncompressed key
+//!   hashes THAT form, so the map key must match it or the finalized
+//!   scriptSig fails OP_EQUALVERIFY at broadcast. Merging it into the PSBT
+//!   is an editing operation and belongs to the workbench, not here.
 //! - Taproot and P2WSH PSBT inputs are outside this pass's surface and are
 //!   typed errors, never guesses.
 
 use crate::mode::ecdsa_type;
 use anvil_core::{ScriptClass, SighashError, SighashMode, classify};
+use anvil_keys::pubkey::from_secret;
 use bitcoin::hashes::Hash;
 use bitcoin::hex::DisplayHex;
 use bitcoin::psbt::{Input, Psbt};
@@ -35,7 +40,8 @@ pub struct PsbtInputSignature {
     /// engine's SighashCache digest over the unsigned transaction and the
     /// input's script metadata).
     pub sighash_hex: String,
-    /// The map key: the compressed public key matching the signature.
+    /// The map key: the public key matching the signature, compressed
+    /// (33-byte) or uncompressed (65-byte) per the signing key's flag.
     pub pubkey: bitcoin::key::PublicKey,
     /// The map value: strict-DER plus the sighash-type suffix byte.
     pub signature: bitcoin::ecdsa::Signature,
@@ -50,6 +56,7 @@ pub fn sign_psbt_input(
     index: usize,
     mode: SighashMode,
     secret: &SecretKey,
+    compressed: bool,
 ) -> Result<PsbtInputSignature, crate::SignError> {
     let input = match psbt.inputs.get(index) {
         Some(input) => input,
@@ -69,7 +76,10 @@ pub fn sign_psbt_input(
     engine_signature.normalize_s();
     Ok(PsbtInputSignature {
         sighash_hex: digest.as_hex().to_string(),
-        pubkey: bitcoin::key::PublicKey::new(secret.public_key(&secp)),
+        // The map key in the form the signing key's encoding marks: a
+        // legacy UTXO paying an uncompressed key only accepts the 65-byte
+        // form in the finalized scriptSig.
+        pubkey: from_secret(secret, compressed),
         signature: bitcoin::ecdsa::Signature {
             signature: engine_signature,
             sighash_type: ecdsa_type(mode)?,

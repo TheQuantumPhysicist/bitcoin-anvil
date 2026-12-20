@@ -56,7 +56,8 @@ fn bip143_prevouts() -> Vec<Option<TxOut>> {
 fn bip143_native_all_signs_and_verifies() {
     let tx = bip143_tx();
     let prevouts = bip143_prevouts();
-    let signed = sign_ecdsa_input(&tx, 1, SighashMode::All, &prevouts, &test_secret()).unwrap();
+    let signed =
+        sign_ecdsa_input(&tx, 1, SighashMode::All, &prevouts, &test_secret(), true).unwrap();
     assert_eq!(signed.sighash_hex, BIP143_NATIVE_ALL);
     assert_eq!(
         signed.encoded,
@@ -84,8 +85,10 @@ fn bip143_native_all_signs_and_verifies() {
 fn bip143_signature_is_deterministic() {
     let tx = bip143_tx();
     let prevouts = bip143_prevouts();
-    let first = sign_ecdsa_input(&tx, 1, SighashMode::All, &prevouts, &test_secret()).unwrap();
-    let second = sign_ecdsa_input(&tx, 1, SighashMode::All, &prevouts, &test_secret()).unwrap();
+    let first =
+        sign_ecdsa_input(&tx, 1, SighashMode::All, &prevouts, &test_secret(), true).unwrap();
+    let second =
+        sign_ecdsa_input(&tx, 1, SighashMode::All, &prevouts, &test_secret(), true).unwrap();
     assert_eq!(first.der, second.der);
     assert_eq!(
         first.der.as_hex().to_string(),
@@ -106,7 +109,7 @@ fn every_ecdsa_mode_signs_the_published_digest(
 ) {
     let tx = bip143_tx();
     let prevouts = bip143_prevouts();
-    let signed = sign_ecdsa_input(&tx, 1, mode, &prevouts, &test_secret()).unwrap();
+    let signed = sign_ecdsa_input(&tx, 1, mode, &prevouts, &test_secret(), true).unwrap();
     assert_eq!(signed.sighash_hex, expected_digest);
     let validity = verify(
         &tx,
@@ -124,8 +127,15 @@ fn every_ecdsa_mode_signs_the_published_digest(
 fn default_mode_is_a_typed_error_on_ecdsa_inputs() {
     let tx = bip143_tx();
     let prevouts = bip143_prevouts();
-    let error =
-        sign_ecdsa_input(&tx, 1, SighashMode::Default, &prevouts, &test_secret()).unwrap_err();
+    let error = sign_ecdsa_input(
+        &tx,
+        1,
+        SighashMode::Default,
+        &prevouts,
+        &test_secret(),
+        true,
+    )
+    .unwrap_err();
     assert!(matches!(
         error,
         SignError::Sighash {
@@ -138,7 +148,8 @@ fn default_mode_is_a_typed_error_on_ecdsa_inputs() {
 fn bad_index_is_a_typed_error() {
     let tx = bip143_tx();
     let prevouts = bip143_prevouts();
-    let error = sign_ecdsa_input(&tx, 9, SighashMode::All, &prevouts, &test_secret()).unwrap_err();
+    let error =
+        sign_ecdsa_input(&tx, 9, SighashMode::All, &prevouts, &test_secret(), true).unwrap_err();
     assert!(matches!(
         error,
         SignError::Sighash {
@@ -154,8 +165,15 @@ fn bad_index_is_a_typed_error() {
 #[test]
 fn taproot_digest_is_not_ecdsa_signed() {
     let (tx, prevouts) = taproot_spend_tx(&test_secret());
-    let error =
-        sign_ecdsa_input(&tx, 0, SighashMode::Default, &prevouts, &test_secret()).unwrap_err();
+    let error = sign_ecdsa_input(
+        &tx,
+        0,
+        SighashMode::Default,
+        &prevouts,
+        &test_secret(),
+        true,
+    )
+    .unwrap_err();
     assert!(matches!(error, SignError::NotEcdsaDigest { .. }));
 }
 
@@ -192,7 +210,7 @@ fn randomized_sign_verify_roundtrip(random_seed: u64) {
     let secret = random_secret(&mut rng);
     let tx = bip143_tx();
     let prevouts = bip143_prevouts();
-    let signed = sign_ecdsa_input(&tx, 1, SighashMode::All, &prevouts, &secret).unwrap();
+    let signed = sign_ecdsa_input(&tx, 1, SighashMode::All, &prevouts, &secret, true).unwrap();
     assert_eq!(
         EngineSignature::from_der(&signed.der)
             .unwrap()

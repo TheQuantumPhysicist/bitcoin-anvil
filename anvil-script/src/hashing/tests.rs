@@ -8,7 +8,9 @@ use bitcoin::hashes::hash160;
 use rstest::rstest;
 
 /// Fixed external vector: ripemd160(sha256("bitcoin-anvil")), computed
-/// independently with OpenSSL and pinned here.
+/// independently with OpenSSL and pinned here. Recompute command (the pin
+/// above matches its output byte for byte):
+/// `echo -n "bitcoin-anvil" | openssl dgst -sha256 -binary | openssl dgst -rmd160`
 #[test]
 fn pubkey_hash_matches_known_vector() {
     let input = b"bitcoin-anvil";

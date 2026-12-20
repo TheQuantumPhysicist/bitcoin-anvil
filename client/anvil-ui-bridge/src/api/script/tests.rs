@@ -5,6 +5,8 @@ use crate::api::BridgeError;
 
 #[test]
 fn assemble_of_the_canonical_p2pkh_form_matches_the_engine_bytes() {
+    // The P2PKH script is Coinbin test 18's output scriptPubKey; vector
+    // provenance: anvil-core/src/fixtures.rs (COINBIN_MAINNET_UNSIGNED_HEX).
     let hex = script_assemble(
         "OP_DUP OP_HASH160 097072524438d003d23a2f23edb65aae1bb3e469 OP_EQUALVERIFY OP_CHECKSIG"
             .to_owned(),

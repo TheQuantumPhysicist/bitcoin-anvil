@@ -24,6 +24,7 @@ mod inspect;
 mod metadata;
 mod parse;
 mod roundtrip;
+mod signatures;
 
 pub use anvil_core::EditWarning;
 pub use combine::{CombineError, Conflict, ConflictingField, combine};
@@ -45,6 +46,9 @@ pub use inspect::{
 pub use metadata::{FieldSnapshot, RawField, preserved_on_untouched, snapshot};
 pub use parse::{ParseError, parse_base64, parse_hex, parse_wire};
 pub use roundtrip::{to_base64, to_hex};
+pub use signatures::{
+    PartialSignatureError, PartialSignatureOutcome, PartialSignatureWarning, set_partial_signature,
+};
 
 #[cfg(test)]
 mod fixtures;

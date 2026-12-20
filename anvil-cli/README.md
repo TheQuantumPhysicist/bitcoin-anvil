@@ -17,9 +17,9 @@ hashes. Spec section 18 defines the surface.
 - `key derive` is the one command whose stdout carries secret key material BY
   DESIGN (deriving keys for CLI composition): never pipe its output to logs,
   telemetry, or shared files; it is a local-only operation.
-- Secrets are never required as command-line arguments: pass key material with
-  `-` (standard input) instead -- argv exposes secrets via shell history and
-  /proc cmdline.
+- Secrets are never accepted as command-line arguments: pass key material with
+  `-` (standard input) -- argv exposes secrets via shell history and /proc
+  cmdline, so every key slot refuses every value but `-`.
 - Money is integer satoshis everywhere; JSON serializes the report structs of
   the library crates unchanged.
 
@@ -74,14 +74,15 @@ anvil address decode <ADDR> --profile mainnet
 anvil address encode p2pkh <HASH160> --profile mainnet
 anvil address encode p2sh <HASH160> | p2sh-script <HEX> | p2wpkh <PUBKEY> \
     | p2sh-p2wpkh <PUBKEY> | p2wsh <SCRIPT-HEX> | p2tr <PUBKEY> --profile mainnet
-anvil key inspect <WIF|PRIVKEY-HEX|XPUB/XPRV> --profile mainnet
-anvil key inspect - --profile mainnet   # secret read from stdin (preferred)
-anvil key derive <XPRV|-> --path <BIP32-PATH>   # child xprv + fingerprints
+anvil key inspect - --profile mainnet   # key material read from stdin (the
+    # only accepted form: no argv form for key material, spec section 18)
+anvil key derive - --path <BIP32-PATH>   # xprv read from stdin; child xprv +
+    # fingerprints on stdout
     # NOTE: stdout carries the secret child xprv by design (CLI composition);
     # local-only, never pipe to logs/telemetry.
 
-# Signing: keys ALWAYS enter through stdin (`-` as the LAST argument); there
-# is no argv form for key material -- argv leaks via shell history and
+# Keys: ALWAYS enter through stdin (`-` as the LAST argument); there is no
+# argv form for key material anywhere -- argv leaks via shell history and
 # /proc cmdline (spec section 18).
 anvil psbt sign <BASE64|HEX|-> --profile mainnet --input <IDX> [--input <IDX>...] \
     [--path <BIP32-PATH>] -   # key (WIF or xprv) on stdin; signed PSBT on
@@ -359,20 +360,26 @@ signature against it.
 
 ## Signing
 
-- Keys enter through standard input only: the key argument slot accepts `-`
-  and refuses every other value with a usage error (2). There is no argv form
-  for key material at all -- argv leaks via shell history and /proc cmdline
-  (spec section 18). Key encodings: WIF or xprv; the encoding's version bytes
-  are checked against `--profile` (a wrong-network key is a data error, 3).
+- Key material enters through standard input only: every key argument slot
+  (key inspect, key derive, psbt sign, sign message) accepts `-` and refuses
+  every other value with a usage error (2). There is no argv form for key
+  material anywhere -- argv leaks via shell history and /proc cmdline
+  (spec section 18). Key encodings: WIF, private-key hex, or xprv; the
+  encoding's version bytes are checked against `--profile` (a wrong-network
+  key is a data error, 3).
 - `psbt sign` signs each requested `--input` through anvil-sign (ECDSA,
   RFC 6979 deterministic nonces) and prints the signed PSBT in the BIP 174
   interchange format (base64) on stdout; the per-input summary (input type in
   the inspector's vocabulary, whether a signature was added, warnings) goes
   to stderr as JSON. The input's pinned sighash type is honored (unpinned
-  inputs sign with SIGHASH ALL). An input that already carries a partial
-  signature for the signing key is skipped with the typed warning
-  `existing_signature_kept`: the existing signer's data is never overwritten
-  (deterministic signing would reproduce it). Unsupported inputs (taproot,
+  inputs sign with SIGHASH ALL). Every recorded signature is verified against
+  the recomputed digest before it counts: a fresh signature that does not
+  verify is refused, never reported as added, and an already-present partial
+  signature for the signing key is kept (never overwritten; deterministic
+  signing would reproduce it) with the typed warning `existing_signature_kept`
+  -- or `kept_signature_not_verifying` when the kept entry does not verify
+  against the current digest (stale or foreign data; reported, never
+  presented as spendable). Unsupported inputs (taproot,
   P2WSH, multisig, unknown shapes) are typed data errors (3) naming every
   blocked input and its class, matching the finalizer's refusal vocabulary --
   taproot script-path inputs are refused this way, never signed.

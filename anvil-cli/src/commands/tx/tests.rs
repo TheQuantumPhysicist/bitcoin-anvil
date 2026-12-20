@@ -19,6 +19,9 @@ const COINBIN_MAINNET_SIGNED_HEX: &str = "0100000001eccf7e3034189b851985d871f913
 
 /// BIP 143 native P2WPKH unsigned transaction (BIP 143, as embedded in
 /// bitcoin 0.32's sighash tests): 2 inputs, 2 outputs, locktime 17.
+/// Provenance of the txid pin in the decode assertions below: the engine's
+/// `compute_txid()` over exactly these bytes (recomputed at pin time; no
+/// external publication carries this vector's txid).
 const BIP143_P2WPKH_UNSIGNED_HEX: &str = "0100000002fff7f7881a8099afa6940d42d1e7f6362bec38171ea3edf433541db4e4ad969f0000000000eeffffffef51e1b804cc89d182d279655c3aa89e815b1b309fe287d9b2b55d57b90ec68a0100000000ffffffff02202cb206000000001976a9148280b37df378db99f66f85c95a783a76ac7a6d5988ac9093510d000000001976a9143bde42dbee7e4dbe6a21b2d50ce2f0167faa815988ac11000000";
 
 fn decode_args(tx: &str, format: Format, structure: bool) -> TxDecodeArgs {

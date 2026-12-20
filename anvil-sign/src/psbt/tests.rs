@@ -85,7 +85,7 @@ fn p2wpkh_psbt(secret: &SecretKey) -> (Psbt, Vec<Option<TxOut>>) {
 fn p2wpkh_partial_signature_cross_checks_and_verifies() {
     let secret = vector1_leaf_secret();
     let (psbt, prevouts) = p2wpkh_psbt(&secret);
-    let signed = sign_psbt_input(&psbt, 0, SighashMode::All, &secret).unwrap();
+    let signed = sign_psbt_input(&psbt, 0, SighashMode::All, &secret, true).unwrap();
 
     // Cross-path digest check: the direct engine SighashCache call inside
     // sign_psbt_input against anvil-core's explain path over the same
@@ -130,7 +130,7 @@ fn p2sh_p2wpkh_partial_signature_verifies_on_the_final_form() {
             redeem.as_bytes(),
         ))),
     });
-    let signed = sign_psbt_input(&psbt, 0, SighashMode::All, &secret).unwrap();
+    let signed = sign_psbt_input(&psbt, 0, SighashMode::All, &secret, true).unwrap();
 
     // The final form anvil-core's classifier can see: the redeem script is
     // pushed in the scriptSig, the witness carries signature and key.
@@ -157,6 +157,97 @@ fn p2sh_p2wpkh_partial_signature_verifies_on_the_final_form() {
     assert_eq!(validity, SignatureValidity::Valid);
 }
 
+/// Regression: an uncompressed-key P2PKH UTXO signed through the
+/// uncompressed WIF path must key the partial signature with the 65-byte
+/// form. A compressed map key survives every digest check (the signature
+/// is valid under either form of the same curve point) and fails only at
+/// broadcast, where the finalized scriptSig's key must hash to the
+/// prevout's pubkey hash or OP_EQUALVERIFY rejects it.
+#[test]
+fn uncompressed_key_p2pkh_partial_signature_carries_the_uncompressed_form() {
+    let secret = vector1_leaf_secret();
+    // The prevout pays the UNCOMPRESSED key's P2PKH (the shape a WIF with
+    // the compression flag unset controls).
+    let uncompressed = anvil_keys::pubkey::from_secret(&secret, false);
+    let pubkey_hash = anvil_keys::pubkey::hash160(&uncompressed);
+    let prevout = TxOut {
+        value: PREVOUT_VALUE,
+        script_pubkey: ScriptBuf::new_p2pkh(&pubkey_hash),
+    };
+    let mut psbt = Psbt::from_unsigned_tx(unsigned_tx()).unwrap();
+    let mut funding = unsigned_tx();
+    funding.output = vec![prevout.clone()];
+    psbt.inputs[0].non_witness_utxo = Some(funding);
+
+    let signed = sign_psbt_input(&psbt, 0, SighashMode::All, &secret, false).unwrap();
+    assert!(!signed.pubkey.compressed, "map key follows the WIF flag");
+    assert_eq!(signed.pubkey.to_bytes().len(), 65);
+    // The OP_EQUALVERIFY property: the map key's hash160 is the prevout
+    // script's hash, so the finalized scriptSig satisfies the prevout.
+    assert_eq!(anvil_keys::pubkey::hash160(&signed.pubkey), pubkey_hash);
+
+    // The final form (the finalizer's P2PKH construction: signature push,
+    // key push) verifies through anvil-core's verify seam.
+    let mut final_tx = psbt.unsigned_tx.clone();
+    let mut sig_push = bitcoin::blockdata::script::PushBytesBuf::new();
+    sig_push
+        .extend_from_slice(&signed.signature.to_vec())
+        .expect("a DER signature fits a push");
+    let mut key_push = bitcoin::blockdata::script::PushBytesBuf::new();
+    key_push
+        .extend_from_slice(&signed.pubkey.to_bytes())
+        .expect("a public key fits a push");
+    final_tx.input[0].script_sig = ScriptBuf::builder()
+        .push_slice(&sig_push)
+        .push_slice(&key_push)
+        .into_script();
+    let validity = verify(
+        &final_tx,
+        0,
+        SighashMode::All.to_consensus_u32(),
+        &signed.signature.to_vec().as_hex().to_string(),
+        &signed.pubkey.to_bytes(),
+        &[Some(prevout)],
+    )
+    .unwrap();
+    assert_eq!(validity, SignatureValidity::Valid);
+}
+
+/// Randomized: a P2PKH partial signature's map key form follows the flag,
+/// hashes to the prevout's pubkey hash, and verifies through anvil-core.
+#[rstest]
+#[case(true)]
+#[case(false)]
+#[trace]
+fn randomized_p2pkh_map_key_form_follows_the_flag(random_seed: u64, #[case] compressed: bool) {
+    let mut rng = rng_from(random_seed);
+    let secret = random_secret(&mut rng);
+    let key = anvil_keys::pubkey::from_secret(&secret, compressed);
+    let pubkey_hash = anvil_keys::pubkey::hash160(&key);
+    let prevout = TxOut {
+        value: PREVOUT_VALUE,
+        script_pubkey: ScriptBuf::new_p2pkh(&pubkey_hash),
+    };
+    let mut psbt = Psbt::from_unsigned_tx(unsigned_tx()).unwrap();
+    let mut funding = unsigned_tx();
+    funding.output = vec![prevout.clone()];
+    psbt.inputs[0].non_witness_utxo = Some(funding);
+
+    let signed = sign_psbt_input(&psbt, 0, SighashMode::All, &secret, compressed).unwrap();
+    assert_eq!(signed.pubkey.compressed, compressed);
+    assert_eq!(anvil_keys::pubkey::hash160(&signed.pubkey), pubkey_hash);
+    let validity = verify(
+        &psbt.unsigned_tx,
+        0,
+        SighashMode::All.to_consensus_u32(),
+        &signed.signature.to_vec().as_hex().to_string(),
+        &signed.pubkey.to_bytes(),
+        &[Some(prevout)],
+    )
+    .unwrap();
+    assert_eq!(validity, SignatureValidity::Valid);
+}
+
 /// P2PKH via the non-witness UTXO source: legacy digest, verified through
 /// anvil-core.
 #[test]
@@ -174,7 +265,7 @@ fn p2pkh_partial_signature_from_non_witness_utxo_verifies() {
     funding.output = vec![prevout.clone()];
     psbt.inputs[0].non_witness_utxo = Some(funding);
 
-    let signed = sign_psbt_input(&psbt, 0, SighashMode::All, &secret).unwrap();
+    let signed = sign_psbt_input(&psbt, 0, SighashMode::All, &secret, true).unwrap();
     let explanation = explain(
         &psbt.unsigned_tx,
         0,
@@ -202,7 +293,7 @@ fn p2pkh_partial_signature_from_non_witness_utxo_verifies() {
 fn index_beyond_the_psbt_is_a_typed_error() {
     let secret = vector1_leaf_secret();
     let (psbt, _) = p2wpkh_psbt(&secret);
-    let error = sign_psbt_input(&psbt, 7, SighashMode::All, &secret).unwrap_err();
+    let error = sign_psbt_input(&psbt, 7, SighashMode::All, &secret, true).unwrap_err();
     assert!(matches!(
         error,
         SignError::InputIndex {
@@ -216,7 +307,7 @@ fn index_beyond_the_psbt_is_a_typed_error() {
 fn missing_utxo_is_a_typed_error() {
     let secret = vector1_leaf_secret();
     let psbt = Psbt::from_unsigned_tx(unsigned_tx()).unwrap();
-    let error = sign_psbt_input(&psbt, 0, SighashMode::All, &secret).unwrap_err();
+    let error = sign_psbt_input(&psbt, 0, SighashMode::All, &secret, true).unwrap_err();
     assert!(matches!(error, SignError::PsbtMissingUtxo { input: 0 }));
 }
 
@@ -230,7 +321,7 @@ fn p2sh_without_redeem_script_is_a_typed_error() {
             0x51u8,
         ]))),
     });
-    let error = sign_psbt_input(&psbt, 0, SighashMode::All, &secret).unwrap_err();
+    let error = sign_psbt_input(&psbt, 0, SighashMode::All, &secret, true).unwrap_err();
     assert!(matches!(
         error,
         SignError::PsbtRedeemScriptMissing { input: 0 }
@@ -254,7 +345,7 @@ fn unsupported_script_classes_are_typed_errors() {
             .push_slice(&program_push)
             .into_script(),
     });
-    let error = sign_psbt_input(&psbt, 0, SighashMode::All, &secret).unwrap_err();
+    let error = sign_psbt_input(&psbt, 0, SighashMode::All, &secret, true).unwrap_err();
     assert!(matches!(
         error,
         SignError::PsbtUnsupportedScriptClass { input: 0, .. }
@@ -266,7 +357,7 @@ fn stored_sighash_type_mismatch_is_a_typed_error() {
     let secret = vector1_leaf_secret();
     let (mut psbt, _) = p2wpkh_psbt(&secret);
     psbt.inputs[0].sighash_type = Some(PsbtSighashType::from_u32(0x02));
-    let error = sign_psbt_input(&psbt, 0, SighashMode::All, &secret).unwrap_err();
+    let error = sign_psbt_input(&psbt, 0, SighashMode::All, &secret, true).unwrap_err();
     assert!(matches!(
         error,
         SignError::PsbtSighashTypeMismatch {
@@ -285,7 +376,7 @@ fn randomized_p2wpkh_sign_verify_roundtrip(random_seed: u64) {
     let mut rng = rng_from(random_seed);
     let secret = random_secret(&mut rng);
     let (psbt, prevouts) = p2wpkh_psbt(&secret);
-    let signed = sign_psbt_input(&psbt, 0, SighashMode::All, &secret).unwrap();
+    let signed = sign_psbt_input(&psbt, 0, SighashMode::All, &secret, true).unwrap();
     let validity = verify(
         &psbt.unsigned_tx,
         0,

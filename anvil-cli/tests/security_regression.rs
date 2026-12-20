@@ -884,11 +884,15 @@ fn key_inspect_via_stdin_never_prints_the_secret() {
     );
 }
 
-// THREAT_MODEL section 4, item 5: same guarantee on the discouraged argv
-// path (the secret is in our own argv there, which is exactly why the form
-// is discouraged; the process must still never echo it into any stream).
+// THREAT_MODEL section 4, item 5: there is no argv form for key material
+// at all. A key passed as an argument is refused at the clap boundary
+// (exit 2) before any command runs: no key processing happens, so no
+// DERIVED key material (the private-key hex) can reach any stream. Clap's
+// generic usage error quotes the offending argument value back; the
+// secret already sat in argv (the exposure this refusal prevents for
+// future commands), and the derived forms stay unprinted.
 #[test]
-fn key_inspect_via_argv_never_prints_the_secret() {
+fn key_inspect_via_argv_is_refused_and_prints_nothing() {
     let run = run_anvil(
         &[
             "key",
@@ -901,12 +905,13 @@ fn key_inspect_via_argv_never_prints_the_secret() {
         ],
         None,
     );
-    assert_eq!(run.code, 0);
-    let captured = format!("{}{}", run.stdout, run.stderr);
+    assert_eq!(run.code, 2);
+    let stderr = &run.stderr;
     assert!(
-        !captured.contains(TESTNET_WIF),
-        "the WIF must never appear in stdout or stderr"
+        stderr.contains("no argv form for key material"),
+        "the refusal names the design: {stderr}"
     );
+    let captured = format!("{}{}", run.stdout, run.stderr);
     assert!(
         !captured.contains(TESTNET_PRIVKEY_HEX),
         "the derived private-key hex must never appear in stdout or stderr"

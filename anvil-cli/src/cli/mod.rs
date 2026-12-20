@@ -962,9 +962,11 @@ pub enum KeySubcommand {
 /// Arguments of `anvil key inspect`.
 #[derive(Debug, Args)]
 pub struct KeyInspectArgs {
-    /// WIF, 64-character private-key hex, or serialized xpub/xprv; `-` reads
-    /// the secret from standard input. Prefer `-`: a secret passed as an
-    /// argument leaks via shell history and /proc cmdline (spec section 18).
+    /// Key material slot: `-` is the only accepted value, reading the WIF,
+    /// private-key hex, or xprv from standard input. There is no argv form
+    /// for key material: argv leaks via shell history and /proc cmdline
+    /// (spec section 18). The output contains public material only.
+    #[arg(value_name = "KEY-FROM-STDIN", value_parser = stdin_only_key)]
     pub key: String,
     /// Chain profile the key encoding must belong to.
     #[arg(long, value_parser = parse_profile)]
@@ -977,12 +979,13 @@ pub struct KeyInspectArgs {
 /// Arguments of `anvil key derive`.
 #[derive(Debug, Args)]
 pub struct KeyDeriveArgs {
-    /// Serialized xprv; `-` reads it from standard input. Prefer `-`: a
-    /// secret passed as an argument leaks via shell history and /proc
-    /// cmdline (spec section 18). The OUTPUT is also secret: this command
-    /// prints private key material by design (deriving keys for CLI
-    /// composition), so never pipe it to logs, telemetry, or shared files;
-    /// it is a local-only operation.
+    /// Key material slot: `-` is the only accepted value, reading the xprv
+    /// from standard input. There is no argv form for key material: argv
+    /// leaks via shell history and /proc cmdline (spec section 18). The
+    /// OUTPUT is also secret: this command prints private key material by
+    /// design (deriving keys for CLI composition), so never pipe it to
+    /// logs, telemetry, or shared files; it is a local-only operation.
+    #[arg(value_name = "KEY-FROM-STDIN", value_parser = stdin_only_key)]
     pub xprv: String,
     /// BIP 32 derivation path (for example m/84'/0'/0'/0/0).
     #[arg(long = "path", value_name = "BIP32_PATH")]
@@ -1002,10 +1005,12 @@ pub enum Format {
 }
 
 /// The key-material slot accepts only `-`: there is no argv form for key
-/// material at all, because argv leaks via shell history and /proc cmdline
-/// (spec section 18). The slot exists to carry `-`, and every other value
-/// is a usage error (exit 2) carrying this explanation, so a key can never
-/// end up on the command line by typo or by habit.
+/// material anywhere in the CLI (the four slots: `psbt sign`, `sign
+/// message`, `key inspect`, `key derive`), because argv leaks via shell
+/// history and /proc cmdline (spec section 18). The slot exists to carry
+/// `-`, and every other value is a usage error (exit 2) carrying this
+/// explanation, so a key can never end up on the command line by typo or
+/// by habit.
 fn stdin_only_key(value: &str) -> Result<String, String> {
     if value == "-" {
         Ok(value.to_owned())
