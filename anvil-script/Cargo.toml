@@ -1,0 +1,13 @@
+[package]
+name = "anvil-script"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+bitcoin = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+randomness = { workspace = true }
+rstest = { workspace = true }

@@ -1,0 +1,416 @@
+//! Typed editing operations as pure functions (spec section 8).
+//!
+//! - Every operation takes a transaction and returns a NEW transaction plus
+//!   an invalidation report; nothing mutates in place and no operation
+//!   reorders anything implicitly.
+//! - Reordering happens only through the explicit reorder operations, and a
+//!   reorder is a user-committed statement of the new canonical order: its
+//!   report is empty. The tool never reorders on its own.
+//! - Invalid operations (bad indices, out of range) are typed errors, never
+//!   panics and never silent corrections.
+//! - The invalidation report is a triage aid over caller-supplied
+//!   signature tracking; it is not a signature-validity claim. Every edited
+//!   transaction must pass the validity layer before any trust decision
+//!   (decode is not validation).
+
+use bitcoin::absolute::LockTime;
+use bitcoin::blockdata::transaction::Version;
+use bitcoin::{Sequence, Transaction, TxIn, TxOut};
+use serde::Serialize;
+use thiserror::Error;
+
+/// What one edit operation did: the new transaction and which tracked input
+/// signatures it invalidated.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EditOutcome {
+    /// The edited transaction.
+    pub transaction: Transaction,
+    /// Which tracked input signatures the edit invalidated.
+    pub report: EditReport,
+}
+
+/// Which tracked input signatures an edit invalidated, with reasons.
+///
+/// "Tracked" means the caller supplied the indices of inputs that currently
+/// carry signatures. The report never claims a signature is valid; it only
+/// names which tracked signatures an edit destroyed or committed over.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct EditReport {
+    /// Tracked inputs whose signatures the edit invalidated.
+    pub invalidated_inputs: Vec<InvalidatedInput>,
+}
+
+/// One tracked input's invalidated signature and why.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct InvalidatedInput {
+    /// Index of the input whose tracked signature was invalidated.
+    pub index: usize,
+    /// Why the edit invalidated it.
+    pub reason: InvalidationReason,
+}
+
+/// Why an edit invalidated a tracked signature.
+///
+/// A signature commits to a sighash preimage that includes transaction
+/// fields; an edit that changes committed data invalidates signatures that
+/// cover it. Which fields a signature commits to depends on its sighash
+/// type; the reasons here name the changed data conservatively for
+/// SIGHASH_ALL-like coverage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub enum InvalidationReason {
+    /// The output set changed. Every signature commits to the output set
+    /// (except narrow ANYONECANPAY combinations); all tracked inputs are
+    /// reported.
+    OutputSetChanged,
+    /// The input set changed. Signatures commit to the input vector through
+    /// the outpoint list; surviving tracked inputs are reported.
+    InputSetChanged,
+    /// A committed transaction field was edited.
+    FieldEdited(EditedField),
+}
+
+/// A transaction field an edit changed that signatures can commit to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub enum EditedField {
+    /// Transaction version (committed by segwit v0 and taproot sighash).
+    Version,
+    /// Locktime (committed when all sequences enable it).
+    LockTime,
+    /// An input's sequence (committed depending on sighash type).
+    Sequence,
+}
+
+/// Edit operation failures: always an invalid operation, never invalid data.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+pub enum EditError {
+    /// The input index is out of range.
+    #[error("input index {index} out of range for {input_count} input(s)")]
+    InputIndex {
+        /// The rejected index.
+        index: usize,
+        /// Current input count.
+        input_count: usize,
+    },
+    /// The output index is out of range.
+    #[error("output index {index} out of range for {output_count} output(s)")]
+    OutputIndex {
+        /// The rejected index.
+        index: usize,
+        /// Current output count.
+        output_count: usize,
+    },
+}
+
+/// Add an input. Never invalidates tracked signatures: the new input carries
+/// no signature, and existing inputs' own data is untouched.
+///
+/// Pure function. The added input must later be signed.
+pub fn add_input(
+    tx: &Transaction,
+    input: TxIn,
+    signed: &[usize],
+) -> Result<EditOutcome, EditError> {
+    let mut edited = tx.clone();
+    edited.input.push(input);
+    validate_edited(&edited);
+    Ok(EditOutcome {
+        transaction: edited,
+        report: report(InvalidationScope::None, signed),
+    })
+}
+
+/// Remove the input at `index`. Invalidates the tracked signatures of all
+/// surviving inputs: the input vector they committed to is gone.
+///
+/// Pure function.
+pub fn remove_input(
+    tx: &Transaction,
+    index: usize,
+    signed: &[usize],
+) -> Result<EditOutcome, EditError> {
+    let count = tx.input.len();
+    if index >= count {
+        return Err(EditError::InputIndex {
+            index,
+            input_count: count,
+        });
+    }
+    let mut edited = tx.clone();
+    edited.input.remove(index);
+    validate_edited(&edited);
+    Ok(EditOutcome {
+        transaction: edited,
+        report: report(InvalidationScope::InputSet, signed),
+    })
+}
+
+/// Replace the input at `index` with a new one. Invalidates the tracked
+/// signatures of all inputs, including the replaced one.
+///
+/// Pure function.
+pub fn replace_input(
+    tx: &Transaction,
+    index: usize,
+    input: TxIn,
+    signed: &[usize],
+) -> Result<EditOutcome, EditError> {
+    let count = tx.input.len();
+    if index >= count {
+        return Err(EditError::InputIndex {
+            index,
+            input_count: count,
+        });
+    }
+    let mut edited = tx.clone();
+    edited.input[index] = input;
+    validate_edited(&edited);
+    Ok(EditOutcome {
+        transaction: edited,
+        report: report(InvalidationScope::InputSet, signed),
+    })
+}
+
+/// Move the input at `from` to position `to`, shifting the others.
+///
+/// An explicit reorder is user-committed (spec section 8: never reorder
+/// automatically), so the report names no invalidations. Pure function;
+/// other inputs keep their relative order.
+pub fn reorder_input(
+    tx: &Transaction,
+    from: usize,
+    to: usize,
+    signed: &[usize],
+) -> Result<EditOutcome, EditError> {
+    let count = tx.input.len();
+    if from >= count || to >= count {
+        return Err(EditError::InputIndex {
+            index: if from >= count { from } else { to },
+            input_count: count,
+        });
+    }
+    let mut edited = tx.clone();
+    let moved = edited.input.remove(from);
+    edited.input.insert(to, moved);
+    validate_edited(&edited);
+    Ok(EditOutcome {
+        transaction: edited,
+        report: report(InvalidationScope::None, signed),
+    })
+}
+
+/// Add an output. Invalidates all tracked signatures: every signature
+/// commits to the output set.
+///
+/// Pure function.
+pub fn add_output(
+    tx: &Transaction,
+    output: TxOut,
+    signed: &[usize],
+) -> Result<EditOutcome, EditError> {
+    let mut edited = tx.clone();
+    edited.output.push(output);
+    validate_edited(&edited);
+    Ok(EditOutcome {
+        transaction: edited,
+        report: report(InvalidationScope::OutputSet, signed),
+    })
+}
+
+/// Remove the output at `index`. Invalidates all tracked signatures.
+///
+/// Pure function.
+pub fn remove_output(
+    tx: &Transaction,
+    index: usize,
+    signed: &[usize],
+) -> Result<EditOutcome, EditError> {
+    let count = tx.output.len();
+    if index >= count {
+        return Err(EditError::OutputIndex {
+            index,
+            output_count: count,
+        });
+    }
+    let mut edited = tx.clone();
+    edited.output.remove(index);
+    validate_edited(&edited);
+    Ok(EditOutcome {
+        transaction: edited,
+        report: report(InvalidationScope::OutputSet, signed),
+    })
+}
+
+/// Replace the output at `index` with a new one. Invalidates all tracked
+/// signatures.
+///
+/// Pure function.
+pub fn replace_output(
+    tx: &Transaction,
+    index: usize,
+    output: TxOut,
+    signed: &[usize],
+) -> Result<EditOutcome, EditError> {
+    let count = tx.output.len();
+    if index >= count {
+        return Err(EditError::OutputIndex {
+            index,
+            output_count: count,
+        });
+    }
+    let mut edited = tx.clone();
+    edited.output[index] = output;
+    validate_edited(&edited);
+    Ok(EditOutcome {
+        transaction: edited,
+        report: report(InvalidationScope::OutputSet, signed),
+    })
+}
+
+/// Move the output at `from` to position `to`, shifting the others.
+///
+/// An explicit, user-committed reorder (see `reorder_input`); the report
+/// names no invalidations. Pure function; other outputs keep their relative
+/// order.
+pub fn reorder_output(
+    tx: &Transaction,
+    from: usize,
+    to: usize,
+    signed: &[usize],
+) -> Result<EditOutcome, EditError> {
+    let count = tx.output.len();
+    if from >= count || to >= count {
+        return Err(EditError::OutputIndex {
+            index: if from >= count { from } else { to },
+            output_count: count,
+        });
+    }
+    let mut edited = tx.clone();
+    let moved = edited.output.remove(from);
+    edited.output.insert(to, moved);
+    validate_edited(&edited);
+    Ok(EditOutcome {
+        transaction: edited,
+        report: report(InvalidationScope::None, signed),
+    })
+}
+
+/// Set the transaction version. Invalidates tracked signatures that commit
+/// to the version (segwit v0 and taproot sighash do; legacy does not; all
+/// are reported conservatively).
+///
+/// Pure function.
+pub fn set_version(
+    tx: &Transaction,
+    version: Version,
+    signed: &[usize],
+) -> Result<EditOutcome, EditError> {
+    let mut edited = tx.clone();
+    edited.version = version;
+    validate_edited(&edited);
+    Ok(EditOutcome {
+        transaction: edited,
+        report: report(InvalidationScope::Field(EditedField::Version), signed),
+    })
+}
+
+/// Set the locktime. Invalidates all tracked signatures: locktime is
+/// committed when all input sequences enable it (sighash-dependent; all are
+/// reported conservatively).
+///
+/// Pure function.
+pub fn set_locktime(
+    tx: &Transaction,
+    lock_time: LockTime,
+    signed: &[usize],
+) -> Result<EditOutcome, EditError> {
+    let mut edited = tx.clone();
+    edited.lock_time = lock_time;
+    validate_edited(&edited);
+    Ok(EditOutcome {
+        transaction: edited,
+        report: report(InvalidationScope::Field(EditedField::LockTime), signed),
+    })
+}
+
+/// Set the sequence of the input at `index`. Invalidates all tracked
+/// signatures (sighash-dependent; all are reported conservatively).
+///
+/// Pure function.
+pub fn set_sequence(
+    tx: &Transaction,
+    index: usize,
+    sequence: Sequence,
+    signed: &[usize],
+) -> Result<EditOutcome, EditError> {
+    let count = tx.input.len();
+    if index >= count {
+        return Err(EditError::InputIndex {
+            index,
+            input_count: count,
+        });
+    }
+    let mut edited = tx.clone();
+    edited.input[index].sequence = sequence;
+    validate_edited(&edited);
+    Ok(EditOutcome {
+        transaction: edited,
+        report: report(InvalidationScope::Field(EditedField::Sequence), signed),
+    })
+}
+
+/// Which tracked signatures an invalidation scope covers.
+enum InvalidationScope {
+    /// No tracked signature is invalidated.
+    None,
+    /// All tracked signatures: the output set changed.
+    OutputSet,
+    /// All tracked signatures: the input set changed.
+    InputSet,
+    /// All tracked signatures: a committed field changed.
+    Field(EditedField),
+}
+
+/// Build the report for one scope over the tracked signed inputs.
+fn report(scope: InvalidationScope, signed: &[usize]) -> EditReport {
+    let invalidated_inputs = match scope {
+        InvalidationScope::None => Vec::new(),
+        InvalidationScope::OutputSet => signed
+            .iter()
+            .copied()
+            .map(|index| InvalidatedInput {
+                index,
+                reason: InvalidationReason::OutputSetChanged,
+            })
+            .collect(),
+        InvalidationScope::InputSet => signed
+            .iter()
+            .copied()
+            .map(|index| InvalidatedInput {
+                index,
+                reason: InvalidationReason::InputSetChanged,
+            })
+            .collect(),
+        InvalidationScope::Field(field) => signed
+            .iter()
+            .copied()
+            .map(|index| InvalidatedInput {
+                index,
+                reason: InvalidationReason::FieldEdited(field),
+            })
+            .collect(),
+    };
+    EditReport { invalidated_inputs }
+}
+
+/// Validate the edited transaction: it must still decode from its own
+/// serialization. The engine's `Encodable`/`Decodable` are inverses for
+/// `Transaction`, so failure would mean the edit corrupted the structure -
+/// an invariant, hence the expect.
+fn validate_edited(edited: &Transaction) {
+    let raw = bitcoin::consensus::serialize(edited);
+    bitcoin::consensus::deserialize::<Transaction>(&raw)
+        .expect("engine round trip of a Transaction cannot fail after a typed edit");
+}
+
+#[cfg(test)]
+mod tests;

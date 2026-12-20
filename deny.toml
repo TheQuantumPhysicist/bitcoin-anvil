@@ -1,0 +1,20 @@
+# Supply-chain gate for `cargo deny` over the whole workspace crate graph.
+# advisories: ENFORCED - fail on a dependency carrying a known RustSec advisory or yanked.
+# bans: WARN only - surface duplicate crate versions and wildcard requirements.
+# License and source-provenance checks deliberately unconfigured for now:
+# a workspace-wide license allow-list is a separate effort (docs/DEPENDENCIES.md).
+
+[advisories]
+yanked = "deny"
+ignore = []
+
+[bans]
+multiple-versions = "warn"
+wildcards = "warn"
+
+[licenses]
+allow = []
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"

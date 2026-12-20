@@ -1,0 +1,189 @@
+//! Output report types the CLI owns (the library reports they extend carry
+//! no serde surface of their own). Every JSON document of the binary is the
+//! serialization of one report struct here or in a library crate; money never
+//! appears as a float.
+
+/// `anvil tx decode` JSON envelope for the optional views. Without
+/// `--structure`/`--prevout`, JSON is the decode report alone; each view
+/// appears only when requested, so `--structure` alone keeps its historical
+/// `{transaction, structure}` shape.
+#[derive(Debug, serde::Serialize)]
+pub struct DecodeEnvelope<'a> {
+    /// Structured facts of the parsed transaction.
+    pub transaction: &'a anvil_core::DecodeReport,
+    /// Byte-level layout of the raw serialization (`--structure`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub structure: Option<&'a anvil_core::StructureReport>,
+    /// Fee view over the supplied prevout values (`--prevout`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fee: Option<FeeReport>,
+}
+
+/// `anvil tx validate --prevout ...` JSON envelope: the validity report plus
+/// the fee view. Attached only when the transaction parsed -- with no parsed
+/// inputs there is no fee question to answer, and the parse error in the raw
+/// report is the verdict.
+#[derive(Debug, serde::Serialize)]
+pub struct ValidityEnvelope<'a> {
+    /// Layered validity status.
+    pub validity: &'a anvil_core::ValidityReport,
+    /// Fee view over the supplied prevout values.
+    pub fee: FeeReport,
+}
+
+/// Fee display for `tx decode`/`tx validate` when `--prevout` values are
+/// supplied. Built from anvil-core's fee module: exact-or-unknown, never a
+/// fabricated number (spec section 8).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FeeReport {
+    /// Every input's prevout value was supplied.
+    Exact {
+        /// Fee in integer satoshis (inputs minus outputs).
+        fee_sats: u64,
+        /// Fee rate rounded DOWN to whole sat/vbyte -- anvil-core's named
+        /// floor rounding; its ceiling accessor stays library-side.
+        sat_per_vbyte_floor: u64,
+    },
+    /// Some inputs lack a supplied prevout value.
+    Unknown {
+        /// How many inputs' prevout values were not supplied.
+        missing_count: usize,
+    },
+}
+
+/// `anvil script assemble` report.
+#[derive(Debug, serde::Serialize)]
+pub struct AssembleReport {
+    /// Assembled script bytes, hex.
+    pub hex: String,
+    /// Core-compatible asm of the assembled script.
+    pub asm: String,
+    /// Script size in bytes.
+    pub size: usize,
+}
+
+/// `anvil script disassemble` report.
+#[derive(Debug, serde::Serialize)]
+pub struct DisassembleReport {
+    /// Core-compatible asm string.
+    pub asm: String,
+    /// Script size in bytes.
+    pub size: usize,
+}
+
+/// `anvil script inspect` report: the script and each parsed instruction.
+#[derive(Debug, serde::Serialize)]
+pub struct ScriptInspectReport {
+    /// Script bytes, hex.
+    pub script_hex: String,
+    /// Script size in bytes.
+    pub size: usize,
+    /// Parsed instructions with byte offsets.
+    pub items: Vec<ScriptItemReport>,
+}
+
+/// One parsed instruction of `anvil script inspect`.
+#[derive(Debug, serde::Serialize)]
+pub struct ScriptItemReport {
+    /// Byte offset of the instruction's first byte within the script.
+    pub offset: usize,
+    /// Opcode (or push-form) byte, rendered as `0xNN`.
+    pub opcode: String,
+    /// Core opcode name; `None` for direct push bytes 0x00..=0x4e, which have
+    /// no name row in Core's table.
+    pub name: Option<String>,
+    /// Pushed data bytes, hex; `Some` only for data pushes.
+    pub data_hex: Option<String>,
+    /// Whether the push encoding is minimal per Core's `CheckMinimalPush`;
+    /// `Some` only for data pushes.
+    pub minimal: Option<bool>,
+    /// `true` when the push's data runs past the end of the script.
+    pub truncated: bool,
+}
+
+/// `anvil address encode` report.
+#[derive(Debug, serde::Serialize)]
+pub struct AddressEncoded {
+    /// Canonical profile name the address was encoded for.
+    pub profile: String,
+    /// Encoded address string.
+    pub address: String,
+}
+
+/// How `anvil key inspect` recognized its input.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, strum::Display)]
+#[strum(serialize_all = "snake_case")]
+pub enum KeyInputKind {
+    /// Wallet-import-format string.
+    Wif,
+    /// 64-character private-key hex.
+    PrivkeyHex,
+    /// Serialized extended private key.
+    Xprv,
+    /// Serialized extended public key.
+    Xpub,
+}
+
+/// `anvil key inspect` report: public material only. A field flags secret
+/// presence; no secret bytes appear anywhere in the document.
+#[derive(Debug, serde::Serialize)]
+pub struct KeyInspectReport {
+    /// How the input was recognized.
+    pub input_kind: String,
+    /// Canonical profile name the key was validated against.
+    pub profile: String,
+    /// Compression flag carried by the encoding; `Some` for WIF (which
+    /// carries the flag), `None` for private-key hex (which does not).
+    pub compressed: Option<bool>,
+    /// Public key, 33-byte compressed serialization, hex.
+    pub pubkey_compressed: String,
+    /// Public key, 65-byte uncompressed serialization, hex.
+    pub pubkey_uncompressed: String,
+    /// Hash160 of the compressed public key, hex.
+    pub hash160_compressed: String,
+    /// Hash160 of the uncompressed public key, hex.
+    pub hash160_uncompressed: String,
+    /// Addresses derived from the public material.
+    pub addresses: KeyAddresses,
+    /// `true` when the source material contains a secret key; the secret
+    /// bytes themselves are never printed.
+    pub has_secret_material: bool,
+    /// BIP 32 layout fields, present only for extended keys.
+    pub extended: Option<ExtendedKeyFields>,
+}
+
+/// Addresses derived from one key's public material.
+#[derive(Debug, serde::Serialize)]
+pub struct KeyAddresses {
+    /// P2PKH paying to the compressed key's hash.
+    pub p2pkh_compressed_key: String,
+    /// P2PKH paying to the uncompressed key's hash.
+    pub p2pkh_uncompressed_key: String,
+    /// P2WPKH of the compressed key.
+    pub p2wpkh: String,
+    /// P2SH-P2WPKH of the compressed key.
+    pub p2sh_p2wpkh: String,
+    /// P2TR with the compressed key as untweaked internal key.
+    pub p2tr: String,
+}
+
+/// BIP 32 layout fields of an inspected extended key.
+#[derive(Debug, serde::Serialize)]
+pub struct ExtendedKeyFields {
+    /// Derivation depth from the master key (0 for the master).
+    pub depth: u8,
+    /// Parent key fingerprint, hex.
+    pub parent_fingerprint: String,
+    /// Child number in BIP 32 display form (for example `5` or `5'`).
+    pub child_number: String,
+    /// Child number as the raw 32-bit consensus value.
+    pub child_number_raw: u32,
+    /// Whether the child number is hardened.
+    pub hardened: bool,
+    /// Chain code, hex.
+    pub chain_code: String,
+    /// Public key of the extended key, hex; an xprv's key payload is a
+    /// secret, so its derived public key is shown instead.
+    pub pubkey: String,
+}

@@ -1,0 +1,23 @@
+/target
+
+*.md
+!README.md
+!LICENSE.md
+!INVARIANTS.md
+!DESIGN.md
+*/CLAUDE.md
+.agents/
+.claude/
+.claude*
+.pi*
+
+# Bug reports from AI analysis
+AI-BUG-REPORTS
+
+# Transient build/gate logs, `git apply --3way` conflict residue, and scratch.
+# Gate logs belong in the session scratchpad, not the working tree; these globs
+# are a backstop so a stray one is never swept into a commit by `git add -A`.
+*.log
+*.rej
+*.orig
+*.tmp

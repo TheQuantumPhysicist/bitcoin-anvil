@@ -1,0 +1,26 @@
+[package]
+name = "anvil-cli"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "anvil"
+path = "src/main.rs"
+
+[dependencies]
+anvil-chain = { workspace = true }
+anvil-core = { workspace = true }
+anvil-keys = { workspace = true }
+anvil-script = { workspace = true }
+anyhow = { workspace = true }
+bitcoin = { workspace = true }
+clap = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+strum = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+randomness = { workspace = true }
+rstest = { workspace = true }
