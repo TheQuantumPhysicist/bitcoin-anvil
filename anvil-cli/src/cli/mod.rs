@@ -232,6 +232,39 @@ pub enum PsbtEditOp {
         /// Output index to remove.
         index: usize,
     },
+    /// Replace the input at the given index in place: the new input
+    /// spends the given previous outpoint (the same shape as add-input,
+    /// at an existing position), its scriptSig stays empty, and its map
+    /// starts empty like an added input's. The signature metadata
+    /// destroyed by the replacement (the replaced input's own included)
+    /// is reported on stderr, as ONE report for the composed op.
+    ReplaceInput {
+        #[command(flatten)]
+        psbt_source: PsbtSource,
+        /// Input index to replace.
+        index: usize,
+        /// Previous outpoint txid (display order).
+        txid: String,
+        /// Previous output index.
+        vout: u32,
+        /// Sequence value.
+        sequence: u32,
+    },
+    /// Replace the output at the given index in place: the raw
+    /// scriptPubKey hex and value land at the existing position (the
+    /// same shape as add-script-output). Invalidates signature metadata
+    /// (the output set changed); reported on stderr, as ONE report for
+    /// the composed op.
+    ReplaceOutput {
+        #[command(flatten)]
+        psbt_source: PsbtSource,
+        /// Output index to replace.
+        index: usize,
+        /// scriptPubKey hex.
+        script_hex: String,
+        /// Value in integer satoshis.
+        value_sats: u64,
+    },
     /// Append the zero-value OP_RETURN replay mark with an explicit
     /// payload: exactly one of --payload-hex, --message, --default-mark.
     ReplayMark {
@@ -248,6 +281,40 @@ pub enum PsbtEditOp {
         index: usize,
         /// New value in integer satoshis.
         value_sats: u64,
+    },
+    /// Replace the scriptPubKey of the output at the given index (the
+    /// value is kept). Invalidates every input's signature metadata
+    /// (signatures commit to the output set); reported on stderr.
+    SetScriptPubkey {
+        #[command(flatten)]
+        psbt_source: PsbtSource,
+        /// Output index to change.
+        index: usize,
+        /// New scriptPubKey hex.
+        script_pubkey_hex: String,
+    },
+    /// Set the redeem script of the input at the given index (P2SH
+    /// inputs). Invalidates only that input's signature metadata
+    /// (signatures commit to the scripts their validation goes
+    /// through); reported on stderr.
+    SetRedeemScript {
+        #[command(flatten)]
+        psbt_source: PsbtSource,
+        /// Input index to change.
+        index: usize,
+        /// Redeem script hex.
+        script_hex: String,
+    },
+    /// Set the witness script of the input at the given index (P2WSH
+    /// inputs). Invalidates only that input's signature metadata;
+    /// reported on stderr.
+    SetWitnessScript {
+        #[command(flatten)]
+        psbt_source: PsbtSource,
+        /// Input index to change.
+        index: usize,
+        /// Witness script hex.
+        script_hex: String,
     },
     /// Set the sequence of the input at the given index.
     SetSequence {
@@ -367,6 +434,9 @@ pub enum TxSubcommand {
     Validate(TxValidateArgs),
     /// Field-level diff of two raw transactions.
     Diff(TxDiffArgs),
+    /// Per-output standardness dust verdicts (Core's default relay
+    /// policy; standardness, not consensus).
+    Dust(TxDustArgs),
     /// Apply one explicit edit operation; nothing reorders implicitly.
     Edit(EditArgs),
     /// Append the zero-value OP_RETURN replay mark (the replay-prevention
@@ -436,6 +506,20 @@ pub struct TxDiffArgs {
     pub tx_a: String,
     /// Second transaction hex, or `-` to read standard input.
     pub tx_b: String,
+    /// Output format.
+    #[arg(long, value_enum, default_value_t = Format::Human)]
+    pub format: Format,
+}
+
+/// Arguments of `anvil tx dust`.
+#[derive(Debug, Args)]
+pub struct TxDustArgs {
+    /// Raw transaction hex, or `-` to read standard input.
+    pub tx: String,
+    /// Chain profile shown as output context; the dust check is
+    /// profile-independent (Core's default relay policy, no profile data).
+    #[arg(long, value_parser = parse_profile)]
+    pub profile: ChainProfile,
     /// Output format.
     #[arg(long, value_enum, default_value_t = Format::Human)]
     pub format: Format,
@@ -679,6 +763,39 @@ pub enum EditOp {
         /// Output index to remove.
         index: usize,
     },
+    /// Replace the input at the given index in place: the same argument
+    /// shape as add-input, at an existing position. Every tracked
+    /// signature is invalidated (the input set changed); reported on
+    /// stderr.
+    ReplaceInput {
+        #[command(flatten)]
+        tx_source: TxSource,
+        /// Input index to replace.
+        index: usize,
+        /// Previous outpoint txid (display order).
+        txid: String,
+        /// Previous output index.
+        vout: u32,
+        /// scriptSig hex; an empty string means an empty scriptSig.
+        script_sig_hex: String,
+        /// Sequence value.
+        sequence: u32,
+    },
+    /// Replace the output at the given index in place: the raw
+    /// scriptPubKey hex and value land at the existing position (no
+    /// address decoding, the same shape as add-script-output). Every
+    /// tracked signature is invalidated (the output set changed);
+    /// reported on stderr.
+    ReplaceOutput {
+        #[command(flatten)]
+        tx_source: TxSource,
+        /// Output index to replace.
+        index: usize,
+        /// scriptPubKey hex.
+        script_hex: String,
+        /// Value in integer satoshis.
+        value_sats: u64,
+    },
     /// Reorder inputs with an explicit permutation of all indices; the first
     /// value becomes the new input 0.
     ReorderInputs {
@@ -804,6 +921,25 @@ pub enum AddressSubcommand {
     Decode(AddressDecodeArgs),
     /// Encode an address from a hash, program, script, or public key.
     Encode(AddressEncodeArgs),
+    /// Compare two addresses under one profile: do they pay the same
+    /// recipient?
+    Compare(AddressCompareArgs),
+}
+
+/// Arguments of `anvil address compare`.
+#[derive(Debug, Args)]
+pub struct AddressCompareArgs {
+    /// First address string, or `-` to read standard input.
+    pub address_a: String,
+    /// Second address string, or `-` to read standard input.
+    pub address_b: String,
+    /// Chain profile both addresses must be valid on (spec section 20:
+    /// the profile is never guessed from the strings).
+    #[arg(long, value_parser = parse_profile)]
+    pub profile: ChainProfile,
+    /// Output format.
+    #[arg(long, value_enum, default_value_t = Format::Human)]
+    pub format: Format,
 }
 
 /// Arguments of `anvil address decode`.

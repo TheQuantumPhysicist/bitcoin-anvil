@@ -682,3 +682,240 @@ fn add_multisig_output_rejects_malformed_pubkeys() {
     let message = error.to_string();
     assert!(message.contains("--pubkey #1"), "names the key: {message}");
 }
+
+#[test]
+fn replace_input_swaps_in_place_and_keeps_the_rest() {
+    let output = run(with_tx(
+        |tx_source| EditOp::ReplaceInput {
+            tx_source,
+            index: 0,
+            txid: "f2b3eb2deb76566e7324307cd47c35eeb88413f971d88519859b1834307ecfec".to_owned(),
+            vout: 2,
+            script_sig_hex: String::new(),
+            sequence: 0xffff_fffe,
+        },
+        BIP143_P2WPKH_UNSIGNED_HEX,
+    ))
+    .expect("edit succeeds");
+    let edited = parse_output(&output);
+    let original =
+        anvil_core::parse_tx(&Vec::<u8>::from_hex(BIP143_P2WPKH_UNSIGNED_HEX).expect("hex"))
+            .expect("fixture parses");
+    assert_eq!(edited.input.len(), 2, "replace never grows or shrinks");
+    assert_eq!(
+        edited.input[0].previous_output.txid.to_string(),
+        "f2b3eb2deb76566e7324307cd47c35eeb88413f971d88519859b1834307ecfec"
+    );
+    assert_eq!(edited.input[0].previous_output.vout, 2);
+    assert_eq!(
+        edited.input[0].sequence,
+        bitcoin::Sequence::from_consensus(0xffff_fffe)
+    );
+    assert!(edited.input[0].script_sig.is_empty());
+    // The replaced input sits at its own index; the survivor is
+    // byte-identical and nothing else moved.
+    assert_eq!(edited.input[1], original.input[1]);
+    assert_eq!(edited.output, original.output);
+    assert_eq!(edited.lock_time, original.lock_time);
+    assert_eq!(edited.version, original.version);
+    // The fixture is unsigned: no tracked signatures, no invalidations.
+    assert!(output.stderr.is_empty());
+}
+
+#[test]
+fn replace_input_reports_input_set_invalidation_for_tracked_signatures() {
+    // The Coinbin signed fixture's only input carries signature material;
+    // replacing it destroys that signature and the committed input set.
+    let output = run(with_tx(
+        |tx_source| EditOp::ReplaceInput {
+            tx_source,
+            index: 0,
+            txid: "f2b3eb2deb76566e7324307cd47c35eeb88413f971d88519859b1834307ecfec".to_owned(),
+            vout: 0,
+            script_sig_hex: String::new(),
+            sequence: 0xffff_ffff,
+        },
+        COINBIN_MAINNET_SIGNED_HEX,
+    ))
+    .expect("edit succeeds");
+    let report: serde_json::Value =
+        serde_json::from_str(&output.stderr).expect("report is valid JSON");
+    assert_eq!(report["invalidated_inputs"][0]["index"], 0);
+    assert_eq!(report["invalidated_inputs"][0]["reason"], "InputSetChanged");
+    // The replacement carries no scriptSig: the old signature is gone.
+    let edited = parse_output(&output);
+    assert!(edited.input[0].script_sig.is_empty());
+}
+
+#[test]
+fn replace_output_swaps_in_place_and_keeps_the_rest() {
+    let output = run(with_tx(
+        |tx_source| EditOp::ReplaceOutput {
+            tx_source,
+            index: 1,
+            script_hex: "6a04deadbeef".to_owned(),
+            value_sats: 7,
+        },
+        BIP143_P2WPKH_UNSIGNED_HEX,
+    ))
+    .expect("edit succeeds");
+    let edited = parse_output(&output);
+    let original =
+        anvil_core::parse_tx(&Vec::<u8>::from_hex(BIP143_P2WPKH_UNSIGNED_HEX).expect("hex"))
+            .expect("fixture parses");
+    assert_eq!(edited.output.len(), 2, "replace never grows or shrinks");
+    assert_eq!(edited.output[0], original.output[0]);
+    assert_eq!(edited.output[1].value.to_sat(), 7);
+    assert_eq!(
+        edited.output[1]
+            .script_pubkey
+            .as_bytes()
+            .as_hex()
+            .to_string(),
+        "6a04deadbeef"
+    );
+    // Every signature commits to the output set, so the tracked
+    // signatures of an unsigned fixture still report nothing.
+    assert!(output.stderr.is_empty());
+}
+
+#[test]
+fn replace_output_reports_output_set_invalidation_for_tracked_signatures() {
+    let output = run(with_tx(
+        |tx_source| EditOp::ReplaceOutput {
+            tx_source,
+            index: 0,
+            script_hex: "76a914097072524438d003d23a2f23edb65aae1bb3e46988ac".to_owned(),
+            value_sats: 99_900_000,
+        },
+        COINBIN_MAINNET_SIGNED_HEX,
+    ))
+    .expect("edit succeeds");
+    let report: serde_json::Value =
+        serde_json::from_str(&output.stderr).expect("report is valid JSON");
+    assert_eq!(report["invalidated_inputs"][0]["index"], 0);
+    assert_eq!(
+        report["invalidated_inputs"][0]["reason"],
+        "OutputSetChanged"
+    );
+}
+
+#[test]
+fn replace_indexes_out_of_range_are_data_errors() {
+    let input_error = run(with_tx(
+        |tx_source| EditOp::ReplaceInput {
+            tx_source,
+            index: 2,
+            txid: "f2b3eb2deb76566e7324307cd47c35eeb88413f971d88519859b1834307ecfec".to_owned(),
+            vout: 0,
+            script_sig_hex: String::new(),
+            sequence: 0xffff_ffff,
+        },
+        BIP143_P2WPKH_UNSIGNED_HEX,
+    ))
+    .expect_err("input index 2 of 2 inputs is rejected");
+    assert!(matches!(input_error, CliError::Data(_)), "exit code 3");
+    assert!(input_error.to_string().contains("out of range"));
+    let output_error = run(with_tx(
+        |tx_source| EditOp::ReplaceOutput {
+            tx_source,
+            index: 2,
+            script_hex: "6a".to_owned(),
+            value_sats: 0,
+        },
+        BIP143_P2WPKH_UNSIGNED_HEX,
+    ))
+    .expect_err("output index 2 of 2 outputs is rejected");
+    assert!(matches!(output_error, CliError::Data(_)), "exit code 3");
+    assert!(output_error.to_string().contains("out of range"));
+}
+
+#[test]
+fn replace_ops_parse_through_the_clap_boundary() {
+    let parsed = crate::cli::Cli::try_parse_from([
+        "anvil",
+        "tx",
+        "edit",
+        "replace-input",
+        "1",
+        "f2b3eb2deb76566e7324307cd47c35eeb88413f971d88519859b1834307ecfec",
+        "2",
+        "",
+        "4294967294",
+        "--tx",
+        "-",
+    ])
+    .expect("the documented shape parses");
+    match parsed.command {
+        crate::cli::Command::Tx(tx) => match tx.subcommand {
+            crate::cli::TxSubcommand::Edit(edit) => match edit.op {
+                EditOp::ReplaceInput {
+                    tx_source,
+                    index,
+                    txid,
+                    vout,
+                    script_sig_hex,
+                    sequence,
+                } => {
+                    assert_eq!(tx_source.tx, "-");
+                    assert_eq!(index, 1);
+                    assert_eq!(vout, 2);
+                    assert_eq!(script_sig_hex, "");
+                    assert_eq!(sequence, 0xffff_fffe);
+                    assert_eq!(
+                        txid,
+                        "f2b3eb2deb76566e7324307cd47c35eeb88413f971d88519859b1834307ecfec"
+                    );
+                }
+                _ => panic!("wrong edit op"),
+            },
+            _ => panic!("wrong subcommand"),
+        },
+        _ => panic!("wrong command"),
+    }
+    let error = crate::cli::Cli::try_parse_from([
+        "anvil",
+        "tx",
+        "edit",
+        "replace-output",
+        "1",
+        "6a",
+        "--tx",
+        "-",
+    ])
+    .expect_err("replace-output without the value is a usage error");
+    assert_eq!(error.exit_code(), 2, "usage error, not a data error");
+}
+
+/// Randomized sweep: replacing a random input of the 2-input fixture
+/// always lands the new outpoint exactly at the requested index and
+/// keeps the other input byte-identical.
+#[rstest]
+#[trace]
+fn random_replacements_land_at_the_requested_index(random_seed: u64) {
+    use randomness::distributions::uniform::SampleRange;
+    let mut rng = rng_from(random_seed);
+    let original =
+        anvil_core::parse_tx(&Vec::<u8>::from_hex(BIP143_P2WPKH_UNSIGNED_HEX).expect("hex"))
+            .expect("fixture parses");
+    for _ in 0..16 {
+        let index = (0..2).sample_single(&mut rng).unwrap();
+        let vout = (0..5u32).sample_single(&mut rng).unwrap();
+        let output = run(with_tx(
+            |tx_source| EditOp::ReplaceInput {
+                tx_source,
+                index,
+                txid: "f2b3eb2deb76566e7324307cd47c35eeb88413f971d88519859b1834307ecfec".to_owned(),
+                vout,
+                script_sig_hex: String::new(),
+                sequence: 0xffff_ffff,
+            },
+            BIP143_P2WPKH_UNSIGNED_HEX,
+        ))
+        .expect("edit succeeds");
+        let edited = parse_output(&output);
+        assert_eq!(edited.input[index].previous_output.vout, vout);
+        let survivor = 1 - index;
+        assert_eq!(edited.input[survivor], original.input[survivor]);
+    }
+}

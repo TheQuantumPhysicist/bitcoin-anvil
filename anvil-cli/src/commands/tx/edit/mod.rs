@@ -124,6 +124,43 @@ fn run_op(op: &EditOp) -> Result<Output, CliError> {
         EditOp::RemoveOutput { tx_source, index } => run_with(tx_source, |tx, tracked| {
             anvil_core::remove_output(tx, *index, tracked).map_err(CliError::data)
         }),
+        EditOp::ReplaceInput {
+            tx_source,
+            index,
+            txid,
+            vout,
+            script_sig_hex,
+            sequence,
+        } => run_with(tx_source, |tx, tracked| {
+            let previous_txid = crate::commands::parse_txid(txid)?;
+            let script_sig = ScriptBuf::from_hex(script_sig_hex).map_err(CliError::data)?;
+            let input = TxIn {
+                previous_output: OutPoint::new(previous_txid, *vout),
+                script_sig,
+                sequence: Sequence::from_consensus(*sequence),
+                witness: Witness::new(),
+            };
+            anvil_core::replace_input(tx, *index, input, tracked).map_err(CliError::data)
+        }),
+        EditOp::ReplaceOutput {
+            tx_source,
+            index,
+            script_hex,
+            value_sats,
+        } => run_with(tx_source, |tx, tracked| {
+            let value = crate::commands::checked_amount(*value_sats)?;
+            let script_pubkey = ScriptBuf::from_hex(script_hex).map_err(CliError::data)?;
+            anvil_core::replace_output(
+                tx,
+                *index,
+                TxOut {
+                    value,
+                    script_pubkey,
+                },
+                tracked,
+            )
+            .map_err(CliError::data)
+        }),
         EditOp::ReorderInputs { tx_source, order } => run_with(tx_source, |tx, tracked| {
             apply_permutation(
                 tx,

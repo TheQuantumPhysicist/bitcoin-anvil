@@ -8,6 +8,7 @@ use crate::error::CliError;
 use crate::output::EXIT_OK;
 use crate::test_util::{random_below, random_seed, rng_from};
 use bitcoin::hex::DisplayHex as _;
+use clap::Parser as _;
 use rstest::rstest;
 use serde_json::Value;
 
@@ -493,4 +494,359 @@ fn replay_mark_uses_the_explicit_payload_only() {
             .to_string(),
         "6a04deadbeef"
     );
+}
+
+/// replace-input lands the new outpoint at the requested index, resets
+/// that input's map to the empty default (the old map belongs to the
+/// replaced outpoint), and keeps every other input and map intact.
+#[test]
+fn replace_input_swaps_in_place_and_resets_the_map() {
+    let outpoint = outpoint_of_fixture_psbt();
+    let output = run(edit_args(PsbtEditOp::ReplaceInput {
+        psbt_source: source(BIP174_UTXO_STAGE_BASE64),
+        index: 0,
+        txid: outpoint.txid.to_string(),
+        vout: 1,
+        sequence: 0xfffffffe,
+    }))
+    .expect("replace-input applies");
+    assert_eq!(output.exit_code, EXIT_OK);
+    assert!(
+        output.stderr.is_empty(),
+        "the unsigned vector carries no metadata to invalidate"
+    );
+    let edited = anvil_psbt::parse_base64(output.stdout.trim()).expect("output is base64 PSBT");
+    assert_eq!(edited.unsigned_tx.input.len(), 1, "replace never resizes");
+    assert_eq!(
+        edited.unsigned_tx.input[0].previous_output.txid,
+        outpoint.txid
+    );
+    assert_eq!(edited.unsigned_tx.input[0].previous_output.vout, 1);
+    assert_eq!(
+        edited.unsigned_tx.input[0].sequence,
+        bitcoin::Sequence::from_consensus(0xfffffffe)
+    );
+    assert_eq!(edited.inputs[0], bitcoin::psbt::Input::default());
+}
+
+/// A REPLACED input's destroyed signature metadata is reported exactly
+/// like a removal does, as ONE report for the composed op.
+#[test]
+fn replace_input_reports_the_destroyed_metadata_like_remove() {
+    // The display-order txid of the fixture input's own prevout, with a
+    // different vout: the replacement genuinely points elsewhere.
+    let output = run(edit_args(PsbtEditOp::ReplaceInput {
+        psbt_source: source(BIP174_MULTISIG_HEX),
+        index: 0,
+        txid: "39bc5c3b33d66ce3d7852a7942331e3ec10f8ba50f225fc41fb5dfa523239a27".to_owned(),
+        vout: 3,
+        sequence: 0xffffffff,
+    }))
+    .expect("replace-input applies");
+    let report: Value = serde_json::from_str(&output.stderr).expect("stderr is valid JSON");
+    let entries = report["invalidated"].as_array().expect("entries");
+    assert!(!entries.is_empty());
+    assert_eq!(entries[0]["index"], 0);
+    assert_eq!(entries[0]["metadata"], "PartialSigs");
+    assert_eq!(entries[0]["reason"], "InputSetChanged");
+    let edited = anvil_psbt::parse_base64(output.stdout.trim()).expect("output is base64 PSBT");
+    // The replacement's map starts empty: the partial signature is gone.
+    assert_eq!(edited.inputs[0], bitcoin::psbt::Input::default());
+}
+
+/// replace-output keeps the position: on a two-output PSBT the untouched
+/// output and its map survive byte-exactly.
+#[test]
+fn replace_output_swaps_in_place_and_resets_the_map() {
+    let output = run(edit_args(PsbtEditOp::ReplaceOutput {
+        psbt_source: source(BIP174_UTXO_STAGE_BASE64),
+        index: 1,
+        script_hex: "6a04deadbeef".to_owned(),
+        value_sats: 7,
+    }))
+    .expect("replace-output applies");
+    let edited = anvil_psbt::parse_base64(output.stdout.trim()).expect("output is base64 PSBT");
+    let original = anvil_psbt::parse_base64(BIP174_UTXO_STAGE_BASE64).expect("fixture parses");
+    assert_eq!(edited.unsigned_tx.output.len(), 2, "replace never resizes");
+    assert_eq!(edited.unsigned_tx.output[0], original.unsigned_tx.output[0]);
+    assert_eq!(edited.unsigned_tx.output[1].value.to_sat(), 7);
+    assert_eq!(
+        edited.unsigned_tx.output[1]
+            .script_pubkey
+            .as_bytes()
+            .as_hex()
+            .to_string(),
+        "6a04deadbeef"
+    );
+    assert_eq!(edited.outputs[1], bitcoin::psbt::Output::default());
+    // The untouched output's map keeps its data.
+    assert_eq!(edited.outputs[0], original.outputs[0]);
+    assert!(
+        output.stderr.is_empty(),
+        "no metadata on the unsigned vector"
+    );
+}
+
+/// replace-output invalidates every input's signature metadata (the
+/// output set changed), one composed report on stderr.
+#[test]
+fn replace_output_reports_invalidation_like_remove() {
+    let output = run(edit_args(PsbtEditOp::ReplaceOutput {
+        psbt_source: source(BIP174_MULTISIG_HEX),
+        index: 0,
+        script_hex: "76a914ffe9c0061097cc3b636f2cb0460fa4fc427d2b4588ac".to_owned(),
+        value_sats: 199_999_391,
+    }))
+    .expect("replace-output applies");
+    let report: Value = serde_json::from_str(&output.stderr).expect("stderr is valid JSON");
+    assert_eq!(report["invalidated"][0]["index"], 0);
+    assert_eq!(report["invalidated"][0]["metadata"], "PartialSigs");
+    assert_eq!(report["invalidated"][0]["reason"], "OutputSetChanged");
+}
+
+#[test]
+fn replace_indexes_out_of_range_are_data_errors() {
+    let input_error = run(edit_args(PsbtEditOp::ReplaceInput {
+        psbt_source: source(BIP174_UTXO_STAGE_BASE64),
+        index: 1,
+        txid: "39bc5c3b33d66ce3d7852a7942331e3ec10f8ba50f225fc41fb5dfa523239a27".to_owned(),
+        vout: 0,
+        sequence: 0xffffffff,
+    }))
+    .expect_err("input index 1 of 1 input is rejected");
+    assert!(matches!(input_error, CliError::Data(_)), "exit code 3");
+    assert!(input_error.to_string().contains("out of range"));
+    let output_error = run(edit_args(PsbtEditOp::ReplaceOutput {
+        psbt_source: source(BIP174_UTXO_STAGE_BASE64),
+        index: 2,
+        script_hex: "6a".to_owned(),
+        value_sats: 0,
+    }))
+    .expect_err("output index 2 of 2 outputs is rejected");
+    assert!(matches!(output_error, CliError::Data(_)), "exit code 3");
+    assert!(output_error.to_string().contains("out of range"));
+}
+
+#[test]
+fn replace_ops_parse_through_the_clap_boundary() {
+    let parsed = crate::cli::Cli::try_parse_from([
+        "anvil",
+        "psbt",
+        "edit",
+        "replace-input",
+        "0",
+        "39bc5c3b33d66ce3d7852a7942331e3ec10f8ba50f225fc41fb5dfa523239a27",
+        "0",
+        "4294967294",
+        "--psbt",
+        "-",
+    ])
+    .expect("the documented shape parses");
+    match parsed.command {
+        crate::cli::Command::Psbt(psbt) => match psbt.subcommand {
+            crate::cli::PsbtSubcommand::Edit(edit) => match edit.op {
+                PsbtEditOp::ReplaceInput {
+                    psbt_source,
+                    index,
+                    txid,
+                    vout,
+                    sequence,
+                } => {
+                    assert_eq!(psbt_source.psbt, "-");
+                    assert_eq!(index, 0);
+                    assert_eq!(vout, 0);
+                    assert_eq!(sequence, 0xffff_fffe);
+                    assert_eq!(
+                        txid,
+                        "39bc5c3b33d66ce3d7852a7942331e3ec10f8ba50f225fc41fb5dfa523239a27"
+                    );
+                }
+                _ => panic!("wrong edit op"),
+            },
+            _ => panic!("wrong subcommand"),
+        },
+        _ => panic!("wrong command"),
+    }
+    let error = crate::cli::Cli::try_parse_from([
+        "anvil",
+        "psbt",
+        "edit",
+        "set-script-pubkey",
+        "0",
+        "--psbt",
+        "-",
+    ])
+    .expect_err("set-script-pubkey without the script is a usage error");
+    assert_eq!(error.exit_code(), 2, "usage error, not a data error");
+}
+
+/// set-script-pubkey swaps the output's script and keeps its value; the
+/// invalidation is the output set's.
+#[test]
+fn set_script_pubkey_keeps_the_value_and_reports_output_set() {
+    let output = run(edit_args(PsbtEditOp::SetScriptPubkey {
+        psbt_source: source(BIP174_UTXO_STAGE_BASE64),
+        index: 0,
+        script_pubkey_hex: "0014751e76e8199196d454941c45d1b3a323f1433bd6".to_owned(),
+    }))
+    .expect("set-script-pubkey applies");
+    let edited = anvil_psbt::parse_base64(output.stdout.trim()).expect("output is base64 PSBT");
+    let original = anvil_psbt::parse_base64(BIP174_UTXO_STAGE_BASE64).expect("fixture parses");
+    assert_eq!(
+        edited.unsigned_tx.output[0]
+            .script_pubkey
+            .as_bytes()
+            .as_hex()
+            .to_string(),
+        "0014751e76e8199196d454941c45d1b3a323f1433bd6"
+    );
+    assert_eq!(
+        edited.unsigned_tx.output[0].value, original.unsigned_tx.output[0].value,
+        "the value is kept"
+    );
+    // The BIP 174 output map rides along untouched.
+    assert_eq!(edited.outputs[0], original.outputs[0]);
+}
+
+/// set-redeem-script writes the input map's redeem script and invalidates
+/// ONLY that input's metadata, named as the redeem-script field edit.
+#[test]
+fn set_redeem_script_writes_the_map_and_names_the_field() {
+    let output = run(edit_args(PsbtEditOp::SetRedeemScript {
+        psbt_source: source(BIP174_MULTISIG_HEX),
+        index: 0,
+        script_hex: "5163".to_owned(),
+    }))
+    .expect("set-redeem-script applies");
+    let report: Value = serde_json::from_str(&output.stderr).expect("stderr is valid JSON");
+    let entries = report["invalidated"].as_array().expect("entries");
+    assert_eq!(entries.len(), 1, "only the named input is invalidated");
+    assert_eq!(entries[0]["index"], 0);
+    assert_eq!(entries[0]["metadata"], "PartialSigs");
+    assert_eq!(
+        entries[0]["reason"],
+        serde_json::json!({"FieldEdited": "RedeemScript"})
+    );
+    let edited = anvil_psbt::parse_base64(output.stdout.trim()).expect("output is base64 PSBT");
+    let redeem = edited.inputs[0]
+        .redeem_script
+        .as_ref()
+        .expect("the redeem script is set");
+    assert_eq!(redeem.as_bytes().as_hex().to_string(), "5163");
+}
+
+/// set-witness-script writes the input map's witness script and invalidates
+/// ONLY that input's metadata, named as the witness-script field edit.
+#[test]
+fn set_witness_script_writes_the_map_and_names_the_field() {
+    let output = run(edit_args(PsbtEditOp::SetWitnessScript {
+        psbt_source: source(BIP174_MULTISIG_HEX),
+        index: 0,
+        script_hex: "0020e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+            .to_owned(),
+    }))
+    .expect("set-witness-script applies");
+    let report: Value = serde_json::from_str(&output.stderr).expect("stderr is valid JSON");
+    let entries = report["invalidated"].as_array().expect("entries");
+    assert_eq!(entries.len(), 1, "only the named input is invalidated");
+    assert_eq!(
+        entries[0]["reason"],
+        serde_json::json!({"FieldEdited": "WitnessScript"})
+    );
+    let edited = anvil_psbt::parse_base64(output.stdout.trim()).expect("output is base64 PSBT");
+    let witness = edited.inputs[0]
+        .witness_script
+        .as_ref()
+        .expect("the witness script is set");
+    assert_eq!(
+        witness.as_bytes().as_hex().to_string(),
+        "0020e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    );
+}
+
+#[test]
+fn script_setters_out_of_range_are_data_errors() {
+    let error = run(edit_args(PsbtEditOp::SetScriptPubkey {
+        psbt_source: source(BIP174_UTXO_STAGE_BASE64),
+        index: 9,
+        script_pubkey_hex: "6a".to_owned(),
+    }))
+    .expect_err("output index 9 of 2 outputs is rejected");
+    assert!(matches!(error, CliError::Data(_)), "exit code 3: {error}");
+    let error = run(edit_args(PsbtEditOp::SetRedeemScript {
+        psbt_source: source(BIP174_UTXO_STAGE_BASE64),
+        index: 9,
+        script_hex: "51".to_owned(),
+    }))
+    .expect_err("input index 9 of 1 input is rejected");
+    assert!(matches!(error, CliError::Data(_)), "exit code 3: {error}");
+    let error = run(edit_args(PsbtEditOp::SetWitnessScript {
+        psbt_source: source(BIP174_UTXO_STAGE_BASE64),
+        index: 9,
+        script_hex: "51".to_owned(),
+    }))
+    .expect_err("input index 9 of 1 input is rejected");
+    assert!(matches!(error, CliError::Data(_)), "exit code 3: {error}");
+}
+
+#[test]
+fn script_setters_reject_malformed_hex() {
+    let error = run(edit_args(PsbtEditOp::SetScriptPubkey {
+        psbt_source: source(BIP174_UTXO_STAGE_BASE64),
+        index: 0,
+        script_pubkey_hex: "not-hex".to_owned(),
+    }))
+    .expect_err("malformed script hex is a data error");
+    assert!(matches!(error, CliError::Data(_)), "exit code 3: {error}");
+}
+
+/// Randomized sweep: replacing a random input of the two-input PSBT (one
+/// added first) always lands the new outpoint at the requested index,
+/// keeps the other input and its map byte-identical, and re-parses.
+#[rstest]
+#[trace]
+fn random_replacements_land_at_the_requested_index(random_seed: u64) {
+    use randomness::distributions::uniform::SampleRange;
+    let mut rng = rng_from(random_seed);
+    for _ in 0..16 {
+        let outpoint = outpoint_of_fixture_psbt();
+        let added = run(edit_args(PsbtEditOp::AddInput {
+            psbt_source: source(BIP174_UTXO_STAGE_BASE64),
+            txid: outpoint.txid.to_string(),
+            vout: 1,
+            sequence: 0xffffffff,
+        }))
+        .expect("add-input applies");
+        let two_input = added.stdout.trim().to_owned();
+        let index = (0..2).sample_single(&mut rng).unwrap();
+        let vout = (2..7u32).sample_single(&mut rng).unwrap();
+        let output = run(edit_args(PsbtEditOp::ReplaceInput {
+            psbt_source: source(&two_input),
+            index,
+            txid: outpoint.txid.to_string(),
+            vout,
+            sequence: 0xfffffffd,
+        }))
+        .expect("replace-input applies");
+        let edited = anvil_psbt::parse_base64(output.stdout.trim()).expect("output is base64 PSBT");
+        assert_eq!(edited.unsigned_tx.input.len(), 2);
+        assert_eq!(edited.unsigned_tx.input[index].previous_output.vout, vout);
+        assert_eq!(
+            edited.unsigned_tx.input[index].sequence,
+            bitcoin::Sequence::from_consensus(0xfffffffd)
+        );
+        let survivor = 1 - index;
+        // Position 0 always holds the original fixture input (vout 0);
+        // position 1 the added one (vout 1). The survivor keeps its own
+        // outpoint untouched.
+        let survivor_vout = if survivor == 0 { 0 } else { 1 };
+        assert_eq!(
+            edited.unsigned_tx.input[survivor].previous_output.txid, outpoint.txid,
+            "the untouched input keeps its outpoint"
+        );
+        assert_eq!(
+            edited.unsigned_tx.input[survivor].previous_output.vout,
+            survivor_vout
+        );
+    }
 }

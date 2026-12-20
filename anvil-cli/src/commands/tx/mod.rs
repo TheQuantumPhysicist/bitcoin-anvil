@@ -4,6 +4,7 @@
 //! the results.
 
 pub mod cpfp;
+pub mod dust;
 pub mod edit;
 pub mod rbf_check;
 pub mod replay_check;
@@ -25,6 +26,7 @@ pub fn run(command: TxCommand) -> Result<Output, CliError> {
         TxSubcommand::Decode(args) => decode(args),
         TxSubcommand::Validate(args) => validate(args),
         TxSubcommand::Diff(args) => diff(args),
+        TxSubcommand::Dust(args) => dust::run(args),
         TxSubcommand::Edit(args) => edit::run(args),
         TxSubcommand::ReplayMark(args) => replay_mark::run(args),
         TxSubcommand::ToPsbt(args) => to_psbt::run(args),

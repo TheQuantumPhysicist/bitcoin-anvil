@@ -2,7 +2,7 @@
 
 - Anvil binary: `target/debug/anvil` (version string: anvil 0.1.0), built with `cargo build --locked -p anvil-cli`.
 - Coinbin substrate: the committed vendored library at `demo/fixtures/coinbin/` (commit cda4559), re-executed LIVE for every case; each run was byte-checked against the committed fixture JSON before comparison (drift count: 0).
-- Inputs: the committed fixture inputs only (34 cases). No network, no npm dependencies, node v26.15.1, HEAD `d0db449119a1b881398e6e9c7ec3657aadd6e5ad`.
+- Inputs: the committed fixture inputs only (34 cases). No network, no npm dependencies, node v26.15.1, HEAD `f4b7cf68e29d1082c2d58f29b3bdfbbf2c0b5144`.
 - Verdicts: 27 MATCH, 7 DOCUMENTED-DEVIATION, 0 ANVIL-ONLY, 0 COINBIN-ONLY, 0 MISMATCH (undocumented), 0 COINBIN-DRIFT.
 
 ## Findings (first, per the mismatch policy)
@@ -856,12 +856,12 @@ network surface (node probe, rpc, rbf/cpfp/replay analysis):
 
 ```
 anvil: tx, script, address, key, psbt, sighash, sign, node, rpc, help
-anvil tx: decode, validate, diff, edit, replay-mark, to-psbt, rbf-check, cpfp, replay-check, help
-anvil tx edit: add-input, add-output, add-script-output, add-multisig-output, add-op-return, remove-input, remove-output, reorder-inputs, reorder-outputs, set-version, set-locktime, set-sequence, help
+anvil tx: decode, validate, diff, dust, edit, replay-mark, to-psbt, rbf-check, cpfp, replay-check, help
+anvil tx edit: add-input, add-output, add-script-output, add-multisig-output, add-op-return, remove-input, remove-output, replace-input, replace-output, reorder-inputs, reorder-outputs, set-version, set-locktime, set-sequence, help
 anvil psbt: inspect, combine, finalize, extract, edit, sign, help
-anvil psbt edit: add-input, add-output, add-script-output, add-multisig-output, remove-input, remove-output, replay-mark, set-value, set-sequence, set-locktime, add-op-return, help
+anvil psbt edit: add-input, add-output, add-script-output, add-multisig-output, remove-input, remove-output, replace-input, replace-output, replay-mark, set-value, set-script-pubkey, set-redeem-script, set-witness-script, set-sequence, set-locktime, add-op-return, help
 anvil script: assemble, disassemble, inspect, help
-anvil address: decode, encode, help
+anvil address: decode, encode, compare, help
 anvil key: inspect, derive, decompress, help
 anvil sighash: explain, help
 anvil sign: message, help

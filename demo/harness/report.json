@@ -1,6 +1,6 @@
 {
   "meta": {
-    "head": "d0db449119a1b881398e6e9c7ec3657aadd6e5ad",
+    "head": "f4b7cf68e29d1082c2d58f29b3bdfbbf2c0b5144",
     "binary": "target/debug/anvil",
     "anvil_version": "anvil 0.1.0",
     "node_version": "v26.15.1",
@@ -136,6 +136,7 @@
         "decode",
         "validate",
         "diff",
+        "dust",
         "edit",
         "replay-mark",
         "to-psbt",
@@ -152,6 +153,8 @@
         "add-op-return",
         "remove-input",
         "remove-output",
+        "replace-input",
+        "replace-output",
         "reorder-inputs",
         "reorder-outputs",
         "set-version",
@@ -175,8 +178,13 @@
         "add-multisig-output",
         "remove-input",
         "remove-output",
+        "replace-input",
+        "replace-output",
         "replay-mark",
         "set-value",
+        "set-script-pubkey",
+        "set-redeem-script",
+        "set-witness-script",
         "set-sequence",
         "set-locktime",
         "add-op-return",
@@ -191,6 +199,7 @@
       "anvil address": [
         "decode",
         "encode",
+        "compare",
         "help"
       ],
       "anvil key": [

@@ -42,6 +42,11 @@ anvil tx validate <HEX> --profile mainnet [--prevout TXID:VOUT:SATS ...]
 # Field-level diff of two transactions
 anvil tx diff <HEX_A> <HEX_B>
 
+# Standardness dust verdicts for every output (Core's default relay policy:
+# a dust output is consensus-valid but not relayed); verdicts are facts,
+# every one exits 0
+anvil tx dust <TX|-> --profile <NAME> [--format json|human]
+
 # One explicit edit per invocation; edits never reorder implicitly
 anvil tx edit add-input <TXID> <VOUT> <SCRIPTSIG-HEX> <SEQUENCE> --tx <HEX>
 anvil tx edit add-output <ADDRESS-OR-SCRIPT-HEX> <VALUE-SATS> --profile <NAME> --tx <HEX>
@@ -50,6 +55,8 @@ anvil tx edit add-multisig-output --required <M> --pubkey <HEX> [--pubkey <HEX>.
 anvil tx edit add-op-return <HEX_DATA> [--value SATS] --tx <HEX>
 anvil tx edit remove-input <IDX> --tx <HEX>
 anvil tx edit remove-output <IDX> --tx <HEX>
+anvil tx edit replace-input <IDX> <TXID> <VOUT> <SCRIPTSIG-HEX> <SEQUENCE> --tx <HEX>
+anvil tx edit replace-output <IDX> <SCRIPT-HEX> <VALUE-SATS> --tx <HEX>
 anvil tx edit reorder-inputs <i1> <i2> ... --tx <HEX>   # a permutation of ALL indices
 anvil tx edit reorder-outputs <i1> <i2> ... --tx <HEX>
 anvil tx edit set-version <N> --tx <HEX>
@@ -85,6 +92,7 @@ anvil script inspect <SCRIPT-HEX>
 
 # Addresses and keys
 anvil address decode <ADDR> --profile mainnet
+anvil address compare <ADDR_A|-> <ADDR_B|-> --profile mainnet [--format json|human]
 anvil address encode p2pkh <HASH160> --profile mainnet
 anvil address encode p2sh <HASH160> | p2sh-script <HEX> | p2wpkh <PUBKEY> \
     | p2sh-p2wpkh <PUBKEY> | p2wsh <SCRIPT-HEX> | p2tr <PUBKEY> --profile mainnet
@@ -120,7 +128,12 @@ anvil psbt edit add-multisig-output --required <M> --pubkey <HEX> [...] <VALUE-S
     --psbt <BASE64|HEX|->
 anvil psbt edit remove-input <IDX> --psbt <BASE64|HEX|->
 anvil psbt edit remove-output <IDX> --psbt <BASE64|HEX|->
+anvil psbt edit replace-input <IDX> <TXID> <VOUT> <SEQUENCE> --psbt <BASE64|HEX|->
+anvil psbt edit replace-output <IDX> <SCRIPT-HEX> <VALUE-SATS> --psbt <BASE64|HEX|->
 anvil psbt edit set-value <IDX> <SATS> --psbt <BASE64|HEX|->
+anvil psbt edit set-script-pubkey <IDX> <SCRIPT-HEX> --psbt <BASE64|HEX|->
+anvil psbt edit set-redeem-script <IDX> <SCRIPT-HEX> --psbt <BASE64|HEX|->
+anvil psbt edit set-witness-script <IDX> <SCRIPT-HEX> --psbt <BASE64|HEX|->
 anvil psbt edit set-sequence <IDX> <N> --psbt <BASE64|HEX|->
 anvil psbt edit set-locktime <N> --psbt <BASE64|HEX|->
 anvil psbt edit add-op-return <HEX_DATA> [--value SATS] --psbt <BASE64|HEX|->
@@ -176,6 +189,24 @@ standard input at run time.
 - `tx edit add-script-output <SCRIPT-HEX>` puts the exact hex bytes on the
   output as its scriptPubKey: no address decoding, arbitrary scripts, the
   user's size and value.
+- `tx dust` runs the engine's standardness dust check per output (Core's
+  default relay policy): one row per output with the exact value in integer
+  satoshis and the verdict `not_dust`, or `dust` naming the minimum non-dust
+  value. A dust output is consensus-valid but not relayed; the verdicts are
+  facts and every one exits 0. The check is profile-independent:
+  `--profile` is report context only, never guessed from the bytes.
+- `tx edit replace-input <IDX> ...` / `replace-output <IDX> ...` swap the
+  input/output at an existing index in place (the same argument shapes as
+  add-input / add-script-output; an index out of range is a data error, 3).
+  Every tracked signature is invalidated (the input/output set changed);
+  the report goes to stderr like every other edit op.
+- `address compare` decodes both addresses under the explicit profile and
+  reports each side's kind plus the verdict: `same_recipient` (the shared
+  payload bytes, hex), `same_kind_different_payload`, or `different_kind`.
+  A side that fails to decode is a data error (3) naming the side; the
+  profile is never guessed from the strings (spec section 20). Two
+  encodings of the SAME 20 bytes under different kinds (a P2PKH and a
+  P2WPKH address) are different recipients: the payload kinds differ.
 - `tx edit add-multisig-output` assembles the bare multisig scriptPubKey
   `OP_<m> <keys...> OP_<n> OP_CHECKMULTISIG` (minimal encodings). Degenerate
   shapes are refused explicitly: m in 1..=n, n at most 20 (the
@@ -335,6 +366,19 @@ in any output; cookie content is never echoed.
   entry AND its map together and re-validate map alignment; a removal that
   discards an input carrying signature metadata (its own included) reports
   the invalidation with index, metadata kind, and reason.
+- `psbt edit replace-input <IDX> ...` / `replace-output <IDX> ...` swap the
+  entry at an existing index in place (the same shapes as add-input /
+  add-script-output): the transaction layer through anvil-core's
+  position-preserving replace, the replaced entry's map reset to the empty
+  default (the old map's UTXO and signature data belong to the replaced
+  outpoint). The destroyed signature metadata is reported exactly like the
+  remove ops, as ONE report for the composed op; an index out of range is a
+  data error (3).
+- `psbt edit set-script-pubkey <IDX> <SCRIPT-HEX>` swaps the output's
+  scriptPubKey and keeps its value (invalidates every input's metadata: the
+  output set changed). `set-redeem-script` / `set-witness-script <IDX>
+  <SCRIPT-HEX>` write the P2SH/P2WSH input map's script and invalidate ONLY
+  that input's metadata, named as the field edit.
 - `psbt edit add-input` takes no scriptSig: a PSBT's unsigned transaction
   carries no scriptSigs, so the new input's scriptSig is always empty.
 - `psbt edit add-output` requires `--profile <NAME>`: an address target is

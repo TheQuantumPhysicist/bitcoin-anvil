@@ -56,6 +56,56 @@ pub enum FeeReport {
     },
 }
 
+/// `anvil tx dust` report: one standardness dust verdict per output, in
+/// output order. Standardness, not consensus: a dust output is
+/// consensus-valid but Core's default relay policy will not forward it.
+#[derive(Debug, serde::Serialize)]
+pub struct DustReport {
+    /// Chain profile shown as context; the dust check is
+    /// profile-independent.
+    pub profile: String,
+    /// Per-output verdicts, in output order.
+    pub outputs: Vec<DustRowReport>,
+}
+
+/// One output's dust facts.
+#[derive(Debug, serde::Serialize)]
+pub struct DustRowReport {
+    /// Output index, in output order.
+    pub index: usize,
+    /// Output value in integer satoshis.
+    pub value_sat: u64,
+    /// The standardness dust verdict.
+    pub verdict: DustVerdictReport,
+}
+
+/// Dust verdict for one output, in the CLI's tagged JSON vocabulary;
+/// mirror of anvil-core's `DustCheck` (a new engine variant fails the
+/// `From` until it is mirrored).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(tag = "verdict", rename_all = "snake_case")]
+pub enum DustVerdictReport {
+    /// Value is at or above the minimal non-dust amount.
+    NotDust,
+    /// Value is below the minimal non-dust amount for this script.
+    Dust {
+        /// The smallest non-dust value for this scriptPubKey, integer
+        /// satoshis.
+        minimal_non_dust_sat: u64,
+    },
+}
+
+impl From<anvil_core::DustCheck> for DustVerdictReport {
+    fn from(check: anvil_core::DustCheck) -> Self {
+        match check {
+            anvil_core::DustCheck::NotDust => Self::NotDust,
+            anvil_core::DustCheck::Dust { minimal_non_dust } => Self::Dust {
+                minimal_non_dust_sat: minimal_non_dust.to_sat(),
+            },
+        }
+    }
+}
+
 /// `anvil tx replay-mark` report: what the mark appended and what it costs.
 /// Printed as JSON on stderr; the stdout channel carries the marked
 /// transaction hex, the same channel split `tx edit` uses.
@@ -513,6 +563,57 @@ pub struct AddressEncoded {
     pub profile: String,
     /// Encoded address string.
     pub address: String,
+}
+
+/// `anvil address compare` report: the explicit profile, each address's
+/// typed facts, and the comparison verdict (the UI bridge's comparison
+/// rule: payload equality first, then kind equality).
+#[derive(Debug, serde::Serialize)]
+pub struct AddressCompareReport {
+    /// Chain profile both addresses were decoded under (explicit, never
+    /// guessed).
+    pub profile: String,
+    /// First address's facts.
+    pub address_a: AddressSideReport,
+    /// Second address's facts.
+    pub address_b: AddressSideReport,
+    /// The comparison verdict.
+    pub verdict: AddressVerdictReport,
+}
+
+/// One compared address's typed facts.
+#[derive(Debug, serde::Serialize)]
+pub struct AddressSideReport {
+    /// The verbatim input string.
+    pub original: String,
+    /// The address type the payload encumbers.
+    pub kind: anvil_keys::AddressKind,
+}
+
+/// The comparison verdict of `anvil address compare`.
+#[derive(Debug, serde::Serialize)]
+#[serde(tag = "verdict", rename_all = "snake_case")]
+pub enum AddressVerdictReport {
+    /// Both addresses pay the same kind to the same bytes.
+    SameRecipient {
+        /// The shared address kind.
+        kind: anvil_keys::AddressKind,
+        /// The shared payload bytes, hex.
+        payload_hex: String,
+    },
+    /// Same address kind, different payload bytes: two distinct
+    /// recipients of the same type.
+    SameKindDifferentPayload {
+        /// The shared address kind.
+        kind: anvil_keys::AddressKind,
+    },
+    /// Different address kinds.
+    DifferentKind {
+        /// The first address's kind.
+        kind_a: anvil_keys::AddressKind,
+        /// The second address's kind.
+        kind_b: anvil_keys::AddressKind,
+    },
 }
 
 /// How `anvil key inspect` recognized its input.

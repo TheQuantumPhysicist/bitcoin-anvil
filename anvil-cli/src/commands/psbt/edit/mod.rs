@@ -113,6 +113,41 @@ fn run_op(op: &PsbtEditOp) -> Result<Output, CliError> {
         PsbtEditOp::RemoveOutput { psbt_source, index } => run_with(psbt_source, |psbt| {
             anvil_psbt::remove_output(psbt, *index).map_err(CliError::data)
         }),
+        PsbtEditOp::ReplaceInput {
+            psbt_source,
+            index,
+            txid,
+            vout,
+            sequence,
+        } => run_with(psbt_source, |psbt| {
+            let previous_txid = crate::commands::parse_txid(txid)?;
+            // The replacement starts like an added input: empty scriptSig
+            // (a PSBT's unsigned transaction carries none) and an empty map.
+            let input = TxIn {
+                previous_output: OutPoint::new(previous_txid, *vout),
+                script_sig: ScriptBuf::new(),
+                sequence: Sequence::from_consensus(*sequence),
+                witness: Witness::new(),
+            };
+            replace_input(psbt, *index, input)
+        }),
+        PsbtEditOp::ReplaceOutput {
+            psbt_source,
+            index,
+            script_hex,
+            value_sats,
+        } => run_with(psbt_source, |psbt| {
+            let value = checked_amount(*value_sats)?;
+            let script_pubkey = ScriptBuf::from_hex(script_hex).map_err(CliError::data)?;
+            replace_output(
+                psbt,
+                *index,
+                TxOut {
+                    value,
+                    script_pubkey,
+                },
+            )
+        }),
         PsbtEditOp::ReplayMark {
             psbt_source,
             payload,
@@ -127,6 +162,30 @@ fn run_op(op: &PsbtEditOp) -> Result<Output, CliError> {
         } => run_with(psbt_source, |psbt| {
             let value = checked_amount(*value_sats)?;
             anvil_psbt::set_value(psbt, *index, value).map_err(CliError::data)
+        }),
+        PsbtEditOp::SetScriptPubkey {
+            psbt_source,
+            index,
+            script_pubkey_hex,
+        } => run_with(psbt_source, |psbt| {
+            let script_pubkey = ScriptBuf::from_hex(script_pubkey_hex).map_err(CliError::data)?;
+            anvil_psbt::set_script_pubkey(psbt, *index, script_pubkey).map_err(CliError::data)
+        }),
+        PsbtEditOp::SetRedeemScript {
+            psbt_source,
+            index,
+            script_hex,
+        } => run_with(psbt_source, |psbt| {
+            let script = ScriptBuf::from_hex(script_hex).map_err(CliError::data)?;
+            anvil_psbt::set_redeem_script(psbt, *index, script).map_err(CliError::data)
+        }),
+        PsbtEditOp::SetWitnessScript {
+            psbt_source,
+            index,
+            script_hex,
+        } => run_with(psbt_source, |psbt| {
+            let script = ScriptBuf::from_hex(script_hex).map_err(CliError::data)?;
+            anvil_psbt::set_witness_script(psbt, *index, script).map_err(CliError::data)
         }),
         PsbtEditOp::SetSequence {
             psbt_source,
@@ -158,6 +217,73 @@ fn run_op(op: &PsbtEditOp) -> Result<Output, CliError> {
             anvil_psbt::add_op_return_with_value(psbt, &data, value).map_err(CliError::data)
         }),
     }
+}
+
+/// Replaces the input at `index` in one composed op: the transaction layer
+/// through anvil-core's position-preserving replace, the replaced input's
+/// map reset to the empty default (an added input's starting map: the old
+/// map's UTXO and signature data belong to the replaced outpoint). The
+/// report is the engine remove op's destroyed-metadata report, reused
+/// verbatim, so ONE report covers the composed op -- a remove report
+/// beside an add report would name two operations. It also carries the
+/// shape/finalized refusals and the typed input bounds check.
+fn replace_input(
+    psbt: &psbt::Psbt,
+    index: usize,
+    input: TxIn,
+) -> Result<anvil_psbt::PsbtEditOutcome, CliError> {
+    let report = anvil_psbt::remove_input(psbt, index)
+        .map_err(CliError::data)?
+        .report;
+    let outcome =
+        anvil_core::replace_input(&psbt.unsigned_tx, index, input, &[]).map_err(CliError::data)?;
+    let mut edited = psbt.clone();
+    edited.unsigned_tx = outcome.transaction;
+    // The one targeted write: the replaced input's own map entry.
+    // anvil-psbt exposes no map-replace seam (the same reported gap as
+    // the partial-signature insert in `psbt sign`); remove_input above
+    // validated the maps aligned and `index` in range, so the entry
+    // exists and the counts stay aligned by construction.
+    *edited
+        .inputs
+        .get_mut(index)
+        .expect("remove_input validated the maps aligned and the index in range") =
+        psbt::Input::default();
+    Ok(anvil_psbt::PsbtEditOutcome {
+        psbt: edited,
+        report,
+    })
+}
+
+/// Replaces the output at `index` in one composed op: the transaction layer
+/// through anvil-core's position-preserving replace, the replaced output's
+/// map reset to the empty default (an added output's starting map). The
+/// report is the engine remove op's invalidated-metadata report, reused
+/// verbatim (ONE report for the composed op), with its shape/finalized
+/// refusals and the typed output bounds check.
+fn replace_output(
+    psbt: &psbt::Psbt,
+    index: usize,
+    output: TxOut,
+) -> Result<anvil_psbt::PsbtEditOutcome, CliError> {
+    let report = anvil_psbt::remove_output(psbt, index)
+        .map_err(CliError::data)?
+        .report;
+    let outcome = anvil_core::replace_output(&psbt.unsigned_tx, index, output, &[])
+        .map_err(CliError::data)?;
+    let mut edited = psbt.clone();
+    edited.unsigned_tx = outcome.transaction;
+    // The one targeted write (see replace_input): the maps stay aligned by
+    // construction, so the entry exists.
+    *edited
+        .outputs
+        .get_mut(index)
+        .expect("remove_output validated the maps aligned and the index in range") =
+        psbt::Output::default();
+    Ok(anvil_psbt::PsbtEditOutcome {
+        psbt: edited,
+        report,
+    })
 }
 
 /// Loads the PSBT named by `psbt_source` (base64/hex or `-` for standard

@@ -6,9 +6,9 @@
 //!   JSON output of the same command remains the machine-readable form.
 
 use crate::reports::{
-    AddressEncoded, AssembleReport, DisassembleReport, FeeReport, KeyDecompressReport,
-    KeyDeriveReport, KeyInspectReport, MessageSignReport, ScriptInspectReport,
-    SighashExplainReport,
+    AddressCompareReport, AddressEncoded, AddressVerdictReport, AssembleReport, DisassembleReport,
+    DustReport, DustVerdictReport, FeeReport, KeyDecompressReport, KeyDeriveReport,
+    KeyInspectReport, MessageSignReport, ScriptInspectReport, SighashExplainReport,
 };
 use anvil_chain::ChainProfile;
 use anvil_core::{
@@ -419,6 +419,53 @@ pub fn address_encode(report: &AddressEncoded) -> String {
     let mut out = String::new();
     out.push_str(&format!("profile: {}\n", report.profile));
     out.push_str(&format!("address: {}\n", report.address));
+    out
+}
+
+/// Renders the dust report: one verdict line per output, exact satoshis.
+pub fn dust(report: &DustReport) -> String {
+    let mut out = String::new();
+    out.push_str(&format!("profile: {}\n", report.profile));
+    for row in &report.outputs {
+        match &row.verdict {
+            DustVerdictReport::NotDust => out.push_str(&format!(
+                "output {}: value {} sat, not dust\n",
+                row.index, row.value_sat
+            )),
+            DustVerdictReport::Dust {
+                minimal_non_dust_sat,
+            } => out.push_str(&format!(
+                "output {}: value {} sat, dust (minimum non-dust value: {} sat)\n",
+                row.index, row.value_sat, minimal_non_dust_sat
+            )),
+        }
+    }
+    out
+}
+
+/// Renders the address comparison: each side's facts, then the verdict.
+pub fn address_compare(report: &AddressCompareReport) -> String {
+    let mut out = String::new();
+    out.push_str(&format!("profile: {}\n", report.profile));
+    out.push_str(&format!(
+        "address a: {} ({})\n",
+        report.address_a.original, report.address_a.kind
+    ));
+    out.push_str(&format!(
+        "address b: {} ({})\n",
+        report.address_b.original, report.address_b.kind
+    ));
+    match &report.verdict {
+        AddressVerdictReport::SameRecipient { kind, payload_hex } => out.push_str(&format!(
+            "verdict: same recipient ({kind}, payload {payload_hex})\n"
+        )),
+        AddressVerdictReport::SameKindDifferentPayload { kind } => {
+            out.push_str(&format!("verdict: same kind, different payload ({kind})\n"))
+        }
+        AddressVerdictReport::DifferentKind { kind_a, kind_b } => out.push_str(&format!(
+            "verdict: different kinds ({kind_a} vs {kind_b})\n"
+        )),
+    }
     out
 }
 

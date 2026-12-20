@@ -8,7 +8,10 @@ use crate::cli::{
     AddressSubcommand, Format,
 };
 use crate::error::CliError;
+use crate::test_util::random_seed;
 use bitcoin::hashes::Hash as _;
+use clap::Parser as _;
+use rstest::rstest;
 use serde_json::Value;
 
 /// The BIP 173 P2WPKH example address (hash160 751e76...bd6, mainnet).
@@ -212,7 +215,7 @@ fn encode_p2wpkh_rejects_uncompressed_pubkey() {
     assert!(matches!(error, CliError::Data(_)));
 }
 
-#[rstest::rstest]
+#[rstest]
 #[case::short_hash(AddressEncodeKind::P2pkh {
     hash_hex: "abcd".to_owned(),
     common: common_args(anvil_chain::ChainProfile::Mainnet),
@@ -259,4 +262,200 @@ fn run_dispatches_both_subcommands() {
     };
     let output = run(command).expect("dispatch works");
     assert!(output.stdout.contains("type: P2pkh"));
+}
+
+fn compare_args(a: &str, b: &str, format: Format) -> crate::cli::AddressCompareArgs {
+    crate::cli::AddressCompareArgs {
+        address_a: a.to_owned(),
+        address_b: b.to_owned(),
+        profile: anvil_chain::ChainProfile::Mainnet,
+        format,
+    }
+}
+
+/// The bridge's comparison rule, identical-payload arm: two spellings of
+/// one recipient compare same-recipient with the shared payload hex.
+#[test]
+fn compare_of_one_address_with_itself_is_same_recipient() {
+    let output = compare(compare_args(
+        GENERATOR_P2PKH_ADDRESS,
+        GENERATOR_P2PKH_ADDRESS,
+        Format::Json,
+    ))
+    .expect("both addresses decode");
+    let parsed: Value = serde_json::from_str(&output.stdout).expect("valid JSON");
+    assert_eq!(parsed["profile"], "Mainnet");
+    assert_eq!(parsed["address_a"]["original"], GENERATOR_P2PKH_ADDRESS);
+    assert_eq!(parsed["address_a"]["kind"], "P2pkh");
+    assert_eq!(parsed["address_b"]["kind"], "P2pkh");
+    assert_eq!(parsed["verdict"]["verdict"], "same_recipient");
+    assert_eq!(parsed["verdict"]["kind"], "P2pkh");
+    assert_eq!(parsed["verdict"]["payload_hex"], GENERATOR_HASH160);
+    assert_eq!(output.exit_code, crate::output::EXIT_OK);
+}
+
+/// Two distinct recipients of one type: same kind, different payload.
+#[test]
+fn compare_of_distinct_addresses_of_one_kind_is_same_kind_different_payload() {
+    let other =
+        anvil_keys::address::p2pkh_from_pubkey_hash([2u8; 20], anvil_chain::ChainProfile::Mainnet)
+            .to_string();
+    let output = compare(compare_args(GENERATOR_P2PKH_ADDRESS, &other, Format::Json))
+        .expect("both addresses decode");
+    let parsed: Value = serde_json::from_str(&output.stdout).expect("valid JSON");
+    assert_eq!(parsed["verdict"]["verdict"], "same_kind_different_payload");
+    assert_eq!(parsed["verdict"]["kind"], "P2pkh");
+}
+
+/// The bridge's payload-variant comparison pinned: the P2PKH and P2WPKH
+/// encodings of the SAME 20 bytes are different recipients (different
+/// payload kinds), reported as different kinds, never as same-recipient.
+#[test]
+fn compare_of_the_same_bytes_in_different_kinds_is_different_kind() {
+    let output = compare(compare_args(
+        GENERATOR_P2PKH_ADDRESS,
+        BIP173_P2WPKH_ADDRESS,
+        Format::Json,
+    ))
+    .expect("both addresses decode");
+    let parsed: Value = serde_json::from_str(&output.stdout).expect("valid JSON");
+    assert_eq!(parsed["verdict"]["verdict"], "different_kind");
+    assert_eq!(parsed["verdict"]["kind_a"], "P2pkh");
+    assert_eq!(parsed["verdict"]["kind_b"], "P2wpkh");
+}
+
+#[test]
+fn the_human_render_carries_the_same_facts() {
+    let output = compare(compare_args(
+        GENERATOR_P2PKH_ADDRESS,
+        BIP173_P2WPKH_ADDRESS,
+        Format::Human,
+    ))
+    .expect("both addresses decode");
+    assert!(output.stdout.contains("profile: Mainnet"));
+    assert!(
+        output
+            .stdout
+            .contains("address a: 1BgGZ9tcN4rm9KBzDn7KprQz87SZ26SAMH (P2pkh)")
+    );
+    assert!(
+        output
+            .stdout
+            .contains("address b: bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4 (P2wpkh)")
+    );
+    assert!(
+        output
+            .stdout
+            .contains("verdict: different kinds (P2pkh vs P2wpkh)")
+    );
+}
+
+/// A wrong-network address is a typed refusal naming the failed side (the
+/// engine's error names both profiles; the CLI names the operand).
+#[test]
+fn a_wrong_network_address_is_a_data_error_naming_the_side() {
+    let testnet_address =
+        anvil_keys::address::p2pkh_from_pubkey_hash([2u8; 20], anvil_chain::ChainProfile::Testnet3)
+            .to_string();
+    let error = compare(compare_args(
+        GENERATOR_P2PKH_ADDRESS,
+        &testnet_address,
+        Format::Json,
+    ))
+    .expect_err("a testnet address never passes on mainnet");
+    assert!(matches!(error, CliError::Data(_)), "exit code 3: {error}");
+    let message = error.to_string();
+    assert!(message.contains("address b"), "names the side: {message}");
+    assert!(message.contains("Testnet3") && message.contains("Mainnet"));
+}
+
+#[test]
+fn garbage_is_a_data_error_naming_the_side() {
+    let error = compare(compare_args(
+        "not-an-address",
+        GENERATOR_P2PKH_ADDRESS,
+        Format::Json,
+    ))
+    .expect_err("garbage never decodes");
+    assert!(matches!(error, CliError::Data(_)), "exit code 3: {error}");
+    assert!(error.to_string().contains("address a"));
+}
+
+#[test]
+fn both_stdin_operands_are_refused() {
+    let error = compare(compare_args("-", "-", Format::Json))
+        .expect_err("standard input can be read once per process");
+    assert!(matches!(error, CliError::Data(_)), "exit code 3: {error}");
+    assert!(error.to_string().contains("only one operand may be `-`"));
+}
+
+/// The stdin form resolves through the shared `-` resolver and compares
+/// byte-identically to the argv form.
+#[test]
+fn stdin_form_matches_argv_form() {
+    let from_stdin =
+        crate::commands::read_trimmed(&mut format!("\n{GENERATOR_P2PKH_ADDRESS}\n").as_bytes())
+            .expect("stdin read succeeds");
+    let via_stdin = compare(compare_args(
+        &from_stdin,
+        GENERATOR_P2PKH_ADDRESS,
+        Format::Json,
+    ))
+    .expect("stdin form compares");
+    let via_argv = compare(compare_args(
+        GENERATOR_P2PKH_ADDRESS,
+        GENERATOR_P2PKH_ADDRESS,
+        Format::Json,
+    ))
+    .expect("argv form compares");
+    assert_eq!(via_stdin.stdout, via_argv.stdout);
+    assert_eq!(via_stdin.exit_code, via_argv.exit_code);
+}
+
+#[test]
+fn missing_profile_is_usage_error() {
+    let error = crate::cli::Cli::try_parse_from([
+        "anvil",
+        "address",
+        "compare",
+        GENERATOR_P2PKH_ADDRESS,
+        GENERATOR_P2PKH_ADDRESS,
+    ])
+    .expect_err("--profile is required");
+    assert_eq!(error.exit_code(), 2, "usage error, not a data error");
+}
+
+/// Randomized sweep: two addresses built from random hash160s compare
+/// same-recipient exactly when the hashes are equal, and same-kind
+/// otherwise (P2PKH encodings of both).
+#[rstest]
+#[trace]
+fn random_p2pkh_pairs_compare_by_payload(random_seed: u64) {
+    use crate::test_util::rng_from;
+    use randomness::Rng;
+    let mut rng = rng_from(random_seed);
+    for _ in 0..16 {
+        let mut hash_a = [0u8; 20];
+        let mut hash_b = [0u8; 20];
+        rng.fill_bytes(&mut hash_a);
+        rng.fill_bytes(&mut hash_b);
+        let address_a =
+            anvil_keys::address::p2pkh_from_pubkey_hash(hash_a, anvil_chain::ChainProfile::Mainnet)
+                .to_string();
+        let address_b =
+            anvil_keys::address::p2pkh_from_pubkey_hash(hash_b, anvil_chain::ChainProfile::Mainnet)
+                .to_string();
+        let output = compare(compare_args(&address_a, &address_b, Format::Json))
+            .expect("both addresses decode");
+        let parsed: Value = serde_json::from_str(&output.stdout).expect("valid JSON");
+        if hash_a == hash_b {
+            assert_eq!(parsed["verdict"]["verdict"], "same_recipient");
+            assert_eq!(
+                parsed["verdict"]["payload_hex"],
+                hash_a.as_slice().as_hex().to_string()
+            );
+        } else {
+            assert_eq!(parsed["verdict"]["verdict"], "same_kind_different_payload");
+        }
+    }
 }
