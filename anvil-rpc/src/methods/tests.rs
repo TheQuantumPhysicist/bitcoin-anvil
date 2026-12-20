@@ -117,7 +117,7 @@ fn txout_null_result_means_absent() {
     assert_eq!(get_tx_out(&client, "f2b3", 1).unwrap(), None);
 }
 
-/// Pinned fixture: a mempool entry with replaceability unknown.
+/// Pinned fixture: a pre-32 mempool entry with replaceability unknown.
 const MEMPOOL_ENTRY_RESULT: &str = r#"{
     "vsize": 226, "weight": 904, "time": 1700000000, "height": 101,
     "fees": { "base": 0.00001000, "modified": 0.00001000, "ancestor": 0.00001000, "descendant": 0.00001000 },
@@ -132,7 +132,31 @@ fn mempool_entry_parses_fees_exactly_and_replaceability() {
     let entry: MempoolEntry = get_mempool_entry(&client, "a6e2").unwrap();
     assert_eq!(entry.vsize, 226);
     assert_eq!(entry.fees.base_sats, 1_000);
-    assert_eq!(entry.bip125_replaceable, Replaceable::Unknown);
+    assert_eq!(entry.bip125_replaceable, Some(Replaceable::Unknown));
+}
+
+/// Pinned fixture: a Core 32.1.0 `getmempoolentry` reply, captured by
+/// demo/regtest/run-regtest.sh (node subversion /Satoshi:32.1.0/ recorded
+/// in the run manifest). Core 32 removed `bip125-replaceable` from the
+/// reply; the shape must parse with the field absent.
+const MEMPOOL_ENTRY_CORE32_RESULT: &str = r#"{
+    "vsize_adjusted": 110, "vsize": 110, "vsize_bip141": 110, "weight": 437,
+    "time": 1797807890, "height": 101,
+    "descendantcount": 1, "descendantsize": 110, "ancestorcount": 1, "ancestorsize": 110,
+    "wtxid": "558dd1cf8cd3ed69f32c6edd06389569a51ffdba69c9690e4702a7a04a074ffe",
+    "chunkweight": 437,
+    "fees": { "base": 0.00100000, "modified": 0.00100000, "ancestor": 0.00100000, "descendant": 0.00100000, "chunk": 0.00100000 },
+    "depends": [], "spentby": [], "unbroadcast": true
+}"#;
+
+#[test]
+fn mempool_entry_core32_shape_without_replaceability_parses() {
+    let mock = MockNode::canned(ScriptedReply::ok(&rpc_success(MEMPOOL_ENTRY_CORE32_RESULT)));
+    let client = client_at(mock.addr);
+    let entry: MempoolEntry = get_mempool_entry(&client, "a6e2").unwrap();
+    assert_eq!(entry.vsize, 110);
+    assert_eq!(entry.fees.base_sats, 100_000);
+    assert_eq!(entry.bip125_replaceable, None);
 }
 
 #[test]
@@ -144,8 +168,8 @@ fn mempool_entry_replaceability_bools_parse() {
             .unwrap()
             .bip125_replaceable
     };
-    assert_eq!(parse(true_shape), Replaceable::Replaceable);
-    assert_eq!(parse(false_shape), Replaceable::Final);
+    assert_eq!(parse(true_shape), Some(Replaceable::Replaceable));
+    assert_eq!(parse(false_shape), Some(Replaceable::Final));
     let error = serde_json::from_str::<MempoolEntry>(
         r#"{"vsize":1,"fees":{"base":0.00000001},"bip125-replaceable":"maybe"}"#,
     )
@@ -200,10 +224,20 @@ fn fee_estimate_without_feerate_or_errors_is_shapeless() {
 }
 
 #[test]
-fn send_raw_transaction_succeeds_on_null_result() {
-    let mock = MockNode::canned(ScriptedReply::ok(&rpc_success("null")));
+fn send_raw_transaction_parses_the_node_echoed_txid() {
+    // Pinned reply shape: Core's sendrawtransaction result is the accepted
+    // transaction's txid as a JSON string (pinned Bitcoin Core 32.1.0,
+    // captured by demo/regtest/run-regtest.sh; the node echoed exactly
+    // this id for a broadcast the harness sent).
+    let mock = MockNode::canned(ScriptedReply::ok(&rpc_success(
+        r#""d701a7b74c8061d16924363f9029defdb556e4f2ab82ec5cfab3bf60cbb8b1e2""#,
+    )));
     let client = client_at(mock.addr);
-    send_raw_transaction(&client, "0100000001").unwrap();
+    let txid = send_raw_transaction(&client, "0100000001").unwrap();
+    assert_eq!(
+        txid,
+        Txid::from_str("d701a7b74c8061d16924363f9029defdb556e4f2ab82ec5cfab3bf60cbb8b1e2").unwrap()
+    );
     let received = mock.received();
     assert_eq!(received.len(), 1);
     assert!(
@@ -213,6 +247,16 @@ fn send_raw_transaction_succeeds_on_null_result() {
         "{}",
         received[0].body_text()
     );
+}
+
+#[test]
+fn send_raw_transaction_null_result_is_a_strict_refusal() {
+    // A method that promises a txid refuses a null success result; the
+    // former unit-type parse accepted any shape here and hid real ones.
+    let mock = MockNode::canned(ScriptedReply::ok(&rpc_success("null")));
+    let client = client_at(mock.addr);
+    let error = send_raw_transaction(&client, "0100000001").unwrap_err();
+    assert!(error.to_string().contains("null result"), "{error}");
 }
 
 #[test]

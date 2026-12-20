@@ -2,7 +2,7 @@
 
 - Anvil binary: `target/debug/anvil` (version string: anvil 0.1.0), built with `cargo build --locked -p anvil-cli`.
 - Coinbin substrate: the committed vendored library at `demo/fixtures/coinbin/` (commit cda4559), re-executed LIVE for every case; each run was byte-checked against the committed fixture JSON before comparison (drift count: 0).
-- Inputs: the committed fixture inputs only (34 cases). No network, no npm dependencies, node v26.15.1, HEAD `162a8d1acb6db54a9403111c0e02f55b8fb213e7`.
+- Inputs: the committed fixture inputs only (34 cases). No network, no npm dependencies, node v26.15.1, HEAD `d0db449119a1b881398e6e9c7ec3657aadd6e5ad`.
 - Verdicts: 27 MATCH, 7 DOCUMENTED-DEVIATION, 0 ANVIL-ONLY, 0 COINBIN-ONLY, 0 MISMATCH (undocumented), 0 COINBIN-DRIFT.
 
 ## Findings (first, per the mismatch policy)

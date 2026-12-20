@@ -51,7 +51,7 @@ fn regtest_harness_scenario() {
         // Gated harness test: env var not set, nothing to do.
         return;
     }
-    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..");
     let script = repo_root.join(SCRIPT_RELATIVE);
     let artifacts_parent =
         std::env::temp_dir().join(format!("anvil-regtest-harness-{}", std::process::id()));
@@ -79,7 +79,7 @@ fn regtest_harness_scenario() {
     assert_eq!(check["chain_reported"], "regtest");
 
     // Determinism: the pinned TEST-ONLY key derived its pinned address.
-    let key = artifact_err(&artifacts, "key-inspect");
+    let key = artifact_out(&artifacts, "key-inspect");
     assert_eq!(key["addresses"]["p2wpkh"], TEST_ADDRESS);
 
     // The UTXO report is sane: the exact 50 BTC subsidy, mature, P2WPKH.

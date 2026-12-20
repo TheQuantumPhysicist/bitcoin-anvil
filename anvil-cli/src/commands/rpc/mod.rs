@@ -238,12 +238,15 @@ pub fn broadcast(args: RpcBroadcastArgs) -> Result<Output, CliError> {
 
     let outcome = if args.yes {
         // The ONLY send in the product: after the summary is built, one
-        // explicit user-flagged call.
+        // explicit user-flagged call. The outcome carries the node's
+        // echoed txid (its acceptance token, parsed strictly by
+        // anvil-rpc); the summary's txid above stays the locally
+        // computed one.
         let config = load_config(&args.config)?;
         let client = build_client(&config, args.profile)?;
-        send_raw_transaction(&client, &hex_tx).map_err(rpc_failure)?;
+        let sent_txid = send_raw_transaction(&client, &hex_tx).map_err(rpc_failure)?;
         RpcBroadcastOutcome::Sent {
-            txid: decoded.txid.to_string(),
+            txid: sent_txid.to_string(),
         }
     } else {
         // No client is constructed: the dry run cannot touch a socket.

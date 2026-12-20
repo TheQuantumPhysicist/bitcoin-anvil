@@ -90,7 +90,7 @@ anvil_rpc::get_raw_transaction_verbose(&client, txid) -> Result<RawTransactionVe
 anvil_rpc::get_tx_out(&client, txid, vout) -> Result<Option<TxOutInfo>, RpcError>
 anvil_rpc::get_mempool_entry(&client, txid) -> Result<MempoolEntry, RpcError>
 anvil_rpc::estimate_smart_fee(&client, conf_target) -> Result<SmartFeeEstimate, RpcError>
-anvil_rpc::send_raw_transaction(&client, raw_tx_hex) -> Result<(), RpcError>
+anvil_rpc::send_raw_transaction(&client, raw_tx_hex) -> Result<Txid, RpcError>
 anvil_rpc::expected_chain_name(profile) -> &'static str
 Auth::CookieFile(path) | Auth::Credentials(UsernamePassword::new(user, pass))
 Config::from_json_str(text) -> Result<Config, ConfigError>  // + effective_port(profile), timeout()
@@ -101,6 +101,13 @@ Config::from_json_str(text) -> Result<Config, ConfigError>  // + effective_port(
   (strict-parse failures). Suggested CLI exit codes: transport socket
   I/O and deadline = 4; everything else (framing violations, statuses,
   cookie files, auth rejections, RPC refusals, parse failures) = 3.
+- `send_raw_transaction` returns the node-echoed txid parsed as a typed
+  `Txid` (64 hex chars: the complete shape of a txid, nothing more is
+  parseable); a null success result is refused.
+- `MempoolEntry.bip125_replaceable` is `Option<Replaceable>`: Core 32
+  removed `bip125-replaceable` from `getmempoolentry` replies; absence
+  is analyzed, never guessed (RBF signaling comes from the transaction's
+  own sequence values, not the mempool entry).
 - Strictness line: the JSON-RPC envelope denies unknown fields (fixed
   protocol shape); Core result objects tolerate unknown fields (Core adds
   fields in minor releases) with every consumed field strictly typed. A

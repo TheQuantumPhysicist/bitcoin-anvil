@@ -140,9 +140,15 @@ pub struct MempoolEntry {
     pub vsize: u64,
     /// Fee facts, parsed exactly.
     pub fees: MempoolFees,
-    /// BIP 125 replaceability.
+    /// BIP 125 replaceability, when the node reports it. Core 32 removed
+    /// `bip125-replaceable` from `getmempoolentry` replies (the pinned
+    /// Core 32.1.0 regtest artifacts carry the reply without the field);
+    /// older nodes still send it. Absence is analyzed, never guessed:
+    /// this product's RBF signaling comes from the transaction's own
+    /// sequence values (the decoded input's `rbf` flag), and the entry's
+    /// bool has no consumer downstream.
     #[serde(rename = "bip125-replaceable")]
-    pub bip125_replaceable: Replaceable,
+    pub bip125_replaceable: Option<Replaceable>,
 }
 
 /// The fee-rate view of one `estimatesmartfee` reply, decided once.
@@ -246,12 +252,16 @@ pub fn estimate_smart_fee(client: &Client, conf_target: u32) -> Result<SmartFeeE
 }
 
 /// `sendrawtransaction`: the ONE broadcasting path in the whole product,
-/// reachable only from the `--yes`-gated CLI command. The reply's null
-/// result carries nothing, so any success envelope resolves to `()`.
-pub fn send_raw_transaction(client: &Client, raw_tx_hex: &str) -> Result<(), RpcError> {
-    client
-        .call::<_, ()>("sendrawtransaction", (raw_tx_hex,))
-        .map(drop)
+/// reachable only from the `--yes`-gated CLI command. Core's reply is the
+/// accepted transaction's txid as a JSON string. Parsing it as a `Txid`
+/// validates exactly the txid shape: 64 hex characters, which is the
+/// complete definition of a txid (a 256-bit hash printed in hex); nothing
+/// more can be checked at parse time, and whether the echoed id matches
+/// the locally computed one is the caller's semantic decision, not a
+/// shape one. A null success result is refused: the method promises a
+/// value.
+pub fn send_raw_transaction(client: &Client, raw_tx_hex: &str) -> Result<Txid, RpcError> {
+    require_value(client.call::<_, Txid>("sendrawtransaction", (raw_tx_hex,))?)
 }
 
 #[cfg(test)]

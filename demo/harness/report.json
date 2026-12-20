@@ -1,6 +1,6 @@
 {
   "meta": {
-    "head": "162a8d1acb6db54a9403111c0e02f55b8fb213e7",
+    "head": "d0db449119a1b881398e6e9c7ec3657aadd6e5ad",
     "binary": "target/debug/anvil",
     "anvil_version": "anvil 0.1.0",
     "node_version": "v26.15.1",

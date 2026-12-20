@@ -423,7 +423,7 @@ run_step round3-replay-check "$ANVIL_BIN" tx replay-check "$TX_A4_UNSIGNED" "$TX
 assert_jq "$ART_DIR/round3-replay-check.out" '.verdict.verdict' marked "canonical mark verdict"
 assert_jq "$ART_DIR/round3-replay-check.out" '.verdict.coverage.canonical_marks' 1 "the canonical mark counts once"
 
-run_step broadcast-yes-canonical "$ANVIL_BIN" rpc broadcast "$TX_A3M_SIGNED" --profile regtest \
+run_step broadcast-yes-canonical "$ANVIL_BIN" rpc broadcast "$TX_A4M_SIGNED" --profile regtest \
     --config "$RPC_CONFIG" --prevout "$CB3:0:5000000000" --yes || true
 node_rpc round3-mine generatetoaddress "[1, \"$TEST_ADDR\"]"
 run_step round3-utxos "$ANVIL_BIN" rpc utxos "$TX_M81_TXID:0" --profile regtest --config "$RPC_CONFIG" || true

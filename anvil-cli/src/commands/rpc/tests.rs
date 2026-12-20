@@ -356,7 +356,12 @@ fn broadcast_dry_run_touches_no_socket() {
 
 #[test]
 fn broadcast_yes_sends_exactly_once_and_prints_the_txid() {
-    let mock = MockNode::success("null");
+    // Core 32 answers sendrawtransaction with the accepted txid as a JSON
+    // string (pinned regtest evidence). The mock echoes an id distinct
+    // from the fixture's locally computed one, so the assertion proves
+    // the outcome line carries the NODE's answer, not the local txid.
+    let node_echo = "d701a7b74c8061d16924363f9029defdb556e4f2ab82ec5cfab3bf60cbb8b1e2";
+    let mock = MockNode::success(&format!(r#""{node_echo}""#));
     let config = cookie_config(&mock, "yes");
     let run = broadcast(RpcBroadcastArgs {
         tx: SIGNED_TX_HEX.to_owned(),
@@ -368,7 +373,11 @@ fn broadcast_yes_sends_exactly_once_and_prints_the_txid() {
     let output = run.unwrap();
     assert_eq!(output.exit_code, 0);
     assert!(output.stdout.contains("outcome: sent"), "{}", output.stdout);
-    assert!(output.stdout.contains("sent txid: "), "{}", output.stdout);
+    assert!(
+        output.stdout.contains(&format!("sent txid: {node_echo}")),
+        "{}",
+        output.stdout
+    );
     let received = mock.received();
     assert_eq!(received.len(), 1);
     assert!(

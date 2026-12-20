@@ -1133,7 +1133,11 @@ fn rpc_broadcast_dry_run_sends_nothing() {
 // exactly once and the node saw the raw transaction.
 #[test]
 fn rpc_broadcast_yes_sends_exactly_once() {
-    let mock = RpcMock::canned("null");
+    // Core 32 answers sendrawtransaction with the accepted txid as a JSON
+    // string (pinned regtest evidence); the former "null" reply pinned
+    // the defective wire shape the strict parse now refuses.
+    let mock =
+        RpcMock::canned(r#""d701a7b74c8061d16924363f9029defdb556e4f2ab82ec5cfab3bf60cbb8b1e2""#);
     let config = rpc_cookie_config(&mock, "yes");
     let run = run_anvil(
         &[
