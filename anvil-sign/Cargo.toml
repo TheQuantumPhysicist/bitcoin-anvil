@@ -1,0 +1,17 @@
+[package]
+name = "anvil-sign"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+anvil-chain = { workspace = true }
+anvil-core = { workspace = true }
+anvil-keys = { workspace = true }
+bitcoin = { workspace = true }
+secp256k1 = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+randomness = { workspace = true }
+rstest = { workspace = true }

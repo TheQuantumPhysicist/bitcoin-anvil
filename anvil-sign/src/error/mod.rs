@@ -1,0 +1,105 @@
+//! Errors from signing and key ingestion.
+//!
+//! No variant ever carries or displays key material: engine errors name the
+//! defect class (bad checksum, wrong length, invalid key shape) and never
+//! echo the input string (spec section 14: no secret disclosure through
+//! error reports).
+
+use anvil_core::{ScriptClass, SighashAlgorithm, SighashError};
+
+/// Errors from key ingestion, sighash computation, and signature production.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum SignError {
+    /// The WIF string did not decode against the requested profile.
+    #[error("invalid WIF: {source}")]
+    Wif {
+        /// Engine WIF failure (bad base58, wrong version, bad key).
+        #[from]
+        source: anvil_keys::WifError,
+    },
+    /// The xprv string or a derivation step failed engine parsing.
+    #[error("invalid extended key: {source}")]
+    Xprv {
+        /// Engine bip32 failure (bad base58, wrong length, bad derivation).
+        #[from]
+        source: bitcoin::bip32::Error,
+    },
+    /// The signature hash could not be computed for the input (bad index,
+    /// missing prevouts, unusable sighash type, ...).
+    #[error("sighash computation failed: {source}")]
+    Sighash {
+        /// The anvil-core sighash error naming the defect.
+        #[from]
+        source: SighashError,
+    },
+    /// An input index named an input the PSBT does not have.
+    #[error("input index {index} is out of range for {inputs} PSBT input(s)")]
+    InputIndex {
+        /// The rejected index.
+        index: usize,
+        /// The number of inputs the PSBT has.
+        inputs: usize,
+    },
+    /// A PSBT input has neither a witness UTXO nor a non-witness UTXO, so
+    /// its scriptPubKey (and for segwit, its amount) is unknown.
+    #[error("PSBT input {input}: no UTXO (witness_utxo and non_witness_utxo both absent)")]
+    PsbtMissingUtxo {
+        /// The input without UTXO data.
+        input: usize,
+    },
+    /// A P2SH PSBT input carries no redeem script, so the wrapped input type
+    /// cannot be determined (BIP 174: the redeemer needs it).
+    #[error("PSBT input {input}: P2SH redeem script absent, input type undeterminable")]
+    PsbtRedeemScriptMissing {
+        /// The input whose redeem script is missing.
+        input: usize,
+    },
+    /// A PSBT input's script shape is outside this pass's signing surface.
+    /// The class is named, never guessed into a near-miss type.
+    #[error("PSBT input {input}: unsupported script class {class}")]
+    PsbtUnsupportedScriptClass {
+        /// The input whose script shape is unsupported.
+        input: usize,
+        /// The detected class (the redeem script's for a P2SH wrapper).
+        class: ScriptClass,
+    },
+    /// The PSBT input pins a sighash type (BIP 174) different from the
+    /// requested mode; signing with the requested mode would produce a
+    /// partial signature the PSBT cannot accept.
+    #[error(
+        "PSBT input {input}: stored sighash type {stored:#010x} does not match requested {requested:#010x}"
+    )]
+    PsbtSighashTypeMismatch {
+        /// The input whose stored type disagrees.
+        input: usize,
+        /// The type the PSBT input pins.
+        stored: u32,
+        /// The type the caller requested.
+        requested: u32,
+    },
+    /// The ECDSA signer was given a taproot digest; BIP 340 is the only
+    /// algorithm a BIP 341 digest verifies under.
+    #[error("not an ECDSA digest: the explain path computed {found}")]
+    NotEcdsaDigest {
+        /// The algorithm the digest was computed with.
+        found: SighashAlgorithm,
+    },
+    /// The BIP 340 signer was given a legacy or segwit-v0 digest; ECDSA is
+    /// the only algorithm those digests verify under.
+    #[error("not a taproot digest: the explain path computed {found}")]
+    NotTaprootDigest {
+        /// The algorithm the digest was computed with.
+        found: SighashAlgorithm,
+    },
+    /// Deriving `requested` more steps would push the BIP 32 depth byte
+    /// past its 255 maximum (depth is one byte).
+    #[error(
+        "derivation path too deep: an extended key at depth {depth} cannot derive {requested} more step(s) (BIP 32 depth limit 255)"
+    )]
+    DepthBeyondLimit {
+        /// The depth of the key derivation starts from.
+        depth: u8,
+        /// The number of steps the path requests.
+        requested: usize,
+    },
+}
