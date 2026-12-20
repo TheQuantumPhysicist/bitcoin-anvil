@@ -104,6 +104,13 @@ tmp/events permission denied". The working invocation routes every podman
 command through the user's system-service socket, which bypasses the local
 runtime dir entirely:
 
+Reachability note for other ports: this works for the P2P port because
+`-listen=1` binds `0.0.0.0` inside the container. bitcoind's RPC port
+binds loopback only, so a podman port mapping of 18443 stays unreachable
+from the host (the proxy accepts TCP, then resets) unless the container
+also gets `-rpcbind=0.0.0.0:18443 -rpcallowip=0.0.0.0/0`; the regtest
+harness (`demo/regtest/run-regtest.sh`) runs exactly that variant.
+
 ```sh
 podman --url unix:///run/user/501/podman/podman.sock run -d \
   --name anvil-node-live-bitcoind -p 127.0.0.1::18444 \

@@ -27,3 +27,7 @@ AI-BUG-REPORTS
 *.rej
 *.orig
 *.tmp
+
+# Regtest harness run artifacts (demo/regtest/run-regtest.sh): captured per
+# run under artifacts-<runid>/, evidence not source; kept on disk, not tracked.
+demo/regtest/artifacts-*

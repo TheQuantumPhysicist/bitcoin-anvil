@@ -9,11 +9,14 @@
 //!   33/34-byte base58 payload, 32-byte hex), so at most one decodes and the
 //!   others fall through with shape errors.
 
-use crate::cli::{Format, KeyCommand, KeyDeriveArgs, KeyInspectArgs, KeySubcommand};
+use crate::cli::{
+    Format, KeyCommand, KeyDecompressArgs, KeyDeriveArgs, KeyInspectArgs, KeySubcommand,
+};
 use crate::error::CliError;
 use crate::output::{self, Output};
 use crate::reports::{
-    ExtendedKeyFields, KeyAddresses, KeyDeriveReport, KeyInputKind, KeyInspectReport,
+    ExtendedKeyFields, KeyAddresses, KeyDecompressReport, KeyDeriveReport, KeyInputKind,
+    KeyInspectReport,
 };
 use anvil_chain::ChainProfile;
 use bitcoin::PublicKey;
@@ -24,6 +27,7 @@ pub fn run(command: KeyCommand) -> Result<Output, CliError> {
     match command.subcommand {
         KeySubcommand::Inspect(args) => inspect(args),
         KeySubcommand::Derive(args) => derive(args),
+        KeySubcommand::Decompress(args) => decompress(args),
     }
 }
 
@@ -93,6 +97,27 @@ pub fn derive(args: KeyDeriveArgs) -> Result<Output, CliError> {
     Ok(Output::stdout_only(match args.format {
         Format::Json => output::json(&report)?,
         Format::Human => crate::human::key_derive(&report),
+    }))
+}
+
+/// `anvil key decompress <PUBKEY|->`: the 65-byte uncompressed form of a
+/// standalone public key (Coinbin's `pubkeydecompress` parity). The input
+/// parses through the anvil-keys pubkey seam, which validates the curve
+/// point for either serialized form; a malformed key is a typed data
+/// refusal, never a best-effort render.
+pub fn decompress(args: KeyDecompressArgs) -> Result<Output, CliError> {
+    let pubkey_input = super::read_input(&args.pubkey)?;
+    let pubkey = anvil_keys::pubkey::from_hex(pubkey_input.trim()).map_err(CliError::data)?;
+    // The parsed key keeps its input's compression flag; the report always
+    // carries the uncompressed convention, so the key is re-wrapped from the
+    // 65-byte serialization (the same house helper key inspect uses).
+    let uncompressed_key = wrapped_public(pubkey.inner, false);
+    let report = KeyDecompressReport {
+        pubkey_uncompressed: uncompressed_key.to_string(),
+    };
+    Ok(Output::stdout_only(match args.format {
+        Format::Json => output::json(&report)?,
+        Format::Human => crate::human::key_decompress(&report),
     }))
 }
 

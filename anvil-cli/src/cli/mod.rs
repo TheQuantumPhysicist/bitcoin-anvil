@@ -819,16 +819,25 @@ pub struct AddressDecodeArgs {
     pub format: Format,
 }
 
-/// Arguments of `anvil address encode`; the profile applies to every form.
+/// Arguments of `anvil address encode`.
 #[derive(Debug, Args)]
 pub struct AddressEncodeArgs {
     #[command(subcommand)]
     pub kind: AddressEncodeKind,
+}
+
+/// The arguments shared by every encode form, flattened into each kind.
+/// They live on the kind, not the parent: clap refuses a required global
+/// argument (the profile has no default), and a non-global parent argument
+/// is not accepted after the kind argument -- the README-documented
+/// placement (`address encode p2pkh <HASH160> --profile mainnet`).
+#[derive(Debug, Args)]
+pub struct AddressEncodeCommon {
     /// Chain profile to encode for.
-    #[arg(long, global = true, value_parser = parse_profile)]
+    #[arg(long, value_parser = parse_profile)]
     pub profile: ChainProfile,
     /// Output format.
-    #[arg(long, global = true, value_enum, default_value_t = Format::Human)]
+    #[arg(long, value_enum, default_value_t = Format::Human)]
     pub format: Format,
 }
 
@@ -839,36 +848,50 @@ pub enum AddressEncodeKind {
     P2pkh {
         /// Hash160 of the public key, hex.
         hash_hex: String,
+        #[command(flatten)]
+        common: AddressEncodeCommon,
     },
     /// P2SH from a 20-byte script hash.
     P2sh {
         /// Hash160 of the redeem script, hex.
         hash_hex: String,
+        #[command(flatten)]
+        common: AddressEncodeCommon,
     },
     /// P2SH from the redeem script itself (enforces the 520-byte limit).
     P2shScript {
         /// Redeem script hex.
         script_hex: String,
+        #[command(flatten)]
+        common: AddressEncodeCommon,
     },
     /// P2WPKH from a compressed public key.
     P2wpkh {
         /// Public key hex (33-byte compressed form).
         pubkey_hex: String,
+        #[command(flatten)]
+        common: AddressEncodeCommon,
     },
     /// P2SH-P2WPKH (nested segwit) from a compressed public key.
     P2shP2wpkh {
         /// Public key hex (33-byte compressed form).
         pubkey_hex: String,
+        #[command(flatten)]
+        common: AddressEncodeCommon,
     },
     /// P2WSH from the witness script.
     P2wsh {
         /// Witness script hex.
         script_hex: String,
+        #[command(flatten)]
+        common: AddressEncodeCommon,
     },
     /// P2TR from an untweaked internal key with no merkle root.
     P2tr {
         /// Public key hex (33-byte compressed form).
         pubkey_hex: String,
+        #[command(flatten)]
+        common: AddressEncodeCommon,
     },
 }
 
@@ -1051,6 +1074,8 @@ pub enum KeySubcommand {
     Inspect(KeyInspectArgs),
     /// Derive a child xprv along a BIP 32 path; the output IS secret.
     Derive(KeyDeriveArgs),
+    /// Print the 65-byte uncompressed form of a standalone public key.
+    Decompress(KeyDecompressArgs),
 }
 
 /// Arguments of `anvil key inspect`.
@@ -1084,6 +1109,19 @@ pub struct KeyDeriveArgs {
     /// BIP 32 derivation path (for example m/84'/0'/0'/0/0).
     #[arg(long = "path", value_name = "BIP32_PATH")]
     pub path: String,
+    /// Output format.
+    #[arg(long, value_enum, default_value_t = Format::Human)]
+    pub format: Format,
+}
+
+/// Arguments of `anvil key decompress`.
+#[derive(Debug, Args)]
+pub struct KeyDecompressArgs {
+    /// Public key hex (33-byte compressed or 65-byte uncompressed
+    /// serialized form), or `-` to read standard input. A public key is
+    /// public material, so the hex form is safe as an argument; `-` serves
+    /// script composition.
+    pub pubkey: String,
     /// Output format.
     #[arg(long, value_enum, default_value_t = Format::Human)]
     pub format: Format,

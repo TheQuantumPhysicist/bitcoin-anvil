@@ -88,6 +88,8 @@ anvil address decode <ADDR> --profile mainnet
 anvil address encode p2pkh <HASH160> --profile mainnet
 anvil address encode p2sh <HASH160> | p2sh-script <HEX> | p2wpkh <PUBKEY> \
     | p2sh-p2wpkh <PUBKEY> | p2wsh <SCRIPT-HEX> | p2tr <PUBKEY> --profile mainnet
+anvil key decompress <PUBKEY|->   # the 65-byte uncompressed form of a
+    # standalone public key (public material: argv is safe; `-` reads stdin)
 anvil key inspect - --profile mainnet   # key material read from stdin (the
     # only accepted form: no argv form for key material, spec section 18)
 anvil key derive - --path <BIP32-PATH>   # xprv read from stdin; child xprv +

@@ -1,10 +1,11 @@
-//! Tests for `anvil key inspect` via direct calls on parsed argument structs.
+//! Tests for `anvil key inspect` and `anvil key decompress` via direct calls
+//! on parsed argument structs.
 //! Vectors: the Coinbin key 0x...01 (MIT, (c) 2014 OutCast3k), BIP 32 vector 1
 //! master keys, BIP 173 example address. The load-bearing property: no secret
 //! bytes ever reach the output.
 
 use super::*;
-use crate::cli::{Cli, Format, KeyDeriveArgs, KeyInspectArgs};
+use crate::cli::{Cli, Format, KeyDecompressArgs, KeyDeriveArgs, KeyInspectArgs};
 use crate::error::CliError;
 use crate::test_util::{random_below, random_secret, random_seed, rng_from};
 use bitcoin::Network;
@@ -392,4 +393,65 @@ fn randomized_cli_derive_matches_engine(random_seed: u64) {
     let parsed: Value = serde_json::from_str(&output.stdout).expect("valid JSON");
     let engine = anvil_sign::derive_xprv(&master.to_string(), &path).expect("engine derives");
     assert_eq!(parsed["xprv"], engine.to_string());
+}
+
+/// The Coinbin pubkey-decompress fixture case (demo/fixtures/
+/// pubkey-decompress/compressed-to-uncompressed.json;
+/// `coinjs.pubkeydecompress`, MIT (c) 2014 OutCast3k, commit cda4559).
+const COINBIN_DECOMPRESS_INPUT: &str =
+    "023a7bc4718f411952d74a2a212892cd76328d9028aa3b1beaab76fcf02bcdd820";
+const COINBIN_DECOMPRESS_EXPECTED: &str = "043a7bc4718f411952d74a2a212892cd76328d9028aa3b1beaab76fcf02bcdd820f2668c876be4a49aa4de5241a9f6edc967541042cf70e8eaa14aa488926c0806";
+
+/// A 33-byte serialization whose x-coordinate lies beyond the field prime
+/// (2^256 - 977 > secp256k1's p), so it is not a curve point.
+const NOT_A_CURVE_POINT: &str =
+    "02fffffffffffffffffffffffffffffffffffffffffffffffffffffffefffffc2f";
+
+fn decompress_args(pubkey: &str, format: Format) -> KeyDecompressArgs {
+    KeyDecompressArgs {
+        pubkey: pubkey.to_owned(),
+        format,
+    }
+}
+
+#[test]
+fn decompress_matches_the_coinbin_fixture_form() {
+    let output = decompress(decompress_args(COINBIN_DECOMPRESS_INPUT, Format::Json))
+        .expect("fixture key decompresses");
+    let parsed: Value = serde_json::from_str(&output.stdout).expect("valid JSON");
+    assert_eq!(parsed["pubkey_uncompressed"], COINBIN_DECOMPRESS_EXPECTED);
+    // The human render carries the same single fact.
+    let human = decompress(decompress_args(COINBIN_DECOMPRESS_INPUT, Format::Human))
+        .expect("fixture key decompresses");
+    assert!(human.stdout.contains(&format!(
+        "pubkey (uncompressed): {COINBIN_DECOMPRESS_EXPECTED}"
+    )));
+}
+
+#[test]
+fn decompress_matches_the_published_generator_pair() {
+    // BIP 32 vector 1 master public key: the published compressed/uncompressed
+    // serialization pair.
+    let output = decompress(decompress_args(GENERATOR_PUBKEY_COMPRESSED, Format::Json))
+        .expect("generator key decompresses");
+    let parsed: Value = serde_json::from_str(&output.stdout).expect("valid JSON");
+    assert_eq!(parsed["pubkey_uncompressed"], GENERATOR_PUBKEY_UNCOMPRESSED);
+}
+
+#[test]
+fn decompress_is_idempotent_on_uncompressed_input() {
+    let output = decompress(decompress_args(GENERATOR_PUBKEY_UNCOMPRESSED, Format::Json))
+        .expect("uncompressed key decompresses");
+    let parsed: Value = serde_json::from_str(&output.stdout).expect("valid JSON");
+    assert_eq!(parsed["pubkey_uncompressed"], GENERATOR_PUBKEY_UNCOMPRESSED);
+}
+
+#[rstest]
+#[case::bad_hex("zz")]
+#[case::wrong_length("02ab")]
+#[case::not_a_curve_point(NOT_A_CURVE_POINT)]
+fn decompress_malformed_keys_are_data_errors(#[case] input: &str) {
+    let error = decompress(decompress_args(input, Format::Json))
+        .expect_err("malformed key material must fail");
+    assert!(matches!(error, CliError::Data(_)), "exit code 3: {error}");
 }

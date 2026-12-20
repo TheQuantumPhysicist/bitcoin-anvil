@@ -4,7 +4,8 @@
 
 use super::*;
 use crate::cli::{
-    AddressDecodeArgs, AddressEncodeArgs, AddressEncodeKind, AddressSubcommand, Format,
+    AddressDecodeArgs, AddressEncodeArgs, AddressEncodeCommon, AddressEncodeKind,
+    AddressSubcommand, Format,
 };
 use crate::error::CliError;
 use bitcoin::hashes::Hash as _;
@@ -118,9 +119,14 @@ fn decode_garbage_is_data_error() {
     assert!(matches!(error, CliError::Data(_)));
 }
 
-fn encode_args(kind: AddressEncodeKind, profile: anvil_chain::ChainProfile) -> AddressEncodeArgs {
-    AddressEncodeArgs {
-        kind,
+fn encode_args(kind: AddressEncodeKind) -> AddressEncodeArgs {
+    AddressEncodeArgs { kind }
+}
+
+/// The shared encode-form arguments (profile + format); every kind carries
+/// them flattened, so each construction site names its profile here.
+fn common_args(profile: anvil_chain::ChainProfile) -> AddressEncodeCommon {
+    AddressEncodeCommon {
         profile,
         format: Format::Json,
     }
@@ -128,12 +134,10 @@ fn encode_args(kind: AddressEncodeKind, profile: anvil_chain::ChainProfile) -> A
 
 #[test]
 fn encode_p2pkh_from_hash_matches_known_address() {
-    let output = encode(encode_args(
-        AddressEncodeKind::P2pkh {
-            hash_hex: GENERATOR_HASH160.to_owned(),
-        },
-        anvil_chain::ChainProfile::Mainnet,
-    ))
+    let output = encode(encode_args(AddressEncodeKind::P2pkh {
+        hash_hex: GENERATOR_HASH160.to_owned(),
+        common: common_args(anvil_chain::ChainProfile::Mainnet),
+    }))
     .expect("encode succeeds");
     let parsed: Value = serde_json::from_str(&output.stdout).expect("valid JSON");
     assert_eq!(parsed["address"], GENERATOR_P2PKH_ADDRESS);
@@ -142,12 +146,10 @@ fn encode_p2pkh_from_hash_matches_known_address() {
 
 #[test]
 fn encode_p2wpkh_from_pubkey_matches_bip173_vector() {
-    let output = encode(encode_args(
-        AddressEncodeKind::P2wpkh {
-            pubkey_hex: GENERATOR_PUBKEY.to_owned(),
-        },
-        anvil_chain::ChainProfile::Mainnet,
-    ))
+    let output = encode(encode_args(AddressEncodeKind::P2wpkh {
+        pubkey_hex: GENERATOR_PUBKEY.to_owned(),
+        common: common_args(anvil_chain::ChainProfile::Mainnet),
+    }))
     .expect("encode succeeds");
     let parsed: Value = serde_json::from_str(&output.stdout).expect("valid JSON");
     assert_eq!(parsed["address"], BIP173_P2WPKH_ADDRESS);
@@ -157,12 +159,10 @@ fn encode_p2wpkh_from_pubkey_matches_bip173_vector() {
 fn encode_p2wsh_from_script_round_trips() {
     // The BIP 173 P2WSH example witness script and its expected address.
     let script_hex = "2103e2c5a0e4cf0e2c3b0b0a0d1c2b3a4f5e6d7c8b9a0f1e2d3c4b5a69786f5e4d3cac";
-    let output = encode(encode_args(
-        AddressEncodeKind::P2wsh {
-            script_hex: script_hex.to_owned(),
-        },
-        anvil_chain::ChainProfile::Testnet3,
-    ))
+    let output = encode(encode_args(AddressEncodeKind::P2wsh {
+        script_hex: script_hex.to_owned(),
+        common: common_args(anvil_chain::ChainProfile::Testnet3),
+    }))
     .expect("encode succeeds");
     let parsed: Value = serde_json::from_str(&output.stdout).expect("valid JSON");
     let address = parsed["address"]
@@ -188,12 +188,10 @@ fn encode_p2sh_from_script_enforces_limit() {
     // A redeem script above the 520-byte P2SH limit is a data error: 600
     // single-byte pushes.
     let oversized = "51".repeat(600);
-    let error = encode(encode_args(
-        AddressEncodeKind::P2shScript {
-            script_hex: oversized,
-        },
-        anvil_chain::ChainProfile::Mainnet,
-    ))
+    let error = encode(encode_args(AddressEncodeKind::P2shScript {
+        script_hex: oversized,
+        common: common_args(anvil_chain::ChainProfile::Mainnet),
+    }))
     .expect_err("oversized redeem script must fail");
     assert!(matches!(error, CliError::Data(_)));
 }
@@ -206,38 +204,39 @@ fn encode_p2wpkh_rejects_uncompressed_pubkey() {
         &GENERATOR_PUBKEY[2..]
     );
     assert_eq!(full.len(), 130);
-    let error = encode(encode_args(
-        AddressEncodeKind::P2wpkh { pubkey_hex: full },
-        anvil_chain::ChainProfile::Mainnet,
-    ))
+    let error = encode(encode_args(AddressEncodeKind::P2wpkh {
+        pubkey_hex: full,
+        common: common_args(anvil_chain::ChainProfile::Mainnet),
+    }))
     .expect_err("uncompressed key must fail for segwit");
     assert!(matches!(error, CliError::Data(_)));
 }
 
 #[rstest::rstest]
-#[case::short_hash(AddressEncodeKind::P2pkh { hash_hex: "abcd".to_owned() })]
-#[case::short_script(AddressEncodeKind::P2wsh { script_hex: "zz".to_owned() })]
+#[case::short_hash(AddressEncodeKind::P2pkh {
+    hash_hex: "abcd".to_owned(),
+    common: common_args(anvil_chain::ChainProfile::Mainnet),
+})]
+#[case::short_script(AddressEncodeKind::P2wsh {
+    script_hex: "zz".to_owned(),
+    common: common_args(anvil_chain::ChainProfile::Mainnet),
+})]
 fn encode_malformed_inputs_are_data_errors(#[case] kind: AddressEncodeKind) {
-    let error = encode(encode_args(kind, anvil_chain::ChainProfile::Mainnet))
-        .expect_err("malformed input must fail");
+    let error = encode(encode_args(kind)).expect_err("malformed input must fail");
     assert!(matches!(error, CliError::Data(_)));
 }
 
 #[test]
 fn encode_testnet_differs_from_mainnet() {
-    let mainnet = encode(encode_args(
-        AddressEncodeKind::P2pkh {
-            hash_hex: GENERATOR_HASH160.to_owned(),
-        },
-        anvil_chain::ChainProfile::Mainnet,
-    ))
+    let mainnet = encode(encode_args(AddressEncodeKind::P2pkh {
+        hash_hex: GENERATOR_HASH160.to_owned(),
+        common: common_args(anvil_chain::ChainProfile::Mainnet),
+    }))
     .expect("encode");
-    let testnet = encode(encode_args(
-        AddressEncodeKind::P2pkh {
-            hash_hex: GENERATOR_HASH160.to_owned(),
-        },
-        anvil_chain::ChainProfile::Testnet3,
-    ))
+    let testnet = encode(encode_args(AddressEncodeKind::P2pkh {
+        hash_hex: GENERATOR_HASH160.to_owned(),
+        common: common_args(anvil_chain::ChainProfile::Testnet3),
+    }))
     .expect("encode");
     assert_ne!(mainnet.stdout, testnet.stdout);
     // Testnet3 P2PKH addresses start with m or n (version byte 0x6f).

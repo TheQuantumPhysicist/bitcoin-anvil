@@ -449,6 +449,13 @@ pub struct KeyDeriveReport {
     pub parent_fingerprint: String,
 }
 
+/// `anvil key decompress` report: the uncompressed form of one public key.
+#[derive(Debug, serde::Serialize)]
+pub struct KeyDecompressReport {
+    /// Public key, 65-byte uncompressed serialization, hex.
+    pub pubkey_uncompressed: String,
+}
+
 /// `anvil script assemble` report.
 #[derive(Debug, serde::Serialize)]
 pub struct AssembleReport {

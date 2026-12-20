@@ -6,8 +6,9 @@
 //!   JSON output of the same command remains the machine-readable form.
 
 use crate::reports::{
-    AddressEncoded, AssembleReport, DisassembleReport, FeeReport, KeyDeriveReport,
-    KeyInspectReport, MessageSignReport, ScriptInspectReport, SighashExplainReport,
+    AddressEncoded, AssembleReport, DisassembleReport, FeeReport, KeyDecompressReport,
+    KeyDeriveReport, KeyInspectReport, MessageSignReport, ScriptInspectReport,
+    SighashExplainReport,
 };
 use anvil_chain::ChainProfile;
 use anvil_core::{
@@ -490,6 +491,16 @@ pub fn message_sign(report: &MessageSignReport) -> String {
     out.push_str(&format!("signature: {}\n", report.signature));
     out.push_str(&format!("address: {}\n", report.address));
     out.push_str(&format!("profile: {}\n", report.profile));
+    out
+}
+
+/// Renders an `anvil key decompress` report.
+pub fn key_decompress(report: &KeyDecompressReport) -> String {
+    let mut out = String::new();
+    out.push_str(&format!(
+        "pubkey (uncompressed): {}\n",
+        report.pubkey_uncompressed
+    ));
     out
 }
 

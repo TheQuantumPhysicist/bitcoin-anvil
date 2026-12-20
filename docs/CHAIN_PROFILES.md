@@ -128,3 +128,30 @@ Honest boundaries of today's surface:
   mark -- and states that boundary in its report; until the pinned-node
   verification lands, treat the mark as a structural change whose replay
   effect is unproven; never claim replay protection without that evidence.
+
+What the regtest harness has verified (VERIFIED-BY-REGTEST, the T4
+harness of docs/TEST_PLAN.md section 9; `demo/regtest/run-regtest.sh`
+captures per-step artifacts, node subversion included):
+
+- The ONE-CHAIN propagation half of the recipe: against a real pinned
+  Bitcoin Core node on regtest, an unmarked spend and a marked spend
+  (zero-value OP_RETURN, 80-byte payload) both entered the same mempool
+  and both confirmed in one block. The mark does not disturb the
+  Bitcoin-family side of the recipe.
+- The structural verdicts against live mempool truth: the conflicting
+  same-input pair verified `replayable-pair`; the marked candidate
+  verified `marked` with the canonical mark counted once (--default-mark,
+  81-byte payload) and a custom payload counted as `other`; the BIP 125
+  verdicts (`allowed` / `rejected` with both fee rules) predicted the
+  node's real RBF replacement before the node performed it.
+- The mark's POLICY boundary, as OBSERVED: the pinned node (Core 32.1)
+  accepted and confirmed the canonical 81-byte mark under Core 29+'s
+  relaxed OP_RETURN policy. The NonstandardOpReturnPayload warning above
+  is therefore node-version-dependent: read it against the recorded
+  subversion, not against history.
+
+What stays UNVERIFIED: the XBT chain's own restriction rules. Regtest
+shares Bitcoin's UTXO set and rules; it cannot show a marked transaction
+being REJECTED on the restrictive side. That half of the recipe needs the
+pinned XBT reference node implementation, and the replay-protection claim
+stays closed until then.

@@ -116,6 +116,13 @@ Config::from_json_str(text) -> Result<Config, ConfigError>  // + effective_port(
   data dir, calls getblockchaininfo through the cookie file, asserts the
   chain name matches the regtest profile, and asserts the typed refusal of
   a garbage sendrawtransaction.
+- Regtest harness test, gated: `ANVIL_REGTEST_HARNESS=1 cargo nextest run
+  -p anvil-rpc regtest_harness --timeout 600`. It executes
+  `demo/regtest/run-regtest.sh` (the T4 harness driver; the script builds
+  the binary, runs the container, and captures artifacts) and re-asserts
+  the scenario's core results from those artifacts. The full scenario and
+  its honest boundaries are documented in `demo/regtest/README.md` and
+  docs/TEST_PLAN.md section 9.
 
 The host podman CLI fails at "creating events dirs: /run/user/501/libpod/
 tmp/events permission denied". The working invocation routes every podman
