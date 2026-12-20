@@ -46,6 +46,9 @@ pub enum Command {
     /// Probe one node's reachability (one explicit connection, one P2P
     /// handshake, one report).
     Node(NodeCommand),
+    /// Optional Bitcoin Core RPC: explicit, user-initiated queries and the
+    /// one explicit broadcast flow.
+    Rpc(RpcCommand),
 }
 
 /// `anvil psbt ...`
@@ -813,6 +816,102 @@ pub struct SignMessageArgs {
 pub struct NodeCommand {
     #[command(subcommand)]
     pub subcommand: NodeSubcommand,
+}
+
+/// `anvil rpc ...`
+#[derive(Debug, Args)]
+pub struct RpcCommand {
+    #[command(subcommand)]
+    pub subcommand: RpcSubcommand,
+}
+
+/// RPC subcommands. Every one is EXPLICIT user action: nothing here runs
+/// unless the user typed it, and the broadcast is additionally gated by
+/// `--yes` (spec section 16).
+#[derive(Debug, Subcommand)]
+pub enum RpcSubcommand {
+    /// Connect once, fetch blockchain info, and check the node's chain
+    /// against the profile; a mismatch is a typed refusal naming both
+    /// sides (exit 3).
+    Check(RpcCheckArgs),
+    /// Fetch UTXOs by outpoint: exact satoshis, script type, confirmations.
+    Utxos(RpcUtxosArgs),
+    /// Fee estimate from the node, viewed in integer satoshis.
+    Fee(RpcFeeArgs),
+    /// Show the FULL transaction summary locally (dry run), or with `--yes`
+    /// send it and print the txid. Without `--yes` no byte reaches the
+    /// socket: the summary is computed offline and the config's node is
+    /// never dialed.
+    Broadcast(RpcBroadcastArgs),
+}
+
+/// Arguments of `anvil rpc check`.
+#[derive(Debug, Args)]
+pub struct RpcCheckArgs {
+    /// RPC connection config (JSON file): host, optional port, auth mode.
+    /// Credentials are never in the file: cookie path or stdin mode.
+    #[arg(long = "config", value_name = "FILE")]
+    pub config: String,
+    /// Chain profile the node must run (spec section 15: identical address
+    /// formats never imply identical networks).
+    #[arg(long, value_parser = parse_profile)]
+    pub profile: ChainProfile,
+}
+
+/// Arguments of `anvil rpc utxos`.
+#[derive(Debug, Args)]
+pub struct RpcUtxosArgs {
+    /// Outpoints TXID:VOUT (display order), at least one.
+    #[arg(required = true, value_name = "TXID:VOUT")]
+    pub outpoints: Vec<String>,
+    /// Chain profile for the default port and the report context.
+    #[arg(long, value_parser = parse_profile)]
+    pub profile: ChainProfile,
+    /// RPC connection config (JSON file).
+    #[arg(long = "config", value_name = "FILE")]
+    pub config: String,
+}
+
+/// Arguments of `anvil rpc fee`.
+#[derive(Debug, Args)]
+pub struct RpcFeeArgs {
+    /// Chain profile for the default port and the report context.
+    #[arg(long, value_parser = parse_profile)]
+    pub profile: ChainProfile,
+    /// RPC connection config (JSON file).
+    #[arg(long = "config", value_name = "FILE")]
+    pub config: String,
+    /// Confirmation target in blocks.
+    #[arg(long, default_value_t = DEFAULT_FEE_TARGET)]
+    pub target: u32,
+}
+
+/// The default confirmation target of `anvil rpc fee` (Core's customary
+/// 6-block horizon).
+pub const DEFAULT_FEE_TARGET: u32 = 6;
+
+/// Arguments of `anvil rpc broadcast`.
+#[derive(Debug, Args)]
+pub struct RpcBroadcastArgs {
+    /// Raw transaction hex, or `-` to read standard input.
+    pub tx: String,
+    /// Chain profile for the address rendering and the report context.
+    #[arg(long, value_parser = parse_profile)]
+    pub profile: ChainProfile,
+    /// RPC connection config (JSON file). Read (and validated) for every
+    /// invocation; dialed ONLY with `--yes`.
+    #[arg(long = "config", value_name = "FILE")]
+    pub config: String,
+    /// Prevout values per outpoint as TXID:VOUT:SATS (repeatable); when
+    /// they cover every input, the exact fee and its sat/vbyte rate join
+    /// the summary. To source them from the node instead, run
+    /// `anvil rpc utxos` first (the dry run never dials).
+    #[arg(long = "prevout", value_name = "TXID:VOUT:SATS")]
+    pub prevout: Vec<String>,
+    /// SEND for real. Without this flag the command is a local dry run:
+    /// no byte is written to any socket, exit 0.
+    #[arg(long)]
+    pub yes: bool,
 }
 
 /// Node subcommands.

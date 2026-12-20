@@ -5,7 +5,9 @@
 mod params;
 mod policy;
 mod profile;
+mod versions;
 
 pub use params::Params;
 pub use policy::{ConsensusRules, PolicyLimits};
 pub use profile::{ChainProfile, ProfileParseError};
+pub use versions::{VersionBytes, VersionClass, VersionValue};

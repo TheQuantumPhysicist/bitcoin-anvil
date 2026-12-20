@@ -4,6 +4,7 @@ pub mod address;
 pub mod key;
 pub mod node;
 pub mod psbt;
+pub mod rpc;
 pub mod script;
 pub mod sighash;
 pub mod sign;
@@ -32,6 +33,7 @@ pub fn dispatch(cli: crate::cli::Cli) -> Result<Output, CliError> {
         Command::Sighash(sighash) => sighash::run(sighash),
         Command::Sign(sign) => sign::run(sign),
         Command::Node(node) => node::run(node),
+        Command::Rpc(rpc) => rpc::run(rpc),
     }
 }
 

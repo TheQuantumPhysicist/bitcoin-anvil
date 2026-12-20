@@ -3,10 +3,18 @@
 //! over real subprocess invocations.
 //!
 //! - Proven here:
-//!   - No network dependency is even linked: the workspace Cargo.lock is
-//!     scanned against a precise denylist. With no networking crate in the
-//!     dependency graph, no network request can occur anywhere in the
-//!     binary, offline mode included.
+//!   - No network dependency crate is linked: the workspace Cargo.lock is
+//!     scanned against a precise denylist. All network I/O lives in
+//!     anvil-rpc's hand-rolled std-TCP client (std has no crate to
+//!     denylist), so this scan is the reviewed-dependency guard: no HTTP
+//!     client, TLS stack, or async runtime may enter the graph without
+//!     tripping it.
+//!   - The RPC surface's own claims (with anvil-rpc landed): the broadcast
+//!     dry run sends NOTHING (the mock node sees zero requests, zero
+//!     connections); the chain mismatch is a typed refusal naming both
+//!     sides; auth failures never leak a credential byte into stdout or
+//!     stderr; node replies are parsed strictly (malformed replies exit 3,
+//!     never panic and never execute anything).
 //!   - No unsolicited or donation outputs: `tx edit`/`psbt edit` add exactly
 //!     the output asked for and nothing else; operations that are not output
 //!     edits never touch the output set; fee views are report-only; the
@@ -20,13 +28,6 @@
 //!   - No secrets in logs/URLs/error strings: `key inspect` never echoes the
 //!     WIF, the private-key hex, or a rejected secret in stdout or stderr,
 //!     via the stdin path and via the discouraged argv path.
-//! - Deferred, documented per the suite's no-skip rule: "unknown node
-//!   responses cannot execute code". No node communication surface exists
-//!   yet (no networking dependency is linked; the lockfile scan below proves
-//!   that), so no test can exercise response handling today. When node RPC
-//!   lands, grow this file with: structured JSON parsing only, no dynamic
-//!   evaluation of response bytes, adversarial fixtures for malformed
-//!   replies, and a redirect/exec-free rendering audit.
 //!
 //! - Exit-code contract (anvil-cli src/main.rs and src/error.rs): 0 success,
 //!   2 clap usage error, 3 data parse/validation failure or failed
@@ -50,7 +51,7 @@
 
 use serde_json::Value;
 use std::fs;
-use std::io::Write as _;
+use std::io::{Read as _, Write as _};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
@@ -977,4 +978,286 @@ fn io_failure_exits_four() {
     assert_eq!(code, 4, "a failed output stream is an I/O failure");
     let stderr = String::from_utf8(output.stderr).expect("anvil stderr is UTF-8");
     assert!(stderr.contains("I/O"), "the failure names itself: {stderr}");
+}
+
+// ---- anvil rpc: the node-connectivity surface (anvil-rpc landed) ----
+
+// The mock JSON-RPC node for the RPC regression tests: a loopback listener
+// that records every request (connection + body) and answers with the
+// scripted HTTP bytes. Server-side request counts are the assertions of
+// the no-auto-broadcast claims.
+struct RpcMock {
+    addr: String,
+    requests: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+}
+
+impl RpcMock {
+    /// Spawns the mock with one canned JSON-RPC result for every request.
+    fn canned(result_json: &str) -> Self {
+        let body = format!("{{\"result\":{result_json},\"error\":null,\"id\":\"anvil-rpc\"}}");
+        Self::raw(format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        ))
+    }
+
+    /// Spawns the mock answering with raw HTTP bytes for every request.
+    fn raw(response: String) -> Self {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("loopback bind");
+        let port = listener.local_addr().unwrap().port();
+        let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = requests.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let body_text = read_http_body(&mut stream);
+                log.lock().unwrap().push(body_text);
+                let response = response.clone();
+                let mut stream = stream;
+                stream.write_all(response.as_bytes()).unwrap();
+                stream.flush().unwrap();
+            }
+        });
+        Self {
+            addr: format!("127.0.0.1:{port}"),
+            requests,
+        }
+    }
+
+    /// The requests seen so far (their JSON-RPC body texts).
+    fn received(&self) -> Vec<String> {
+        self.requests.lock().unwrap().clone()
+    }
+}
+
+/// Reads one full HTTP request from the mock's side: head to the blank
+/// line, then Content-Length body bytes, returned as lossy text.
+fn read_http_body(stream: &mut std::net::TcpStream) -> String {
+    let mut buffer: Vec<u8> = Vec::new();
+    let head_end = loop {
+        let mut chunk = [0u8; 4096];
+        let read = stream.read(&mut chunk).unwrap();
+        assert!(read > 0, "mock saw a closed connection before a full head");
+        buffer.extend_from_slice(&chunk[..read]);
+        if let Some(end) = buffer.windows(4).position(|window| window == b"\r\n\r\n") {
+            break end;
+        }
+    };
+    let head = String::from_utf8_lossy(&buffer[..head_end]);
+    let content_length: usize = head
+        .lines()
+        .find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            name.trim()
+                .eq_ignore_ascii_case("content-length")
+                .then(|| value.trim().parse().ok())?
+        })
+        .expect("the client always sends Content-Length");
+    while buffer.len() - head_end - 4 < content_length {
+        let mut chunk = [0u8; 4096];
+        let read = stream.read(&mut chunk).unwrap();
+        assert!(read > 0, "mock saw a closed connection mid-body");
+        buffer.extend_from_slice(&chunk[..read]);
+    }
+    String::from_utf8_lossy(&buffer[head_end + 4..]).to_string()
+}
+
+/// Writes a config file naming the mock with cookie auth; returns the path.
+fn rpc_cookie_config(mock: &RpcMock, tag: &str) -> PathBuf {
+    let cookie_path =
+        std::env::temp_dir().join(format!("anvil-rpc-reg-{tag}-{}", std::process::id()));
+    fs::write(&cookie_path, "__cookie__:regression-secret").expect("cookie file writable");
+    let config_path =
+        std::env::temp_dir().join(format!("anvil-rpc-cfg-{tag}-{}", std::process::id()));
+    let (host, port) = mock
+        .addr
+        .split_once(':')
+        .expect("the mock addr is host:port");
+    fs::write(
+        &config_path,
+        format!(
+            r#"{{"host": "{host}", "port": {port}, "auth": {{"mode": "cookie-file", "path": {:?}}}}}"#,
+            cookie_path
+        ),
+    )
+    .expect("config file writable");
+    config_path
+}
+
+// THREAT_MODEL section 4, "no auto-broadcast": the broadcast dry run must
+// not send a single byte. The strongest available proof is server-side:
+// the mock node is reachable and recording, and after the dry run it has
+// seen ZERO requests.
+#[test]
+fn rpc_broadcast_dry_run_sends_nothing() {
+    let mock = RpcMock::canned("null");
+    let config = rpc_cookie_config(&mock, "dry-run");
+    let run = run_anvil(
+        &[
+            "rpc",
+            "broadcast",
+            COINBIN_MAINNET_SIGNED_HEX,
+            "--profile",
+            "Mainnet",
+            "--config",
+            config.to_str().unwrap(),
+            "--prevout",
+            &format!("{COINBIN_MAINNET_PREVOUT_TXID}:1:99900000"),
+        ],
+        None,
+    );
+    assert_eq!(
+        run.code, 0,
+        "the dry run is a success verdict: {}",
+        run.stderr
+    );
+    assert!(
+        run.stdout
+            .contains("outcome: dry run (nothing sent; repeat with --yes to send)"),
+        "{}",
+        run.stdout
+    );
+    assert!(
+        mock.received().is_empty(),
+        "the dry run dialed the node: {:?}",
+        mock.received()
+    );
+}
+
+// THREAT_MODEL section 4, "no auto-broadcast": with --yes the send happens
+// exactly once and the node saw the raw transaction.
+#[test]
+fn rpc_broadcast_yes_sends_exactly_once() {
+    let mock = RpcMock::canned("null");
+    let config = rpc_cookie_config(&mock, "yes");
+    let run = run_anvil(
+        &[
+            "rpc",
+            "broadcast",
+            COINBIN_MAINNET_SIGNED_HEX,
+            "--profile",
+            "Mainnet",
+            "--config",
+            config.to_str().unwrap(),
+            "--yes",
+        ],
+        None,
+    );
+    assert_eq!(run.code, 0, "{}", run.stderr);
+    assert!(run.stdout.contains("outcome: sent"), "{}", run.stdout);
+    let received = mock.received();
+    assert_eq!(received.len(), 1, "exactly one send");
+    assert!(
+        received[0].contains(r#""method":"sendrawtransaction""#),
+        "{}",
+        received[0]
+    );
+    assert!(
+        received[0].contains(COINBIN_MAINNET_SIGNED_HEX),
+        "the node received the exact raw transaction bytes"
+    );
+}
+
+// THREAT_MODEL section 4, "invalid chain selections are not silently
+// accepted": a node whose chain does not match the profile is a typed
+// refusal (exit 3) naming BOTH sides.
+#[test]
+fn rpc_check_chain_mismatch_is_a_refusal_naming_both_sides() {
+    let mock = RpcMock::canned(
+        r#"{"chain":"test","blocks":0,"headers":0,"bestblockhash":"h","initialblockdownload":true}"#,
+    );
+    let config = rpc_cookie_config(&mock, "mismatch");
+    let run = run_anvil(
+        &[
+            "rpc",
+            "check",
+            "--config",
+            config.to_str().unwrap(),
+            "--profile",
+            "Mainnet",
+        ],
+        None,
+    );
+    assert_eq!(run.code, 3, "the mismatch is a refusal");
+    let captured = format!("{}{}", run.stdout, run.stderr);
+    assert!(
+        captured.contains("main"),
+        "the expected side is named: {captured}"
+    );
+    assert!(
+        captured.contains("test"),
+        "the reported side is named: {captured}"
+    );
+    assert!(captured.contains("chains match: no"));
+}
+
+// THREAT_MODEL section 4, "no secrets in logs/error strings": an auth
+// rejection must not leak the credential pair fed through stdin.
+#[test]
+fn rpc_auth_failure_leaks_no_credential() {
+    let mock = RpcMock::raw("HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n".to_string());
+    let config_path =
+        std::env::temp_dir().join(format!("anvil-rpc-cfg-auth-{}", std::process::id()));
+    let (host, port) = mock
+        .addr
+        .split_once(':')
+        .expect("the mock addr is host:port");
+    fs::write(
+        &config_path,
+        format!(r#"{{"host": "{host}", "port": {port}, "auth": {{"mode": "user-pass-stdin"}}}}"#),
+    )
+    .expect("config file writable");
+    let user = "anvil-regression-user";
+    let pass = "anvil-regression-pass";
+    let run = run_anvil(
+        &[
+            "rpc",
+            "check",
+            "--config",
+            config_path.to_str().unwrap(),
+            "--profile",
+            "Mainnet",
+        ],
+        Some(&format!("{user}\n{pass}\n")),
+    );
+    assert_eq!(
+        run.code, 3,
+        "an auth rejection is a data refusal: {}",
+        run.stderr
+    );
+    let captured = format!("{}{}", run.stdout, run.stderr);
+    assert!(
+        !captured.contains(user) && !captured.contains(pass),
+        "credentials leaked into the output: {captured}"
+    );
+}
+
+// THREAT_MODEL section 4, "unknown node responses cannot execute code": a
+// node that answers with garbage gets a strict-parse refusal (exit 3),
+// never a panic and never interpretation of the bytes.
+#[test]
+fn rpc_malformed_node_reply_is_a_data_refusal() {
+    let body = r#"{"not":"the right shape"}"#;
+    let mock = RpcMock::raw(format!(
+        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    ));
+    let config = rpc_cookie_config(&mock, "garbage");
+    let run = run_anvil(
+        &[
+            "rpc",
+            "check",
+            "--config",
+            config.to_str().unwrap(),
+            "--profile",
+            "Mainnet",
+        ],
+        None,
+    );
+    assert_eq!(run.code, 3, "a garbage reply is a strict-parse refusal");
+    let captured = format!("{}{}", run.stdout, run.stderr);
+    assert!(
+        captured.contains("strict parsing") || captured.contains("failed"),
+        "the refusal names itself: {captured}"
+    );
 }

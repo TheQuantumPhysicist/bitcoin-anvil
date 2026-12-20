@@ -556,3 +556,180 @@ pub enum UtxoKnowledge {
     /// No UTXO information is knowable from the transaction itself.
     Unknown,
 }
+
+/// `anvil rpc check` report: the node's chain identity facts against the
+/// requested profile. Human form on stdout, this JSON on stderr.
+#[derive(Debug, serde::Serialize)]
+pub struct RpcCheckReport {
+    /// Requested profile (context labeling; never guessed from the node).
+    pub profile: String,
+    /// Host as dialed.
+    pub host: String,
+    /// Port as dialed (config port or the profile's Core default).
+    pub port: u16,
+    /// Chain name the profile requires (Core's chainparams name).
+    pub chain_expected: String,
+    /// Chain name the node reported in getblockchaininfo.
+    pub chain_reported: String,
+    /// Whether the two chain names match.
+    pub chains_match: bool,
+    /// The node's tip height.
+    pub blocks: u64,
+    /// The node's header-chain height.
+    pub headers: u64,
+    /// The node's tip block hash, hex.
+    pub best_block_hash: String,
+    /// Whether the node is in initial block download.
+    pub initial_block_download: bool,
+}
+
+/// `anvil rpc utxos` report: one row per requested outpoint.
+#[derive(Debug, serde::Serialize)]
+pub struct RpcUtxosReport {
+    /// Requested profile.
+    pub profile: String,
+    /// Host as dialed.
+    pub host: String,
+    /// Port as dialed.
+    pub port: u16,
+    /// Per-outpoint rows, in request order.
+    pub utxos: Vec<RpcUtxoRow>,
+}
+
+/// One outpoint's fetch result.
+#[derive(Debug, serde::Serialize)]
+pub struct RpcUtxoRow {
+    /// The requested outpoint, TXID:VOUT (display order).
+    pub outpoint: String,
+    /// What the node answered.
+    pub state: RpcUtxoState,
+}
+
+/// The typed state of one outpoint lookup.
+#[derive(Debug, serde::Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum RpcUtxoState {
+    /// The node reports the output unspent: exact satoshis (parsed from
+    /// the node's decimal token with integer arithmetic), the locally
+    /// classified script type, and confirmations.
+    Unspent {
+        /// Output value in integer satoshis.
+        amount_sats: u64,
+        /// Locally classified script type (the decode vocabulary).
+        script_type: anvil_core::ScriptClass,
+        /// scriptPubKey bytes, hex.
+        script_pubkey_hex: String,
+        /// Confirmations (0 for a mempool UTXO).
+        confirmations: u64,
+    },
+    /// The node answered null: the outpoint is spent or unknown to the
+    /// node (gettxout cannot distinguish the two).
+    Absent,
+}
+
+/// `anvil rpc fee` report: the node's estimate viewed in integer satoshis.
+/// The insufficient-data and shapeless answers are typed refusals (exit 3)
+/// before a report exists, so the report only carries the rate case.
+#[derive(Debug, serde::Serialize)]
+pub struct RpcFeeReport {
+    /// Requested profile.
+    pub profile: String,
+    /// The confirmation target that was requested, in blocks.
+    pub target_blocks: u32,
+    /// Feerate in integer satoshis per kilovbyte (exact from the token).
+    pub sat_per_kvbyte: u64,
+    /// Feerate floored to whole satoshis per vbyte (kilovbyte / 1000).
+    pub sat_per_vbyte_floor: u64,
+    /// The horizon the node actually targeted.
+    pub blocks: u64,
+}
+
+/// `anvil rpc broadcast` report: the full pre-broadcast display of spec
+/// section 16. Human form on stdout, this JSON on stderr; with `--yes` the
+/// outcome carries the send. The dry run builds this report OFFLINE only.
+#[derive(Debug, serde::Serialize)]
+pub struct RpcBroadcastReport {
+    /// Requested profile (the network shown before any send).
+    pub profile: String,
+    /// Locally computed txid (display order), never taken from the node.
+    pub txid: String,
+    /// The exact raw transaction hex as supplied.
+    pub raw_tx_hex: String,
+    /// Per-input facts, in input order.
+    pub inputs: Vec<RpcBroadcastInput>,
+    /// Per-output facts, in output order.
+    pub outputs: Vec<RpcBroadcastOutput>,
+    /// Total input value when prevout coverage was complete; None means
+    /// some inputs lack a supplied value (the fee view says which).
+    pub total_in_sats: Option<u64>,
+    /// Total output value in integer satoshis.
+    pub total_out_sats: u64,
+    /// The fee view over the supplied prevout values.
+    pub fee: FeeReport,
+    /// The signature-material layer's per-input status (present material
+    /// is a candidate, not a verified signature).
+    pub signatures: anvil_core::SignatureLayer,
+    /// Standardness warnings over the outputs.
+    pub warnings: Vec<RpcBroadcastWarning>,
+    /// What happened.
+    pub outcome: RpcBroadcastOutcome,
+}
+
+/// One broadcast input's facts.
+#[derive(Debug, serde::Serialize)]
+pub struct RpcBroadcastInput {
+    /// Input index.
+    pub index: usize,
+    /// Outpoint txid (display order).
+    pub previous_txid: String,
+    /// Outpoint index.
+    pub previous_vout: u32,
+    /// Raw sequence value.
+    pub sequence: u32,
+    /// Whether the sequence signals BIP 125 replaceability.
+    pub rbf: bool,
+}
+
+/// One broadcast output's facts.
+#[derive(Debug, serde::Serialize)]
+pub struct RpcBroadcastOutput {
+    /// Output index.
+    pub index: usize,
+    /// Output value in integer satoshis.
+    pub value_sats: u64,
+    /// Locally classified script type.
+    pub script_type: anvil_core::ScriptClass,
+    /// The address this output pays, when the script encodes one for the
+    /// requested profile; None for scripts without an address form.
+    pub address: Option<String>,
+    /// scriptPubKey bytes, hex.
+    pub script_pubkey_hex: String,
+}
+
+/// The typed broadcast warnings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum RpcBroadcastWarning {
+    /// The output is dust under standard relay policy.
+    DustOutput {
+        /// The output's index.
+        index: usize,
+        /// The value below which the output is dust (its minimal
+        /// non-dust bound).
+        minimal_non_dust_sats: u64,
+    },
+}
+
+/// The broadcast outcome: the dry run, or the node's acceptance.
+#[derive(Debug, serde::Serialize)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+pub enum RpcBroadcastOutcome {
+    /// Nothing was sent; no byte reached any socket.
+    DryRun,
+    /// The node accepted the transaction.
+    Sent {
+        /// The txid printed after the send (locally computed; the send
+        /// reply itself is null).
+        txid: String,
+    },
+}

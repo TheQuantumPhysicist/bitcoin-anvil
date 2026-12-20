@@ -47,6 +47,10 @@ fn main() -> ExitCode {
             eprintln!("anvil: {error}");
             ExitCode::from(4)
         }
+        Err(CliError::RpcTransport(error)) => {
+            eprintln!("anvil: {error}");
+            ExitCode::from(4)
+        }
     }
 }
 

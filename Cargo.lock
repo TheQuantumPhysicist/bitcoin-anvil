@@ -18,6 +18,19 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6c7a9e344b352bef7873e51ff425c2f90d5aa2a252db2b84289c93ff30beb3d7"
 
 [[package]]
+name = "anvil-analysis"
+version = "0.1.0"
+dependencies = [
+ "anvil-chain",
+ "anvil-core",
+ "bitcoin",
+ "randomness",
+ "rstest",
+ "strum",
+ "thiserror",
+]
+
+[[package]]
 name = "anvil-chain"
 version = "0.1.0"
 dependencies = [
@@ -37,6 +50,7 @@ dependencies = [
  "anvil-keys",
  "anvil-node",
  "anvil-psbt",
+ "anvil-rpc",
  "anvil-script",
  "anvil-sign",
  "anyhow",
@@ -101,6 +115,20 @@ dependencies = [
  "anvil-core",
  "anvil-keys",
  "anvil-script",
+ "bitcoin",
+ "randomness",
+ "rstest",
+ "serde",
+ "serde_json",
+ "strum",
+ "thiserror",
+]
+
+[[package]]
+name = "anvil-rpc"
+version = "0.1.0"
+dependencies = [
+ "anvil-chain",
  "bitcoin",
  "randomness",
  "rstest",

@@ -45,6 +45,8 @@
 | Nonzero-value OP_RETURN | possible, no warning | Phase 1 | Default 0 + unrecoverable-funds warning. Implemented (`NonzeroOpReturnValue` warning, both layers). |
 | Timelock (nLockTime) | field + auto-set from hodl script | Phase 1 | |
 | Tx rebuild for RBF (replace by txid) | `tx.getTransaction` via coinb.in | Phase 4 | Requires UTXO source: node RPC only. |
+| RBF replacement check (BIP 125 rules) | absent | Phase 4 | Library slice landed: `anvil-analysis::check_replacement` -- signal detection (explicit + legacy paths), conflicts non-empty, 100-conflict bound, strictly-higher absolute fee, fee-plus-bandwidth rate, no new unconfirmed inputs; typed per-rule failures, no bools. CLI wiring queued. |
+| CPFP package analysis | absent | Phase 4 | Library slice landed: `anvil-analysis::effective_fee_rate` / `lift_requirement` over the (child, parents) or (parent, children) shape; exact integer satoshis over integer vbytes, rational rates, exact lift amounts. CLI wiring queued. |
 | TXID computation | absent (shows API-returned txid) | Phase 1 | Compute locally, always. |
 | Byte-level structural view (offsets, varints) | absent | Phase 1 | Spec section 7. |
 | Tx diff view | absent | Phase 3 | Spec section 8. |
@@ -83,9 +85,9 @@
 |---|---|---|
 | Bitcoin mainnet / testnet3 | yes | Phase 1 |
 | Litecoin, Dogecoin, Shadowcash (version bytes only) | yes | Not planned; spec section 15 scope is Bitcoin networks + XBT investigation |
-| Custom version bytes | yes (settings) | Phase 4 (chain profiles make this structural) |
+| Custom version bytes | yes (settings) | Phase 4 (chain profiles make this structural) | The per-profile version-byte tables (pubkey-hash / script-hash / WIF / xprv / xpub) are now data in one home (`anvil-chain` `versions` module); user-supplied custom bytes stay Phase 4. |
 | Testnet4 / Signet / Regtest | no | Phase 1 (params), Phase 4 (regtest integration tests) |
-| BTC/XBT replay analysis | absent | Phase 4 (spec section 15 motivating use case). Implemented at the CLI level: the replay-mark recipe (`anvil tx replay-mark` / `psbt edit replay-mark` + the docs/CHAIN_PROFILES.md recipe); the rule-level replay analysis itself stays Phase 4. |
+| BTC/XBT replay analysis | absent | Phase 4 (spec section 15 motivating use case). Implemented: the replay-mark recipe (`anvil tx replay-mark` / `psbt edit replay-mark` + the docs/CHAIN_PROFILES.md recipe) and the rule-level structural analysis library slice (`anvil-analysis::replay_exposure`: Distinct / SameTx / ReplayablePair / Marked, shared-outpoint and output-relation report); CLI rendering of the report is queued. Whether the mark invalidates a transaction on the restrictive chain stays UNVERIFIED until checked against pinned reference nodes. |
 | Consensus vs policy distinction | absent (no local validation at all) | Phase 1 onward (explicit validity layers, spec section 7) |
 
 ## 6. Legacy Coinbin behaviors deliberately rejected

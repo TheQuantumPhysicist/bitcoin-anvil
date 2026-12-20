@@ -7,9 +7,11 @@ members = [
     "anvil-core",
     "anvil-keys",
     "anvil-psbt",
+    "anvil-analysis",
     "anvil-cli",
     "anvil-sign",
     "anvil-node",
+    "anvil-rpc",
 ]
 
 [workspace.package]
@@ -28,7 +30,9 @@ bitcoin = { version = "0.32", features = ["serde", "base64"] }
 # signing is RFC 6979 / BIP 340 deterministic, keys never originate here.
 secp256k1 = { version = "0.29", default-features = false, features = ["std", "recovery"] }
 serde = { version = "1.0", features = ["derive"] }
-serde_json = "1.0"
+# raw_value: borrows the raw JSON text of a number field, the one exact path
+# for Core's decimal amount tokens (integer satoshis, no float constructed).
+serde_json = { version = "1.0", features = ["raw_value"] }
 strum = { version = "0.28", features = ["derive"] }
 thiserror = "2.0"
 anyhow = "1.0"
@@ -41,7 +45,9 @@ anvil-script = { path = "anvil-script" }
 anvil-core = { path = "anvil-core" }
 anvil-keys = { path = "anvil-keys" }
 anvil-psbt = { path = "anvil-psbt" }
+anvil-analysis = { path = "anvil-analysis" }
 anvil-node = { path = "anvil-node" }
+anvil-rpc = { path = "anvil-rpc" }
 
 [profile.dev]
 panic = "abort"

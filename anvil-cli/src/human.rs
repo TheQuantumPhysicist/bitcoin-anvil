@@ -913,3 +913,168 @@ fn verdict_label(verdict: anvil_core::SignatureValidity) -> String {
         },
     }
 }
+
+/// Renders the `anvil rpc check` report: one fact per line, the chain
+/// match as its own verdict line.
+pub fn rpc_check(report: &crate::reports::RpcCheckReport) -> String {
+    let mut out = String::new();
+    out.push_str(&format!("profile: {}\n", report.profile));
+    out.push_str(&format!("node: {}:{}\n", report.host, report.port));
+    out.push_str(&format!("chain expected: {}\n", report.chain_expected));
+    out.push_str(&format!("chain reported: {}\n", report.chain_reported));
+    out.push_str(&format!("chains match: {}\n", yes_no(report.chains_match)));
+    out.push_str(&format!("blocks: {}\n", report.blocks));
+    out.push_str(&format!("headers: {}\n", report.headers));
+    out.push_str(&format!("best block: {}\n", report.best_block_hash));
+    out.push_str(&format!(
+        "initial block download: {}\n",
+        yes_no(report.initial_block_download)
+    ));
+    out
+}
+
+/// Renders the `anvil rpc utxos` report: one block per outpoint.
+pub fn rpc_utxos(report: &crate::reports::RpcUtxosReport) -> String {
+    let mut out = String::new();
+    out.push_str(&format!("profile: {}\n", report.profile));
+    out.push_str(&format!("node: {}:{}\n", report.host, report.port));
+    out.push_str(&format!("outpoints: {}\n", report.utxos.len()));
+    for utxo in &report.utxos {
+        out.push_str(&format!("outpoint: {}\n", utxo.outpoint));
+        match &utxo.state {
+            crate::reports::RpcUtxoState::Unspent {
+                amount_sats,
+                script_type,
+                script_pubkey_hex,
+                confirmations,
+            } => {
+                out.push_str("  status: unspent\n");
+                out.push_str(&format!("  amount: {amount_sats} sat\n"));
+                out.push_str(&format!("  script type: {script_type}\n"));
+                out.push_str(&format!(
+                    "  scriptPubKey ({} bytes): {}\n",
+                    script_pubkey_hex.len() / 2,
+                    hex_field(script_pubkey_hex)
+                ));
+                out.push_str(&format!("  confirmations: {confirmations}\n"));
+            }
+            crate::reports::RpcUtxoState::Absent => {
+                out.push_str("  status: absent (spent, or unknown to the node)\n");
+            }
+        }
+    }
+    out
+}
+
+/// Renders the `anvil rpc fee` report.
+pub fn rpc_fee(report: &crate::reports::RpcFeeReport) -> String {
+    let mut out = String::new();
+    out.push_str(&format!("profile: {}\n", report.profile));
+    out.push_str(&format!("target: {} blocks\n", report.target_blocks));
+    out.push_str(&format!("feerate: {} sat/kvB\n", report.sat_per_kvbyte));
+    out.push_str(&format!(
+        "feerate floor: {} sat/vB\n",
+        report.sat_per_vbyte_floor
+    ));
+    out.push_str(&format!("horizon: {} blocks\n", report.blocks));
+    out
+}
+
+/// Renders the `anvil rpc broadcast` report: the full pre-broadcast
+/// display of spec section 16, plus the outcome line.
+pub fn rpc_broadcast(report: &crate::reports::RpcBroadcastReport) -> String {
+    let mut out = String::new();
+    out.push_str(&format!("network: {}\n", report.profile));
+    out.push_str(&format!("txid: {}\n", report.txid));
+    out.push_str(&format!(
+        "raw transaction ({} bytes): {}\n",
+        report.raw_tx_hex.len() / 2,
+        hex_field(&report.raw_tx_hex)
+    ));
+    out.push_str(&format!("inputs: {}\n", report.inputs.len()));
+    for input in &report.inputs {
+        out.push_str(&format!(
+            "input {}: previous {}:{} sequence {} rbf {}\n",
+            input.index,
+            input.previous_txid,
+            input.previous_vout,
+            input.sequence,
+            yes_no(input.rbf)
+        ));
+    }
+    out.push_str(&format!("outputs: {}\n", report.outputs.len()));
+    for output in &report.outputs {
+        out.push_str(&format!(
+            "output {}: {} sat type {}",
+            output.index, output.value_sats, output.script_type
+        ));
+        match &output.address {
+            Some(address) => out.push_str(&format!(" address {address}\n")),
+            None => out.push_str(" address none (script has no address form)\n"),
+        }
+        out.push_str(&format!(
+            "  scriptPubKey ({} bytes): {}\n",
+            output.script_pubkey_hex.len() / 2,
+            hex_field(&output.script_pubkey_hex)
+        ));
+    }
+    match report.total_in_sats {
+        Some(total_in) => out.push_str(&format!("total in: {total_in} sat\n")),
+        None => out.push_str("total in: unknown (missing prevout values)\n"),
+    }
+    out.push_str(&format!("total out: {} sat\n", report.total_out_sats));
+    out.push_str(&format!("fee: {}\n", fee_line(&report.fee)));
+    out.push_str(&format!(
+        "signatures: {}\n",
+        signature_layer_line(&report.signatures)
+    ));
+    if report.warnings.is_empty() {
+        out.push_str("warnings: none\n");
+    } else {
+        out.push_str(&format!("warnings: {}\n", report.warnings.len()));
+        for warning in &report.warnings {
+            match warning {
+                crate::reports::RpcBroadcastWarning::DustOutput {
+                    index,
+                    minimal_non_dust_sats,
+                } => out.push_str(&format!(
+                    "  output {index}: dust (below the {minimal_non_dust_sats}-sat standard bound)\n"
+                )),
+            }
+        }
+    }
+    match &report.outcome {
+        crate::reports::RpcBroadcastOutcome::DryRun => {
+            out.push_str("outcome: dry run (nothing sent; repeat with --yes to send)\n");
+        }
+        crate::reports::RpcBroadcastOutcome::Sent { txid } => {
+            out.push_str("outcome: sent\n");
+            out.push_str(&format!("sent txid: {txid}\n"));
+        }
+    }
+    out
+}
+
+/// The signature-layer summary line: per-input statuses, compact.
+fn signature_layer_line(layer: &anvil_core::SignatureLayer) -> String {
+    match layer {
+        anvil_core::SignatureLayer::NotReached => {
+            String::from("not reached (earlier validity layer failed)")
+        }
+        anvil_core::SignatureLayer::PerInput(statuses) => {
+            let mut parts: Vec<String> = Vec::new();
+            for (index, status) in statuses.iter().enumerate() {
+                parts.push(match status {
+                    anvil_core::SignatureStatus::Signed { evidence: _ } => {
+                        format!("{index}: signed material present (unverified)")
+                    }
+                    anvil_core::SignatureStatus::Unsigned => format!("{index}: unsigned"),
+                    anvil_core::SignatureStatus::Unknown { reason: _ } => {
+                        format!("{index}: unknown material")
+                    }
+                });
+            }
+            parts.join(", ")
+        }
+    }
+}

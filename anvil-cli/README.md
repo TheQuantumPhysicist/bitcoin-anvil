@@ -6,7 +6,9 @@ scripts, addresses, and keys, inspecting/combining/finalizing PSBTs, signing
 PSBT inputs and messages, deriving extended keys, and explaining signature
 hashes. Spec section 18 defines the surface.
 
-- Offline by construction: no network I/O, no telemetry, no auto-broadcast.
+- Offline by construction for every command except the explicit `rpc *` and
+  `node probe` calls; no telemetry, no auto-broadcast (the broadcast's dry
+  run sends nothing and dials nothing).
 - Key inspection is one-directional: secret material is converted FROM only and
   never printed; the output carries public material and a presence flag.
 - Signing (optional software capability, spec section 14) goes through
@@ -116,11 +118,24 @@ anvil sighash explain <TX-HEX|-> --input <IDX> --sighash-type <NAME>
 # Node reachability probe: one explicit connection, one P2P v1 handshake
 # (spec section 16: checking network identity)
 anvil node probe <HOST> <PORT> --profile <NAME> [--timeout SECS]
+
+# Node RPC (optional, explicit, user-configured Bitcoin Core only):
+anvil rpc check --config <FILE> --profile <NAME>
+anvil rpc utxos <TXID:VOUT> [--TXID:VOUT...] --profile <NAME> --config <FILE>
+anvil rpc fee --profile <NAME> --config <FILE> [--target N]
+anvil rpc broadcast <TX|-> --profile <NAME> --config <FILE>
+    [--prevout TXID:VOUT:SATS ...] [--yes]
 ```
 
 ## Required config
 
-None. No environment variables, no config files, no network.
+None for the offline commands: no environment variables, no config files,
+no network.
+
+The `anvil rpc` commands take a JSON config FILE (see the `anvil rpc`
+section): host, optional port and timeout, and the auth MODE. Credentials
+never appear in the file: cookie-file path, or the user/pass read from
+standard input at run time.
 
 ## Expected output
 
@@ -186,6 +201,53 @@ None. No environment variables, no config files, no network.
   (pass an IP literal to keep the budget exact). The user agent renders
   terminal-safe (a hostile peer's control characters are escaped).
 - Profile names parse case-insensitively (`mainnet`, `MAINNET`, ...).
+
+### anvil rpc (optional node RPC)
+
+All four commands are EXPLICIT user actions over a user-configured Bitcoin
+Core node (spec section 16); nothing dials on its own, and nothing retries.
+The config file is JSON: `{"host": "127.0.0.1", "port": 18443,
+"timeout_seconds": 10, "auth": {...}}` -- `port` defaults to the profile's
+Core RPC port, `timeout_seconds` to 10; `auth` is
+`{"mode": "cookie-file", "path": "..."}` (Core's default cookie) or
+`{"mode": "user-pass-stdin"}` (two lines on standard input: user name,
+then password). No credential value ever appears in the file, on argv, or
+in any output; cookie content is never echoed.
+
+- `anvil rpc check --config F --profile N`: one getblockchaininfo and the
+  profile-vs-chain sanity verdict: the node's reported chain (`main`,
+  `test`, `testnet4`, `signet`, `regtest`) must match the profile. Human
+  report on stdout, JSON on stderr; a match exits 0. A MISMATCH exits 3
+  with the report still printed, both chain names in both channels --
+  identical address formats never imply identical networks (spec 15).
+- `anvil rpc utxos <TXID:VOUT>... --config F --profile N`: one gettxout
+  per outpoint. Unspent rows carry the amount in EXACT integer satoshis
+  (the node's decimal token parsed with integer arithmetic; no float
+  exists on the path), the locally classified script type, the script hex,
+  and confirmations. A null answer is the typed `absent` row (spent, or
+  unknown to the node). Malformed outpoints fail locally (exit 3) before
+  any byte is sent. This report is the UTXO source for psbt/tx workflows.
+- `anvil rpc fee --config F --profile N [--target N]`: one
+  estimatesmartfee (default target 6, CONSERVATIVE mode). The report
+  carries the exact sat/kvB rate and its floor sat/vB rate (integer
+  division). An insufficient estimate is a data refusal (exit 3) quoting
+  the node's errors; no rate is ever fabricated.
+- `anvil rpc broadcast <TX|-> --config F --profile N [--prevout
+  TXID:VOUT:SATS ...] [--yes]`: THE explicit broadcast. WITHOUT `--yes`
+  it is a dry run: the full summary (network, locally computed txid, the
+  exact raw transaction hex, inputs with outpoints/sequences/RBF, outputs
+  with values/script types/addresses, total in/out, the fee view over the
+  supplied prevout values, the per-input signature-material status, and
+  dust warnings) is computed ENTIRELY offline -- the client is never
+  constructed, NO byte reaches any socket (asserted server-side in the
+  regression suite), exit 0. With `--yes`, the same report is built and
+  then ONE sendrawtransaction runs; the outcome names the sent txid.
+  There is no other broadcasting path in the product, and no
+  auto-broadcast anywhere.
+- Exit codes for rpc: 0 success; 3 config-file parse failures, chain
+  mismatch, auth rejections, the node's RPC refusals, strict-parse
+  failures of node replies, and malformed inputs; 4 transport failures
+  (socket I/O, deadline) and unreadable config files.
 
 ### PSBT
 
@@ -386,8 +448,10 @@ anvil tx decode "$(cat marked-tx.hex)" --profile mainnet        # the OP_RETURN 
 - `2` usage error (clap: unknown flag, missing argument, malformed number)
 - `3` input data failed to parse or validate, or a validation verdict failed
   (`tx validate` with an error layer still prints its report; a
-  `sighash explain` verdict of `invalid` behaves the same)
-- `4` I/O failure (standard input or output)
+  `sighash explain` verdict of `invalid` behaves the same; an `rpc` chain
+  mismatch, auth rejection, node refusal, or strict-parse failure is here)
+- `4` I/O failure (standard input or output, the rpc transport dying mid-call:
+  socket I/O or the deadline, and unreadable `--config` files)
 
 ## Relation to other components
 
@@ -395,7 +459,7 @@ Thin edge over the library crates, which own all semantics: `anvil-chain`
 (profiles), `anvil-core` (decode, structure, validity, fee, edit, diff,
 sighash), `anvil-script` (asm, disasm, hashing), `anvil-keys` (address, wif,
 pubkey, bip32), `anvil-psbt` (PSBT parse, inspect, edit, combine, finalize,
-roundtrip). This crate adds argument parsing, exit-code classification, human
-rendering, and nothing else; it holds no protocol or crypto logic. The future
-`anvil-ui` shares the same library surface; RPC commands arrive with their
-crate in a later phase.
+roundtrip), `anvil-node` (P2P reachability probe), `anvil-rpc` (typed Core
+JSON-RPC client). This crate adds argument parsing, exit-code classification,
+human rendering, and nothing else; it holds no protocol or crypto logic. The
+future `anvil-ui` shares the same library surface.

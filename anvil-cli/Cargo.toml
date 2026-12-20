@@ -14,6 +14,7 @@ anvil-core = { workspace = true }
 anvil-keys = { workspace = true }
 anvil-node = { workspace = true }
 anvil-psbt = { workspace = true }
+anvil-rpc = { workspace = true }
 # Direct path dependency: anvil-sign has no workspace.dependencies row yet
 # (the root table is outside this crate's ownership), so the path is stated
 # here; the crate's version is workspace-inherited on its own side.

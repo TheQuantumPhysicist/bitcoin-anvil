@@ -1,0 +1,26 @@
+[package]
+name = "anvil-analysis"
+version = { workspace = true }
+edition = { workspace = true }
+license = { workspace = true }
+
+[dependencies]
+# Chain profiles naming the compared or analyzed chains.
+anvil-chain = { workspace = true }
+# The fee-rate and OP_RETURN/classification seams this crate extends, never
+# duplicates.
+anvil-core = { workspace = true }
+# Engine transaction, amount, outpoint, and sequence types.
+bitcoin = { workspace = true }
+# Typed library errors.
+thiserror = { workspace = true }
+
+[dev-dependencies]
+randomness = { workspace = true }
+rstest = { workspace = true }
+strum = { workspace = true }
+
+[lints.rust]
+# The method linter enables its rules behind the `samlinter` cfg; declare
+# the cfg so rustc's unexpected-cfgs check accepts the expect attributes.
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(samlinter)'] }
