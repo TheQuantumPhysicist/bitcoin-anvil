@@ -11,11 +11,10 @@
 //! - Offsets index the raw byte slice, so a hex viewer indexes the same
 //!   offsets in the hex string directly.
 
+use crate::raw::{Cursor, RawError, VarInt};
 use bitcoin::{Transaction, TxIn};
 use serde::Serialize;
 use thiserror::Error;
-
-use crate::raw::{Cursor, RawError, VarInt};
 
 /// Byte-span record: where a field starts and how long it is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -281,7 +280,7 @@ fn to_structure_error(raw_error: RawError) -> StructureError {
         RawError::VarIntTooLarge { offset, value } => {
             StructureError::VarIntTooLarge { offset, value }
         }
-        RawError::FormTooSmall { .. } => {
+        RawError::FormTooSmall { value: _, form: _ } => {
             unreachable!("FormTooSmall is a write-side error; a walk only reads")
         }
     }

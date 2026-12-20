@@ -9,14 +9,13 @@
 //! - `reassemble` inverts `disassemble` byte-exactly, nonminimal encodings
 //!   included, and refuses to silently drop a truncated tail.
 
+use crate::opcode::{DIRECT_PUSH_MAX, PUSHDATA1_MAX, PUSHDATA2_MAX, display_name, push_pushdata};
+use crate::scriptnum::{self, DEFAULT_MAX_WIDTH};
 use bitcoin::hex::DisplayHex;
 use bitcoin::opcodes::Opcode;
 use bitcoin::script::Instruction;
 use bitcoin::{Script, ScriptBuf};
 use thiserror::Error;
-
-use crate::opcode::{DIRECT_PUSH_MAX, PUSHDATA1_MAX, PUSHDATA2_MAX, display_name, push_pushdata};
-use crate::scriptnum::{self, DEFAULT_MAX_WIDTH};
 
 /// One parsed instruction with its byte offset in the script.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -54,15 +53,15 @@ impl ScriptItem<'_> {
     pub fn opcode(&self) -> Opcode {
         match self.payload {
             ItemPayload::Opcode(opcode) => opcode,
-            ItemPayload::Push { opcode, .. } | ItemPayload::Truncated { opcode } => opcode,
+            ItemPayload::Push { opcode, data: _ } | ItemPayload::Truncated { opcode } => opcode,
         }
     }
 
     /// The pushed bytes, if this instruction is a data push.
     pub fn data(&self) -> Option<&[u8]> {
         match self.payload {
-            ItemPayload::Push { data, .. } => Some(data),
-            ItemPayload::Opcode(_) | ItemPayload::Truncated { .. } => None,
+            ItemPayload::Push { opcode: _, data } => Some(data),
+            ItemPayload::Opcode(_) | ItemPayload::Truncated { opcode: _ } => None,
         }
     }
 
@@ -73,7 +72,7 @@ impl ScriptItem<'_> {
     pub fn is_minimal(&self) -> Option<bool> {
         match self.payload {
             ItemPayload::Push { opcode, data } => Some(is_minimal_push(opcode.to_u8(), data)),
-            ItemPayload::Opcode(_) | ItemPayload::Truncated { .. } => None,
+            ItemPayload::Opcode(_) | ItemPayload::Truncated { opcode: _ } => None,
         }
     }
 }
@@ -149,6 +148,13 @@ fn push_total_len(form: u8, data_len: usize) -> usize {
 
 /// Core's `CheckMinimalPush`: would `push_slice`/`push_int` have emitted
 /// this exact encoding?
+#[cfg_attr(
+    samlinter,
+    expect(
+        matches_macro,
+        reason = "&[u8] is open-ended raw input; the slice wildcard absorbs every non-single-byte shape"
+    )
+)]
 fn is_minimal_push(form: u8, data: &[u8]) -> bool {
     match form {
         0x00 => data.is_empty(),
@@ -174,7 +180,7 @@ pub fn reassemble(items: &[ScriptItem<'_>]) -> Result<ScriptBuf, DisasmError> {
         match item.payload {
             ItemPayload::Opcode(opcode) => parts.push(opcode.to_u8()),
             ItemPayload::Push { opcode, data } => emit_push(&mut parts, opcode.to_u8(), data)?,
-            ItemPayload::Truncated { .. } => return Err(DisasmError::Truncated),
+            ItemPayload::Truncated { opcode: _ } => return Err(DisasmError::Truncated),
         }
     }
     Ok(ScriptBuf::from_bytes(parts))
@@ -224,7 +230,7 @@ pub fn to_asm_string(script: &Script) -> String {
                 Some(name) => out.push_str(&name),
                 None => out.push_str("[error]"),
             },
-            ItemPayload::Push { data, .. } => {
+            ItemPayload::Push { opcode: _, data } => {
                 if data.len() <= DEFAULT_MAX_WIDTH {
                     // Core formats pushes up to 4 bytes as script numbers;
                     // such a decode cannot fail (width is within the cap).
@@ -235,7 +241,7 @@ pub fn to_asm_string(script: &Script) -> String {
                     out.push_str(&data.as_hex().to_string());
                 }
             }
-            ItemPayload::Truncated { .. } => {
+            ItemPayload::Truncated { opcode: _ } => {
                 out.push_str("[error]");
                 break;
             }

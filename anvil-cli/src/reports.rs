@@ -52,6 +52,49 @@ pub enum FeeReport {
     },
 }
 
+/// `anvil psbt inspect` JSON envelope: the library's full-field inspection
+/// report (flattened, serialized verbatim) plus the fee view computed on the
+/// same seam as `tx decode` -- exact when every input's value is known from
+/// the PSBT's own UTXO data, unknown-with-missing-count otherwise.
+#[derive(Debug, serde::Serialize)]
+pub struct PsbtInspectEnvelope<'a> {
+    /// Full-field PSBT report from anvil-psbt.
+    #[serde(flatten)]
+    pub psbt: &'a anvil_psbt::InspectReport,
+    /// Fee view over the PSBT's own UTXO values.
+    pub fee: FeeReport,
+}
+
+/// What `anvil sighash explain` produced: either the digest explanation (with
+/// the verification verdict when `--sig`/`--pubkey` were supplied), or the
+/// explicit taproot state where the digest cannot be computed without the
+/// prevout data it commits to. Nothing is claimed that was not checked
+/// (spec sections 7 and 12).
+#[derive(Debug, serde::Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum SighashExplainReport {
+    /// The digest was computed by the engine; the verdict is present only
+    /// when signature and key material were supplied.
+    Explained {
+        /// Engine-computed digest, algorithm, mode decomposition, coverage.
+        /// Boxed: the report carries it only in this variant.
+        explanation: Box<anvil_core::SighashExplanation>,
+        /// Signature-layer verdict, when `--sig`/`--pubkey` were supplied.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        verdict: Option<anvil_core::SignatureValidity>,
+    },
+    /// No digest was computed: a taproot signature commits to every
+    /// prevout's amount and scriptPubKey, and `missing` inputs' prevouts
+    /// were not supplied. Rendering this state is the honest answer; no
+    /// digest is fabricated from partial data.
+    TaprootNeedsPrevouts {
+        /// The taproot input being analyzed.
+        input: usize,
+        /// How many prevouts the digest needs that were not supplied.
+        missing: usize,
+    },
+}
+
 /// `anvil script assemble` report.
 #[derive(Debug, serde::Serialize)]
 pub struct AssembleReport {

@@ -11,7 +11,6 @@
 //!   layer is unreachable, all inputs are tracked conservatively. The report
 //!   is a triage aid, never a signature-validity claim.
 
-use super::parse_txid;
 use crate::cli::{EditArgs, EditOp, TxSource};
 use crate::commands::read_input;
 use crate::error::CliError;
@@ -19,7 +18,7 @@ use crate::output::{self, Output};
 use bitcoin::absolute::LockTime;
 use bitcoin::blockdata::transaction::Version;
 use bitcoin::hex::{DisplayHex, FromHex};
-use bitcoin::{Amount, OutPoint, ScriptBuf, Sequence, Transaction, TxIn, TxOut, Witness};
+use bitcoin::{OutPoint, ScriptBuf, Sequence, Transaction, TxIn, TxOut, Witness};
 
 /// Runs one `anvil tx edit <op> --tx <HEX|->` invocation: edited hex on
 /// stdout, the invalidation report as JSON on stderr when non-empty.
@@ -38,7 +37,7 @@ fn run_op(op: &EditOp) -> Result<Output, CliError> {
             script_sig_hex,
             sequence,
         } => run_with(tx_source, |tx, tracked| {
-            let previous_txid = parse_txid(txid)?;
+            let previous_txid = crate::commands::parse_txid(txid)?;
             let script_sig = ScriptBuf::from_hex(script_sig_hex).map_err(CliError::data)?;
             let input = TxIn {
                 previous_output: OutPoint::new(previous_txid, *vout),
@@ -54,8 +53,9 @@ fn run_op(op: &EditOp) -> Result<Output, CliError> {
             address_or_script,
             value_sats,
         } => run_with(tx_source, |tx, tracked| {
-            let value = checked_value(*value_sats)?;
-            let script_pubkey = script_pubkey_from_address_or_script(address_or_script, *profile)?;
+            let value = crate::commands::checked_amount(*value_sats)?;
+            let script_pubkey =
+                crate::commands::script_pubkey_from_address_or_script(address_or_script, *profile)?;
             anvil_core::add_output(
                 tx,
                 TxOut {
@@ -142,18 +142,6 @@ fn run_with(
     ))
 }
 
-/// Input value in satoshis, guarded against the engine's consensus money cap
-/// so an impossible amount never reaches an edit.
-fn checked_value(value_sats: u64) -> Result<Amount, CliError> {
-    if value_sats > Amount::MAX_MONEY.to_sat() {
-        return Err(CliError::msg(format!(
-            "value {value_sats} sat exceeds the consensus cap of {} sat (21,000,000 BTC)",
-            Amount::MAX_MONEY.to_sat()
-        )));
-    }
-    Ok(Amount::from_sat(value_sats))
-}
-
 /// Indices of inputs that carry signature material in the source transaction,
 /// per anvil-core's validity layer. Both `Signed` and `Unknown` carry material
 /// (interpretable or not), so both are tracked; `Unsigned` is not. When the
@@ -166,8 +154,8 @@ fn tracked_signatures(hex_input: &str, tx: &Transaction) -> Result<Vec<usize>, C
             .iter()
             .enumerate()
             .filter_map(|(index, status)| match status {
-                anvil_core::SignatureStatus::Signed { .. }
-                | anvil_core::SignatureStatus::Unknown { .. } => Some(index),
+                anvil_core::SignatureStatus::Signed { evidence: _ }
+                | anvil_core::SignatureStatus::Unknown { reason: _ } => Some(index),
                 anvil_core::SignatureStatus::Unsigned => None,
             })
             .collect()),
@@ -259,25 +247,6 @@ fn index_after_move(index: usize, from: usize, to: usize) -> usize {
         index + 1
     } else {
         index
-    }
-}
-
-/// Resolves `add-output`'s target: an address string first, then raw script
-/// hex. An address is decoded through anvil-keys against the explicit profile
-/// (spec section 20: a wrong-network address is a data error naming both
-/// networks, never silently accepted); only a string that is not an address
-/// at all falls back to script hex.
-fn script_pubkey_from_address_or_script(
-    address_or_script: &str,
-    profile: anvil_chain::ChainProfile,
-) -> Result<ScriptBuf, CliError> {
-    match anvil_keys::address::decode_address(address_or_script, profile) {
-        Ok(decoded) => Ok(decoded.to_address().script_pubkey()),
-        // Not an address at all: the string may still be raw script hex.
-        Err(anvil_keys::AddressError::Parse { .. }) => {
-            ScriptBuf::from_hex(address_or_script).map_err(CliError::data)
-        }
-        Err(error) => Err(CliError::data(error)),
     }
 }
 

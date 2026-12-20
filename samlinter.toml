@@ -1,0 +1,67 @@
+# - Workspace facts samlinter cannot derive from `cargo metadata`.
+# - Every key but `exclude` and `forbidden-patterns` is required; unknown keys are an error,
+#   so a typo cannot silently skip a check.
+# - No rule switches or severities: every finding fails the run.
+# - Exemptions live at the violation, never here:
+#   - Rust: #[cfg_attr(samlinter, expect(<rule>, reason = "<why>"))]
+#   - Cargo.toml: [package.metadata.samlinter.expect.<rule>] with <dependency> = "<why>"
+
+# - Words or phrases banned in comments (Rust, Cargo.toml, this file) and README files.
+# - Project docs: state-file references do not belong in code (the rules document forbids
+#   referencing uncommitted documents); machine-author references are forbidden in committed
+#   docs and comments (same source).
+# - Case-sensitive, whole words only.
+forbidden-words = ["RULES.md", "CODEMAP.md", "HANDOFF.md", "TRACKS.md", "CLAUDE.md", "AI", "LLM"]
+
+# - Like `forbidden-words` but matched CASE-INSENSITIVELY: American-English enforcement
+#   of British spellings (the project-wide rules require American English).
+# - Whole-word exact, so every inflection must be listed; a base form misses its plural form.
+forbidden-words-insensitive = [
+    # -our (British) vs -or (American)
+    "behaviour", "behaviours", "colour", "colours", "coloured", "flavour", "flavours",
+    "honour", "labour", "neighbour", "neighbours", "favour", "favours", "favourite",
+    "favourites", "humour", "rumour", "odour", "vapour", "armour",
+    # -re (British) vs -er (American)
+    "centre", "centres", "metre", "metres", "litre", "litres", "fibre", "theatre", "calibre",
+    # -ise/-yse (British) vs -ize/-yze (American)
+    "initialise", "initialised", "initialises", "initialising", "initialisation",
+    "finalise", "finalised", "serialise", "serialised", "serialisation",
+    "deserialise", "deserialised", "normalise", "normalised", "normalisation",
+    "synchronise", "synchronised", "synchronisation", "organise", "organised", "organisation",
+    "recognise", "recognised", "optimise", "optimised", "optimisation",
+    "analyse", "analysed", "analyses", "analysing", "authorise", "authorised",
+    "customise", "customised", "prioritise", "capitalise",
+    # other clear British spellings
+    "licence", "defence", "offence", "grey", "whilst", "cheque", "catalogue", "analogue",
+    "programme", "aluminium", "sulphur", "enrol", "fulfil", "instalment",
+]
+
+# - Crates that install a log subscriber.
+# - Libraries only emit logs: a package without a binary target may list these only as
+#   dev or build dependencies (the project-wide logging rules).
+# - `-` and `_` in a name match each other, as on crates.io.
+subscriber-crates = ["tracing-subscriber"]
+
+# - File names that must not exist in the project (rule `banned_file`): the workspace root
+#   or any package directory holding one is a finding.
+# - Plain file names only; a directory as an entry is a config error.
+# - A toolchain pin in-tree would fight the workspace-level version policy (docs/BUILD.md).
+banned-files = ["rust-toolchain", "rust-toolchain.toml"]
+
+# - Whether the rule `nextest_slow_timeout` runs: a `slow-timeout` key in
+#   `.config/nextest.toml` is a whole-file finding. A slow test is a finding to fix
+#   or split, never a wait to extend.
+ban-nextest-slow-timeout = true
+
+# - Whether the rule `enum_peel` runs: an `if let` with no else, or a wildcard-arm match
+#   peeling cases off a workspace enum of three or more variants, is a finding.
+# - Adding a variant must fail the build (the exhaustive-match rules).
+ban-enum-peel = true
+
+# - Whether the rule `hand_rolled_match` runs: a chain of two or more if-lets on the same
+#   scrutinee text is a match written as control flow.
+ban-hand-rolled-match = true
+
+# - Whether the rule `boolean_state_pairs` runs: a struct of only `is_*`/`has_*` bool
+#   fields permits every bit combination; the legal states belong in one enum.
+ban-boolean-state-pairs = true

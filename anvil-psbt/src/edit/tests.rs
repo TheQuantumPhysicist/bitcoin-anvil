@@ -1,0 +1,354 @@
+//! Tests for edit operations: routing through the `anvil-core` seam,
+//! invalidation reports, OP_RETURN acceptance, shape validation, purity,
+//! and randomized preservation of unknown fields.
+
+use crate::edit::{
+    EditError, EditWarning, InvalidatedSignature, SignatureMetadata, add_input, add_op_return,
+    add_op_return_with_value, add_output, set_locktime, set_redeem_script, set_script_pubkey,
+    set_sequence, set_value, set_witness_script,
+};
+use crate::parse::parse_hex;
+use crate::roundtrip::to_hex;
+use crate::test_util::{random_bytes, random_partial_sig, random_psbt, random_seed, rng_from};
+use anvil_core::{EditedField, InvalidationReason};
+use bitcoin::absolute::LockTime;
+use bitcoin::psbt;
+use bitcoin::{Amount, OutPoint, ScriptBuf, Sequence, TxIn, TxOut};
+use rstest::rstest;
+use std::str::FromStr;
+
+/// The unsigned UTXO-stage BIP 174 vector, with one partial signature
+/// injected so invalidation reports have metadata to name.
+fn unsigned_psbt_with_sig() -> psbt::Psbt {
+    let mut psbt =
+        crate::parse::parse_base64(crate::fixtures::BIP174_INPUT1_UTXO_STAGE_BASE64).unwrap();
+    let (key, sig) = random_partial_sig(&mut rng_from(42));
+    psbt.inputs[0].partial_sigs.insert(key, sig);
+    psbt
+}
+
+/// Every edit operation is pure: the input PSBT's serialization is
+/// byte-identical after the call.
+#[rstest]
+fn edits_are_pure(random_seed: u64) {
+    let mut rng = rng_from(random_seed);
+    let original = random_psbt(&mut rng);
+    let fingerprint = to_hex(&original);
+    let txin = TxIn::default();
+    let _ = add_input(&original, txin, psbt::Input::default()).unwrap();
+    let _ = add_output(
+        &original,
+        TxOut {
+            value: Amount::from_sat(1),
+            script_pubkey: ScriptBuf::new(),
+        },
+        psbt::Output::default(),
+    )
+    .unwrap();
+    let _ = set_value(&original, 0, Amount::from_sat(5)).unwrap();
+    let _ = set_script_pubkey(&original, 0, ScriptBuf::new()).unwrap();
+    let _ = set_sequence(&original, 0, Sequence::ENABLE_RBF_NO_LOCKTIME).unwrap();
+    let _ = set_locktime(&original, LockTime::from_consensus(7)).unwrap();
+    let _ = set_redeem_script(&original, 0, ScriptBuf::new()).unwrap();
+    let _ = set_witness_script(&original, 0, ScriptBuf::new()).unwrap();
+    let _ = add_op_return(&original, b"data").unwrap();
+    assert_eq!(to_hex(&original), fingerprint);
+}
+
+/// add_input appends both the transaction input (through the anvil-core
+/// seam) and the input map, and reports the input-set invalidation.
+#[test]
+fn add_input_appends_and_reports() {
+    let original = unsigned_psbt_with_sig();
+    let outcome = add_input(&original, TxIn::default(), psbt::Input::default()).unwrap();
+    assert_eq!(outcome.psbt.unsigned_tx.input.len(), 2);
+    assert_eq!(outcome.psbt.inputs.len(), 2);
+    assert_eq!(
+        outcome.report.invalidated,
+        vec![InvalidatedSignature {
+            index: 0,
+            metadata: SignatureMetadata::PartialSigs,
+            reason: InvalidationReason::InputSetChanged,
+        }]
+    );
+}
+
+/// add_output appends both maps and reports the output-set invalidation.
+#[test]
+fn add_output_appends_and_reports() {
+    let original = unsigned_psbt_with_sig();
+    let outcome = add_output(
+        &original,
+        TxOut {
+            value: Amount::from_sat(1),
+            script_pubkey: ScriptBuf::new(),
+        },
+        psbt::Output::default(),
+    )
+    .unwrap();
+    assert_eq!(outcome.psbt.unsigned_tx.output.len(), 3);
+    assert_eq!(outcome.psbt.outputs.len(), 3);
+    assert_eq!(
+        outcome.report.invalidated,
+        vec![InvalidatedSignature {
+            index: 0,
+            metadata: SignatureMetadata::PartialSigs,
+            reason: InvalidationReason::OutputSetChanged,
+        }]
+    );
+}
+
+/// set_value and set_script_pubkey change exactly that output and report
+/// the output-set invalidation.
+#[test]
+fn output_edits_report_output_set_invalidation() {
+    let original = unsigned_psbt_with_sig();
+    let outcome = set_value(&original, 1, Amount::from_sat(777)).unwrap();
+    assert_eq!(
+        outcome.psbt.unsigned_tx.output[1].value,
+        Amount::from_sat(777)
+    );
+    assert_eq!(
+        outcome.report.invalidated[0].reason,
+        InvalidationReason::OutputSetChanged
+    );
+
+    let script = ScriptBuf::from_hex("6a01ff").unwrap();
+    let outcome = set_script_pubkey(&original, 1, script.clone()).unwrap();
+    assert_eq!(outcome.psbt.unsigned_tx.output[1].script_pubkey, script);
+    assert_eq!(
+        outcome.report.invalidated[0].reason,
+        InvalidationReason::OutputSetChanged
+    );
+}
+
+/// set_sequence and set_locktime route through the anvil-core ops and
+/// report field-edited invalidation.
+#[test]
+fn tx_field_edits_route_through_core() {
+    let original = unsigned_psbt_with_sig();
+    let outcome = set_sequence(&original, 0, Sequence::ENABLE_LOCKTIME_NO_RBF).unwrap();
+    assert_eq!(
+        outcome.psbt.unsigned_tx.input[0].sequence,
+        Sequence::ENABLE_LOCKTIME_NO_RBF
+    );
+    assert_eq!(
+        outcome.report.invalidated[0].reason,
+        InvalidationReason::FieldEdited(EditedField::Sequence)
+    );
+
+    let locktime = LockTime::from_consensus(1234);
+    let outcome = set_locktime(&original, locktime).unwrap();
+    assert_eq!(outcome.psbt.unsigned_tx.lock_time, locktime);
+    assert_eq!(
+        outcome.report.invalidated[0].reason,
+        InvalidationReason::FieldEdited(EditedField::LockTime)
+    );
+}
+
+/// Script-map edits touch only their own input: input 0 edited, input 1
+/// added untouched, and only input 0 reported.
+#[test]
+fn script_edits_touch_only_own_input() {
+    let original = unsigned_psbt_with_sig();
+    // Second input with its own partial signature, added through the op
+    // under test (tx input and map appended together).
+    let (key2, sig2) = random_partial_sig(&mut rng_from(7));
+    let txin = TxIn {
+        previous_output: OutPoint::new(
+            bitcoin::Txid::from_str(
+                "0102030405060708090a0b0c0d0e0f0102030405060708090a0b0c0d0e0f0102",
+            )
+            .unwrap(),
+            0,
+        ),
+        ..TxIn::default()
+    };
+    let outcome = add_input(
+        &original,
+        txin,
+        psbt::Input {
+            partial_sigs: [(key2, sig2)].into_iter().collect(),
+            ..psbt::Input::default()
+        },
+    )
+    .unwrap();
+
+    let redeem = ScriptBuf::from_hex("0014751e76e8199196d454941c45d1b3a323f1433bd6").unwrap();
+    let outcome = set_redeem_script(&outcome.psbt, 0, redeem).unwrap();
+    // Only input 0's metadata invalidated; the reason is the script field.
+    assert_eq!(outcome.report.invalidated.len(), 1);
+    assert_eq!(outcome.report.invalidated[0].index, 0);
+    assert_eq!(
+        outcome.report.invalidated[0].reason,
+        InvalidationReason::FieldEdited(EditedField::RedeemScript)
+    );
+    // The other inputs' maps are untouched (original input 0 is still at
+    // index 0, the added input at index 1).
+    assert_eq!(outcome.psbt.inputs[1].partial_sigs.len(), 1);
+
+    let witness = ScriptBuf::from_hex("522102020202020202020202020202020202020202020202020202020202020202020221030303030303030303030303030303030303030303030303030303030303030352ae").unwrap();
+    let outcome = set_witness_script(&outcome.psbt, 0, witness).unwrap();
+    assert_eq!(outcome.report.invalidated.len(), 1);
+    assert_eq!(
+        outcome.report.invalidated[0].reason,
+        InvalidationReason::FieldEdited(EditedField::WitnessScript)
+    );
+}
+
+/// OP_RETURN: 81 data bytes make an 84-byte script with minimal push
+/// (OP_PUSHDATA1), zero value, and no warning (spec section 24).
+#[test]
+fn op_return_eighty_one_bytes() {
+    let original = unsigned_psbt_with_sig();
+    let data = vec![0xa5u8; 81];
+    let outcome = add_op_return(&original, &data).unwrap();
+    let output = &outcome.psbt.unsigned_tx.output[2];
+    let script = output.script_pubkey.as_bytes();
+    assert_eq!(script.len(), 84);
+    assert_eq!(script[0], 0x6a); // OP_RETURN
+    assert_eq!(script[1], 0x4c); // OP_PUSHDATA1
+    assert_eq!(script[2], 0x51); // 81 = 0x51
+    assert_eq!(&script[3..], &data[..]);
+    assert_eq!(output.value, Amount::ZERO);
+    assert!(outcome.report.warnings.is_empty());
+    // The map side stays aligned.
+    assert_eq!(outcome.psbt.outputs.len(), 3);
+    assert_eq!(outcome.psbt.outputs[2], psbt::Output::default());
+}
+
+/// OP_RETURN data up to 75 bytes rides a direct push (77-byte script for
+/// 75 bytes).
+#[test]
+fn op_return_direct_push_form() {
+    let original = unsigned_psbt_with_sig();
+    let outcome = add_op_return(&original, &[0xa5; 75]).unwrap();
+    let script = outcome.psbt.unsigned_tx.output[2].script_pubkey.as_bytes();
+    assert_eq!(script.len(), 77);
+    assert_eq!(script[0], 0x6a);
+    assert_eq!(script[1], 75);
+}
+
+/// OP_RETURN exactly at the PUSHDATA1 boundary (76 bytes) and one above
+/// the cap.
+#[test]
+fn op_return_pushdata1_boundary_and_cap() {
+    let original = unsigned_psbt_with_sig();
+    let outcome = add_op_return(&original, &[0xa5; 76]).unwrap();
+    let script = outcome.psbt.unsigned_tx.output[2].script_pubkey.as_bytes();
+    assert_eq!(script[1], 0x4c);
+    assert_eq!(script[2], 76);
+
+    let error = add_op_return(&original, &[0xa5; 256]).unwrap_err();
+    assert_eq!(error, EditError::OpReturnDataTooLong { len: 256, max: 255 });
+}
+
+/// A nonzero OP_RETURN value is allowed but warned as unrecoverable.
+#[test]
+fn op_return_nonzero_value_warns() {
+    let original = unsigned_psbt_with_sig();
+    let outcome = add_op_return_with_value(&original, b"x", Amount::from_sat(1_000)).unwrap();
+    assert_eq!(
+        outcome.psbt.unsigned_tx.output[2].value,
+        Amount::from_sat(1_000)
+    );
+    assert_eq!(
+        outcome.report.warnings,
+        vec![EditWarning::NonzeroOpReturnValue]
+    );
+}
+
+/// Finalized PSBTs are refused as editing targets; misaligned maps too.
+#[test]
+fn shape_validation() {
+    let finalized = parse_hex(crate::fixtures::BIP174_INPUT2_NESTED_HEX).unwrap();
+    let error = set_value(&finalized, 0, Amount::from_sat(1)).unwrap_err();
+    assert_eq!(error, EditError::FinalizedPsbt);
+
+    let mut misaligned = unsigned_psbt_with_sig();
+    misaligned.inputs.push(psbt::Input::default());
+    assert_eq!(
+        set_value(&misaligned, 0, Amount::from_sat(1)).unwrap_err(),
+        EditError::MisalignedMaps
+    );
+}
+
+/// Out-of-range indices are typed errors, never panics.
+#[test]
+fn index_errors() {
+    let original = unsigned_psbt_with_sig();
+    assert_eq!(
+        set_value(&original, 9, Amount::from_sat(1)).unwrap_err(),
+        EditError::OutputIndex {
+            index: 9,
+            output_count: 2,
+        }
+    );
+    assert_eq!(
+        set_sequence(&original, 9, Sequence::ENABLE_RBF_NO_LOCKTIME).unwrap_err(),
+        EditError::InputIndex {
+            index: 9,
+            input_count: 1,
+        }
+    );
+    assert_eq!(
+        set_redeem_script(&original, 9, ScriptBuf::new()).unwrap_err(),
+        EditError::InputIndex {
+            index: 9,
+            input_count: 1,
+        }
+    );
+}
+
+/// Every edit on a random PSBT keeps the shape legal and the maps
+/// aligned, and preservation of untouched scopes holds (pinned in the
+/// metadata module too).
+#[rstest]
+fn randomized_edits_stay_aligned(random_seed: u64) {
+    use crate::metadata::{preserved_on_untouched, snapshot};
+
+    let mut rng = rng_from(random_seed);
+    let original = random_psbt(&mut rng);
+    let data = random_bytes(&mut rng, 81);
+
+    let outcome = add_op_return(&original, &data).unwrap();
+    assert_eq!(
+        outcome.psbt.unsigned_tx.input.len(),
+        outcome.psbt.inputs.len()
+    );
+    assert_eq!(
+        outcome.psbt.unsigned_tx.output.len(),
+        outcome.psbt.outputs.len()
+    );
+    // Unknown/proprietary fields: all input scopes and the untouched
+    // outputs survive.
+    let before = snapshot(&original);
+    let after = snapshot(&outcome.psbt);
+    let untouched_outputs: Vec<usize> = (0..original.outputs.len()).collect();
+    assert!(preserved_on_untouched(
+        &before,
+        &after,
+        &[0],
+        &untouched_outputs
+    ));
+
+    let outcome = set_locktime(&outcome.psbt, LockTime::from_consensus(500)).unwrap();
+    let after = snapshot(&outcome.psbt);
+    let all_inputs: Vec<usize> = (0..original.inputs.len()).collect();
+    let all_outputs: Vec<usize> = (0..original.outputs.len() + 1).collect();
+    assert!(preserved_on_untouched(
+        &before,
+        &after,
+        &all_inputs,
+        &all_outputs
+    ));
+}
+
+/// Height-based locktimes and consensus-based locktimes both route.
+#[test]
+fn locktime_forms() {
+    let original = unsigned_psbt_with_sig();
+    let height = bitcoin::absolute::Height::from_consensus(750_000).unwrap();
+    let outcome = set_locktime(&original, LockTime::from(height)).unwrap();
+    assert_eq!(outcome.psbt.unsigned_tx.lock_time, LockTime::from(height));
+}

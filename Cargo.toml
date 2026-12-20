@@ -6,6 +6,7 @@ members = [
     "anvil-script",
     "anvil-core",
     "anvil-keys",
+    "anvil-psbt",
     "anvil-cli",
 ]
 
@@ -17,7 +18,7 @@ license = "MIT"
 [workspace.dependencies]
 # Engine: consensus serialization, Script, Amount, BIP32, PSBT types.
 # 0.32 is the stable release track; 0.33 is beta (breaking Xpriv changes).
-bitcoin = { version = "0.32.102", features = ["serde"] }
+bitcoin = { version = "0.32", features = ["serde"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 strum = { version = "0.28", features = ["derive"] }
@@ -31,13 +32,10 @@ anvil-chain = { path = "anvil-chain" }
 anvil-script = { path = "anvil-script" }
 anvil-core = { path = "anvil-core" }
 anvil-keys = { path = "anvil-keys" }
+anvil-psbt = { path = "anvil-psbt" }
 
 [profile.dev]
 panic = "abort"
 
 [profile.release]
 panic = "abort"
-
-# Test profile must unwind so #[should_panic] and assertion failures behave.
-[profile.test]
-panic = "unwind"

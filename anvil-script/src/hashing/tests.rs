@@ -1,12 +1,11 @@
 //! Tests for the script hashing wrappers.
 
+use crate::test_util::{random_bytes, random_range, random_seed, rng_from};
+use crate::{pubkey_hash, script_hash, witness_script_hash};
 use bitcoin::ScriptBuf;
 use bitcoin::hashes::Hash;
 use bitcoin::hashes::hash160;
 use rstest::rstest;
-
-use crate::test_util::{random_bytes, random_range, random_seed, rng_from};
-use crate::{pubkey_hash, script_hash, witness_script_hash};
 
 /// Fixed external vector: ripemd160(sha256("bitcoin-anvil")), computed
 /// independently with OpenSSL and pinned here.

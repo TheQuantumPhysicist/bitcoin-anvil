@@ -1,16 +1,15 @@
 //! Shared test scaffolding: fresh-entropy seed fixture and random script
 //! generators for the randomized test variants.
 
+use crate::scriptnum::{self, MAX_SUPPORTED_WIDTH};
 use bitcoin::ScriptBuf;
 use bitcoin::opcodes::Opcode;
 use bitcoin::opcodes::all::{OP_PUSHDATA1, OP_PUSHDATA2, OP_PUSHDATA4};
 use bitcoin::script::PushBytes;
-use rstest::fixture;
-
-use crate::scriptnum::{self, MAX_SUPPORTED_WIDTH};
 use randomness::distributions::uniform::SampleRange;
 use randomness::distributions::{Distribution, StandardUniform};
 use randomness::{Rng, make_true_rng, test_rng};
+use rstest::fixture;
 
 /// Fresh-entropy seed drawn each run; feed it to `rng_from` for a
 /// reproducible ChaCha stream.

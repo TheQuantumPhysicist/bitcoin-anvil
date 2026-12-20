@@ -129,7 +129,8 @@ fn truncated_and_malformed_keys_give_structured_errors() {
             .collect();
         match inspect(&candidate, ChainProfile::Mainnet) {
             Ok(info) => assert_eq!(info.profile, ChainProfile::Mainnet),
-            Err(ExtendedKeyError::Parse { .. }) | Err(ExtendedKeyError::InvalidLength { .. }) => {}
+            Err(ExtendedKeyError::Parse { source: _ })
+            | Err(ExtendedKeyError::InvalidLength { length: _ }) => {}
             Err(e) => panic!("unexpected error class {e} for {candidate:?}"),
         }
     }

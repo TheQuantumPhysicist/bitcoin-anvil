@@ -4,10 +4,9 @@
 //!   (src/script/scriptnum_tests.cpp and CScriptNum::serialize /
 //!   set_vch in src/script/script.h).
 
-use rstest::rstest;
-
 use super::{DEFAULT_MAX_WIDTH, MAX_SUPPORTED_WIDTH, ScriptNumError, decode, encode};
 use crate::test_util::{random_range, random_seed, random_u8, rng_from};
+use rstest::rstest;
 
 /// Core's serialize vectors: value to minimal bytes.
 #[rstest]

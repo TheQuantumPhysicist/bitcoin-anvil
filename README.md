@@ -7,7 +7,7 @@
 ## Status
 
 - Phase 1 (offline transaction engine) implemented: `randomness`, `anvil-chain`, `anvil-script`, `anvil-core`, `anvil-keys`, `anvil-cli` (binary `anvil`); 404+ tests green via `./do_checks.sh`.
-- Not yet: PSBT (Phase 2), GUI (Phase 3), node RPC (Phase 4), signing (Phase 5). See `TRACKS.md` and `docs/KNOWN_LIMITATIONS.md`.
+- Not yet: PSBT (Phase 2), GUI (Phase 3), node RPC (Phase 4), signing (Phase 5). See the track plan (`TRACKS` file at the root) and `docs/KNOWN_LIMITATIONS.md`.
 
 ## Principles (spec `.claude/bitcoin-anvil.md` section 2)
 

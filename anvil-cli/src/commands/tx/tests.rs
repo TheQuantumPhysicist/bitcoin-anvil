@@ -423,7 +423,9 @@ fn profile_names_parse_case_insensitively() {
         },
         crate::cli::Command::Script(_)
         | crate::cli::Command::Address(_)
-        | crate::cli::Command::Key(_) => panic!("wrong command"),
+        | crate::cli::Command::Key(_)
+        | crate::cli::Command::Psbt(_)
+        | crate::cli::Command::Sighash(_) => panic!("wrong command"),
     }
 }
 

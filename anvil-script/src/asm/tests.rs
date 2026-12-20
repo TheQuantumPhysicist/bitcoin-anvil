@@ -1,12 +1,11 @@
 //! Tests for script assembly.
 
-use bitcoin::hex::DisplayHex;
-use rstest::rstest;
-
 use crate::asm::MAX_SCRIPT_BYTES;
 use crate::opcode::PushFormError;
 use crate::test_util::{random_asm_script, random_range, random_seed, rng_from};
 use crate::{AsmError, AsmMode, assemble, disassemble, reassemble, to_asm_string};
+use bitcoin::hex::DisplayHex;
+use rstest::rstest;
 
 /// Push-boundary vectors (spec section 20): data of 0, 1, 75, 76, 80, 81,
 /// 255, 256 bytes, with the exact minimal prefix pinned per case.
@@ -218,7 +217,7 @@ fn explicit_push_capacity(#[case] opcode: &str, #[case] len: usize, #[case] max:
     let AsmError::PushForm(PushFormError::DataTooLong {
         len: got_len,
         max: got_max,
-        ..
+        form: _,
     }) = assemble(&token, AsmMode::Minimal).unwrap_err()
     else {
         panic!("expected PushForm::DataTooLong for {opcode}");

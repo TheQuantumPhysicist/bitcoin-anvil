@@ -35,6 +35,7 @@ dependencies = [
  "anvil-chain",
  "anvil-core",
  "anvil-keys",
+ "anvil-psbt",
  "anvil-script",
  "anyhow",
  "bitcoin",
@@ -67,6 +68,23 @@ name = "anvil-keys"
 version = "0.1.0"
 dependencies = [
  "anvil-chain",
+ "anvil-script",
+ "bitcoin",
+ "randomness",
+ "rstest",
+ "serde",
+ "serde_json",
+ "strum",
+ "thiserror",
+]
+
+[[package]]
+name = "anvil-psbt"
+version = "0.1.0"
+dependencies = [
+ "anvil-chain",
+ "anvil-core",
+ "anvil-keys",
  "anvil-script",
  "bitcoin",
  "randomness",

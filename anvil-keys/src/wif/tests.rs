@@ -137,7 +137,7 @@ fn truncated_and_corrupted_wifs_give_structured_errors(#[from(random_seed)] seed
                 encode(&decoded.secret, decoded.compressed, ChainProfile::Mainnet),
                 candidate
             ),
-            Err(WifError::Parse { .. }) | Err(WifError::InvalidLength { .. }) => {}
+            Err(WifError::Parse { source: _ }) | Err(WifError::InvalidLength { length: _ }) => {}
             Err(e) => panic!("unexpected error class {e} for {candidate:?}"),
         }
     }

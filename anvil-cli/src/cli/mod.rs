@@ -7,6 +7,7 @@
 //! usage errors.
 
 use anvil_chain::ChainProfile;
+use anvil_core::SighashMode;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use strum::IntoEnumIterator;
 
@@ -36,6 +37,227 @@ pub enum Command {
     Address(AddressCommand),
     /// Inspect keys and extended keys; secret bytes are never printed.
     Key(KeyCommand),
+    /// Inspect, combine, finalize, extract, and edit PSBTs (BIP 174).
+    Psbt(PsbtCommand),
+    /// Explain what a signature commits to and verify one signature.
+    Sighash(SighashCommand),
+}
+
+/// `anvil psbt ...`
+#[derive(Debug, Args)]
+pub struct PsbtCommand {
+    #[command(subcommand)]
+    pub subcommand: PsbtSubcommand,
+}
+
+/// PSBT subcommands.
+#[derive(Debug, Subcommand)]
+pub enum PsbtSubcommand {
+    /// Full-field inspection with the per-input missing-information report.
+    Inspect(PsbtInspectArgs),
+    /// Merge PSBTs per BIP 174; conflicting data is refused, never picked.
+    Combine(PsbtCombineArgs),
+    /// Finalize supported input types into a finalized PSBT.
+    Finalize(PsbtFinalizeArgs),
+    /// Extract the finalized transaction hex.
+    Extract(PsbtExtractArgs),
+    /// Apply one explicit edit operation; nothing reorders implicitly.
+    Edit(PsbtEditArgs),
+}
+
+/// Input encoding of a PSBT argument.
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum PsbtEncoding {
+    /// Try hex, then base64; a string valid as both is read as hex.
+    Auto,
+    /// Force base64 (the BIP 174 interchange encoding).
+    Base64,
+    /// Force hex (the byte-level view).
+    Hex,
+}
+
+/// Arguments of `anvil psbt inspect`.
+#[derive(Debug, Args)]
+pub struct PsbtInspectArgs {
+    /// PSBT base64 or hex, or `-` to read standard input.
+    pub psbt: String,
+    /// Chain profile used to render addresses; the profile is never guessed
+    /// from the PSBT (it carries no network data).
+    #[arg(long, value_parser = parse_profile)]
+    pub profile: ChainProfile,
+    /// Input encoding; the default auto-detects base64 vs hex.
+    #[arg(long, value_enum, default_value_t = PsbtEncoding::Auto)]
+    pub encoding: PsbtEncoding,
+    /// Output format.
+    #[arg(long, value_enum, default_value_t = Format::Human)]
+    pub format: Format,
+}
+
+/// Arguments of `anvil psbt combine`.
+#[derive(Debug, Args)]
+pub struct PsbtCombineArgs {
+    /// First PSBT (base64 or hex), or `-` to read standard input.
+    pub psbt_a: String,
+    /// Second PSBT (base64 or hex).
+    pub psbt_b: String,
+    /// Further PSBTs to fold into the merge, in order.
+    pub more: Vec<String>,
+    /// Input encoding; the default auto-detects base64 vs hex.
+    #[arg(long, value_enum, default_value_t = PsbtEncoding::Auto)]
+    pub encoding: PsbtEncoding,
+}
+
+/// Arguments of `anvil psbt finalize`.
+#[derive(Debug, Args)]
+pub struct PsbtFinalizeArgs {
+    /// PSBT base64 or hex, or `-` to read standard input.
+    pub psbt: String,
+    /// Input encoding; the default auto-detects base64 vs hex.
+    #[arg(long, value_enum, default_value_t = PsbtEncoding::Auto)]
+    pub encoding: PsbtEncoding,
+}
+
+/// Arguments of `anvil psbt extract`.
+#[derive(Debug, Args)]
+pub struct PsbtExtractArgs {
+    /// PSBT base64 or hex, or `-` to read standard input.
+    pub psbt: String,
+    /// Input encoding; the default auto-detects base64 vs hex.
+    #[arg(long, value_enum, default_value_t = PsbtEncoding::Auto)]
+    pub encoding: PsbtEncoding,
+}
+
+/// Arguments of `anvil psbt edit`: one operation over one PSBT.
+#[derive(Debug, Args)]
+pub struct PsbtEditArgs {
+    #[command(subcommand)]
+    pub op: PsbtEditOp,
+}
+
+/// The PSBT an edit operates on; flattened into every edit operation so
+/// `--psbt` is accepted next to each operation's own arguments.
+#[derive(Debug, Args)]
+pub struct PsbtSource {
+    /// PSBT to edit (base64 or hex), or `-` to read standard input.
+    #[arg(long)]
+    pub psbt: String,
+    /// Input encoding; the default auto-detects base64 vs hex.
+    #[arg(long, value_enum, default_value_t = PsbtEncoding::Auto)]
+    pub encoding: PsbtEncoding,
+}
+
+/// PSBT edit operations, each wired to one anvil-psbt edit function.
+#[derive(Debug, Subcommand)]
+pub enum PsbtEditOp {
+    /// Append an input spending the given previous outpoint. The new input's
+    /// scriptSig stays empty: a PSBT's unsigned transaction carries no
+    /// scriptSigs, so `psbt edit` has no scriptSig argument.
+    AddInput {
+        #[command(flatten)]
+        psbt_source: PsbtSource,
+        /// Previous outpoint txid (display order).
+        txid: String,
+        /// Previous output index.
+        vout: u32,
+        /// Sequence value.
+        sequence: u32,
+    },
+    /// Append an output paying an address or a raw scriptPubKey hex.
+    AddOutput {
+        #[command(flatten)]
+        psbt_source: PsbtSource,
+        /// Chain profile the address must be valid on (spec section 20: a
+        /// wrong-network address is rejected, never silently accepted).
+        #[arg(long, value_parser = parse_profile)]
+        profile: ChainProfile,
+        /// Bitcoin address or scriptPubKey hex (addresses are tried first).
+        address_or_script: String,
+        /// Value in integer satoshis.
+        value_sats: u64,
+    },
+    /// Set the value of the output at the given index.
+    SetValue {
+        #[command(flatten)]
+        psbt_source: PsbtSource,
+        /// Output index to change.
+        index: usize,
+        /// New value in integer satoshis.
+        value_sats: u64,
+    },
+    /// Set the sequence of the input at the given index.
+    SetSequence {
+        #[command(flatten)]
+        psbt_source: PsbtSource,
+        /// Input index to change.
+        index: usize,
+        /// New sequence value.
+        sequence: u32,
+    },
+    /// Set the locktime (raw consensus value: block height below
+    /// 500000000, otherwise timestamp).
+    SetLocktime {
+        #[command(flatten)]
+        psbt_source: PsbtSource,
+        /// Locktime in consensus form.
+        locktime: u32,
+    },
+    /// Append an OP_RETURN output carrying the data. The value defaults to
+    /// zero: an OP_RETURN output is unspendable, so a nonzero value is
+    /// unrecoverable (the edit reports a warning, it does not refuse).
+    AddOpReturn {
+        #[command(flatten)]
+        psbt_source: PsbtSource,
+        /// Data bytes to push after OP_RETURN, hex.
+        data_hex: String,
+        /// Value in satoshis; UNRECOVERABLE on an unspendable output.
+        /// Defaults to zero.
+        #[arg(long)]
+        value: Option<u64>,
+    },
+}
+
+/// `anvil sighash ...`
+#[derive(Debug, Args)]
+pub struct SighashCommand {
+    #[command(subcommand)]
+    pub subcommand: SighashSubcommand,
+}
+
+/// Sighash subcommands.
+#[derive(Debug, Subcommand)]
+pub enum SighashSubcommand {
+    /// Explain what a signature over one input commits to, and optionally
+    /// verify one signature against the recomputed digest.
+    Explain(SighashExplainArgs),
+}
+
+/// Arguments of `anvil sighash explain`.
+#[derive(Debug, Args)]
+pub struct SighashExplainArgs {
+    /// Raw transaction hex, or `-` to read standard input.
+    pub tx: String,
+    /// Input index to explain.
+    #[arg(long)]
+    pub input: usize,
+    /// Sighash type name (DEFAULT, ALL, NONE, SINGLE, ALL|ANYONECANPAY,
+    /// NONE|ANYONECANPAY, SINGLE|ANYONECANPAY).
+    #[arg(long = "sighash-type", value_name = "NAME", value_parser = parse_sighash_type)]
+    pub sighash_type: SighashMode,
+    /// The output an input spends as TXID:VOUT:SATS:SCRIPT-HEX (repeatable).
+    /// The digest commits to the value AND the scriptPubKey, so the script is
+    /// part of the spec; a bare amount cannot produce a digest.
+    #[arg(long = "prevout", value_name = "TXID:VOUT:SATS:SCRIPT")]
+    pub prevout: Vec<String>,
+    /// Verify this signature against the recomputed digest: strict DER with
+    /// a sighash suffix for legacy/segwit v0, BIP 340 for taproot.
+    #[arg(long, requires = "pubkey")]
+    pub sig: Option<String>,
+    /// Public key to verify under, hex (33/65 bytes ECDSA, 32 bytes x-only).
+    #[arg(long, requires = "sig")]
+    pub pubkey: Option<String>,
+    /// Output format.
+    #[arg(long, value_enum, default_value_t = Format::Human)]
+    pub format: Format,
 }
 
 /// `anvil tx ...`
@@ -426,6 +648,34 @@ fn parse_profile(name: &str) -> Result<ChainProfile, String> {
             names.join(", ")
         )
     })
+}
+
+/// Parses a sighash type name case-insensitively ("ALL", "all",
+/// "ALL|ANYONECANPAY", "all_anyone_can_pay") into SighashMode.
+///
+/// Hand-written because the boundary type lives in anvil-core, whose
+/// `SighashMode` does not derive `EnumString`; the names are that enum's
+/// variant spellings. A name added upstream without a row here fails the
+/// parse loudly, it never maps to a wrong mode.
+fn parse_sighash_type(name: &str) -> Result<SighashMode, String> {
+    let normalized: String = name
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    match normalized.as_str() {
+        "default" => Ok(SighashMode::Default),
+        "all" => Ok(SighashMode::All),
+        "none" => Ok(SighashMode::None),
+        "single" => Ok(SighashMode::Single),
+        "allanyonecanpay" => Ok(SighashMode::AllAnyoneCanPay),
+        "noneanyonecanpay" => Ok(SighashMode::NoneAnyoneCanPay),
+        "singleanyonecanpay" => Ok(SighashMode::SingleAnyoneCanPay),
+        _ => Err(format!(
+            "unknown sighash type {name:?}; valid names: DEFAULT, ALL, NONE, SINGLE, \
+             ALL|ANYONECANPAY, NONE|ANYONECANPAY, SINGLE|ANYONECANPAY"
+        )),
+    }
 }
 
 #[cfg(test)]

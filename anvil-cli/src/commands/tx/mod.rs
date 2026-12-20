@@ -10,9 +10,7 @@ use crate::error::CliError;
 use crate::output::{self, Output};
 use crate::reports::{DecodeEnvelope, FeeReport, ValidityEnvelope};
 use bitcoin::hex::FromHex;
-use bitcoin::{Amount, OutPoint, Transaction};
-use std::collections::HashMap;
-use std::str::FromStr as _;
+use bitcoin::{Amount, Transaction};
 
 /// Runs one `anvil tx ...` invocation.
 pub fn run(command: TxCommand) -> Result<Output, CliError> {
@@ -80,12 +78,11 @@ pub fn validate(args: TxValidateArgs) -> Result<Output, CliError> {
     let fee = if args.prevout.is_empty() {
         None
     } else {
-        let values = prevout_values(&args.prevout)?;
         match Vec::from_hex(&hex_input)
             .map_err(CliError::data)
             .and_then(|raw| anvil_core::parse_tx(&raw).map_err(CliError::data))
         {
-            Ok(tx) => Some(fee_from_values(&tx, &values)?),
+            Ok(tx) => Some(fee_report(&tx, &args.prevout)?),
             Err(_) => None,
         }
     };
@@ -126,7 +123,7 @@ fn parse_is_error(parse: &anvil_core::ParseStatus) -> bool {
 /// Exhaustive structural-layer failure check, same rule as `parse_is_error`.
 fn structure_is_error(structure: &anvil_core::StructuralStatus) -> bool {
     match structure {
-        anvil_core::StructuralStatus::Error { .. } => true,
+        anvil_core::StructuralStatus::Error { reason: _ } => true,
         anvil_core::StructuralStatus::Ok | anvil_core::StructuralStatus::NotReached => false,
     }
 }
@@ -151,94 +148,17 @@ pub fn diff(args: TxDiffArgs) -> Result<Output, CliError> {
     Ok(Output::stdout_only(stdout))
 }
 
-/// Parses a txid string (display order) as a data-level check.
-fn parse_txid(txid: &str) -> Result<bitcoin::Txid, CliError> {
-    bitcoin::Txid::from_str(txid).map_err(CliError::data)
-}
-
-/// One `--prevout TXID:VOUT:SATS` value: the amount of the output spent by
-/// input (txid, vout). Malformed specs are data failures (exit code 3).
-fn parse_prevout(spec: &str) -> Result<(OutPoint, Amount), CliError> {
-    let mut fields = spec.split(':');
-    let (Some(txid), Some(vout), Some(sats), None) =
-        (fields.next(), fields.next(), fields.next(), fields.next())
-    else {
-        return Err(CliError::msg(format!(
-            "malformed --prevout {spec:?}: expected TXID:VOUT:SATS"
-        )));
-    };
-    let txid = parse_txid(txid)?;
-    let vout: u32 = vout.parse().map_err(|_| {
-        CliError::msg(format!(
-            "malformed --prevout {spec:?}: vout {vout:?} is not a u32"
-        ))
-    })?;
-    let sats: u64 = sats.parse().map_err(|_| {
-        CliError::msg(format!(
-            "malformed --prevout {spec:?}: sats {sats:?} is not a u64"
-        ))
-    })?;
-    if sats > Amount::MAX_MONEY.to_sat() {
-        return Err(CliError::msg(format!(
-            "malformed --prevout {spec:?}: {sats} sat exceeds the consensus cap of {} sat",
-            Amount::MAX_MONEY.to_sat()
-        )));
-    }
-    Ok((OutPoint::new(txid, vout), Amount::from_sat(sats)))
-}
-
-/// Outpoint values from the `--prevout` specs. Conflicting values for one
-/// outpoint are a data error: the fee must not depend on which spec won.
-fn prevout_values(specs: &[String]) -> Result<HashMap<OutPoint, Amount>, CliError> {
-    let mut values = HashMap::new();
-    for spec in specs {
-        let (outpoint, amount) = parse_prevout(spec)?;
-        match values.insert(outpoint, amount) {
-            // Same value twice is harmless (idempotent); conflicting values
-            // would make the fee depend on which spec won.
-            Some(existing) if existing != amount => {
-                return Err(CliError::msg(format!(
-                    "conflicting --prevout values for {outpoint}: {existing} and {amount} sat"
-                )));
-            }
-            _ => {}
-        }
-    }
-    Ok(values)
-}
-
 /// The fee view for one parsed transaction over the `--prevout` specs: exact
 /// fee plus floor rate when the specs cover every input, unknown-with-missing
-/// count otherwise. Built on anvil-core's fee module; nothing is fabricated.
+/// count otherwise. Built on the shared fee seam; nothing is fabricated.
 fn fee_report(tx: &Transaction, specs: &[String]) -> Result<FeeReport, CliError> {
-    fee_from_values(tx, &prevout_values(specs)?)
-}
-
-/// The fee view over already-validated outpoint values.
-fn fee_from_values(
-    tx: &Transaction,
-    values: &HashMap<OutPoint, Amount>,
-) -> Result<FeeReport, CliError> {
+    let values = super::prevout_values(specs)?;
     let prevouts: Vec<Option<Amount>> = tx
         .input
         .iter()
         .map(|input| values.get(&input.previous_output).copied())
         .collect();
-    let estimate = anvil_core::fee(tx, &prevouts).map_err(CliError::data)?;
-    Ok(match estimate {
-        anvil_core::FeeEstimate::Exact(fee) => {
-            // A parsed transaction always has positive vsize, so an exact fee
-            // always carries a rate; `fee_rate`'s `None` guards callers that
-            // bypass the parse.
-            let rate = anvil_core::fee_rate(&estimate, tx.vsize())
-                .expect("parsed transaction has positive vsize, so an exact fee always has a rate");
-            FeeReport::Exact {
-                fee_sats: fee.to_sat(),
-                sat_per_vbyte_floor: rate.sat_per_vbyte_floor(),
-            }
-        }
-        anvil_core::FeeEstimate::Unknown { missing_count } => FeeReport::Unknown { missing_count },
-    })
+    super::fee_view(tx, &prevouts)
 }
 
 #[cfg(test)]

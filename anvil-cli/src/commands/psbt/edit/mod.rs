@@ -1,0 +1,134 @@
+//! `anvil psbt edit`: one explicit edit operation per invocation, wired 1:1
+//! to the anvil-psbt edit functions.
+//!
+//! - The output PSBT is always re-serialized from the library outcome;
+//!   nothing here mutates PSBT fields directly.
+//! - Every operation validates the PSBT shape and refuses finalized PSBTs
+//!   before touching anything (library contract); the invalidation report
+//!   (which signature metadata the edit invalidated, and why) and any edit
+//!   warning (a nonzero OP_RETURN value) go to stderr as JSON when non-empty,
+//!   the same channel `tx edit` uses.
+//! - Input and output maps ride along untouched: a PSBT's UTXO data (the
+//!   amounts the fee seam reads) is preserved by construction.
+
+use crate::cli::{PsbtEditArgs, PsbtEditOp, PsbtSource};
+use crate::commands::psbt::parse_psbt_text;
+use crate::commands::{checked_amount, read_input, script_pubkey_from_address_or_script};
+use crate::error::CliError;
+use crate::output::{self, Output};
+use bitcoin::absolute::LockTime;
+use bitcoin::hex::FromHex;
+use bitcoin::psbt;
+use bitcoin::{OutPoint, ScriptBuf, Sequence, TxIn, TxOut, Witness};
+
+/// Runs one `anvil psbt edit <op> --psbt <BASE64|HEX|->` invocation: edited
+/// PSBT base64 on stdout, the invalidation/warning report as JSON on stderr
+/// when non-empty.
+pub fn run(args: PsbtEditArgs) -> Result<Output, CliError> {
+    run_op(&args.op)
+}
+
+/// Dispatches one edit operation; every variant is destructured completely so
+/// a new field or operation forces a decision here.
+fn run_op(op: &PsbtEditOp) -> Result<Output, CliError> {
+    match op {
+        PsbtEditOp::AddInput {
+            psbt_source,
+            txid,
+            vout,
+            sequence,
+        } => run_with(psbt_source, |psbt| {
+            let previous_txid = crate::commands::parse_txid(txid)?;
+            // The unsigned transaction of a PSBT carries no scriptSigs; the
+            // input map (UTXO data, derivations) starts empty.
+            let input = TxIn {
+                previous_output: OutPoint::new(previous_txid, *vout),
+                script_sig: ScriptBuf::new(),
+                sequence: Sequence::from_consensus(*sequence),
+                witness: Witness::new(),
+            };
+            anvil_psbt::add_input(psbt, input, psbt::Input::default()).map_err(CliError::data)
+        }),
+        PsbtEditOp::AddOutput {
+            psbt_source,
+            profile,
+            address_or_script,
+            value_sats,
+        } => run_with(psbt_source, |psbt| {
+            let value = checked_amount(*value_sats)?;
+            let script_pubkey = script_pubkey_from_address_or_script(address_or_script, *profile)?;
+            anvil_psbt::add_output(
+                psbt,
+                TxOut {
+                    value,
+                    script_pubkey,
+                },
+                psbt::Output::default(),
+            )
+            .map_err(CliError::data)
+        }),
+        PsbtEditOp::SetValue {
+            psbt_source,
+            index,
+            value_sats,
+        } => run_with(psbt_source, |psbt| {
+            let value = checked_amount(*value_sats)?;
+            anvil_psbt::set_value(psbt, *index, value).map_err(CliError::data)
+        }),
+        PsbtEditOp::SetSequence {
+            psbt_source,
+            index,
+            sequence,
+        } => run_with(psbt_source, |psbt| {
+            anvil_psbt::set_sequence(psbt, *index, Sequence::from_consensus(*sequence))
+                .map_err(CliError::data)
+        }),
+        PsbtEditOp::SetLocktime {
+            psbt_source,
+            locktime,
+        } => run_with(psbt_source, |psbt| {
+            anvil_psbt::set_locktime(psbt, LockTime::from_consensus(*locktime))
+                .map_err(CliError::data)
+        }),
+        PsbtEditOp::AddOpReturn {
+            psbt_source,
+            data_hex,
+            value,
+        } => run_with(psbt_source, |psbt| {
+            let data = Vec::from_hex(data_hex).map_err(CliError::data)?;
+            let value = match value {
+                // Zero is the default: a nonzero value on an unspendable
+                // output is unrecoverable (spec section 9).
+                Some(value_sats) => checked_amount(*value_sats)?,
+                None => bitcoin::Amount::ZERO,
+            };
+            anvil_psbt::add_op_return_with_value(psbt, &data, value).map_err(CliError::data)
+        }),
+    }
+}
+
+/// Loads the PSBT named by `psbt_source` (base64/hex or `-` for standard
+/// input), applies one edit closure, and prints the outcome: edited PSBT
+/// base64 on stdout, the non-empty invalidation/warning report as JSON on
+/// stderr.
+fn run_with(
+    psbt_source: &PsbtSource,
+    edit: impl Fn(&psbt::Psbt) -> Result<anvil_psbt::PsbtEditOutcome, CliError>,
+) -> Result<Output, CliError> {
+    let text = read_input(&psbt_source.psbt)?;
+    let psbt = parse_psbt_text(&text, psbt_source.encoding)?;
+    let outcome = edit(&psbt)?;
+    let stderr = if outcome.report.invalidated.is_empty() && outcome.report.warnings.is_empty() {
+        String::new()
+    } else {
+        output::json(&outcome.report)?
+    };
+    Ok(Output::with_verdict(
+        format!("{}\n", anvil_psbt::to_base64(&outcome.psbt)),
+        stderr,
+        output::EXIT_OK,
+    ))
+}
+
+#[cfg(test)]
+mod tests;

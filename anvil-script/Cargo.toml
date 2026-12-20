@@ -11,3 +11,6 @@ thiserror = { workspace = true }
 [dev-dependencies]
 randomness = { workspace = true }
 rstest = { workspace = true }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(samlinter)'] }

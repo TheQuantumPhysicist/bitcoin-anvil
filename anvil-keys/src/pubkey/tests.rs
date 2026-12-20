@@ -181,8 +181,14 @@ fn same_key_across_all_five_profiles() {
             let decoded = decode_address(&address, profile).unwrap();
             assert_eq!(decoded.address_kind(), kind);
             let hrp = profile.params().bech32_hrp;
-            if matches!(kind, AddressKind::P2wpkh | AddressKind::P2tr) {
-                assert!(address.starts_with(hrp));
+            match kind {
+                AddressKind::P2wpkh | AddressKind::P2tr => {
+                    assert!(address.starts_with(hrp));
+                }
+                AddressKind::P2pkh
+                | AddressKind::P2sh
+                | AddressKind::P2wsh
+                | AddressKind::UnknownWitness => {}
             }
         }
     }

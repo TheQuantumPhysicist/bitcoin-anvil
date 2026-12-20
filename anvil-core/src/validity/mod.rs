@@ -10,15 +10,14 @@
 //!   material IS, never whether it verifies (Phase 1 does not execute
 //!   scripts).
 
+use crate::decode::{DecodeError, parse_tx};
+use crate::structure::{StructureError, structure};
 use anvil_script::disassemble;
 use bitcoin::Transaction;
 use bitcoin::hex::FromHex;
 use serde::Serialize;
 use strum::EnumIter;
 use thiserror::Error;
-
-use crate::decode::{DecodeError, parse_tx};
-use crate::structure::{StructureError, structure};
 
 /// Layered evaluation, per layer: checked, failed with a reason, or not
 /// reached because an earlier layer failed.
@@ -184,7 +183,7 @@ fn parse_class(decode_error: DecodeError) -> ParseErrorClass {
         DecodeError::Truncated => ParseErrorClass::Truncated,
         DecodeError::ExcessiveCount => ParseErrorClass::ExcessiveCount,
         DecodeError::NonMinimalVarInt => ParseErrorClass::NonMinimalVarInt,
-        DecodeError::Malformed { .. } => ParseErrorClass::Malformed,
+        DecodeError::Malformed { detail: _ } => ParseErrorClass::Malformed,
     }
 }
 
@@ -224,10 +223,9 @@ fn signature_status(txin: &bitcoin::TxIn) -> SignatureStatus {
     let script_has_pushes = disassemble(txin.script_sig.as_script())
         .iter()
         .any(|item| match item.payload {
-            anvil_script::ItemPayload::Push { .. } => true,
-            anvil_script::ItemPayload::Opcode(_) | anvil_script::ItemPayload::Truncated { .. } => {
-                false
-            }
+            anvil_script::ItemPayload::Push { opcode: _, data: _ } => true,
+            anvil_script::ItemPayload::Opcode(_)
+            | anvil_script::ItemPayload::Truncated { opcode: _ } => false,
         });
     let witness_present = !txin.witness.is_empty();
     match (script_has_pushes, witness_present) {

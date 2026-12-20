@@ -6,13 +6,12 @@ use super::{CountKind, StructureError, structure};
 use crate::fixtures::COINBIN_MAINNET_UNSIGNED_HEX;
 use crate::test_util::{random_seed, random_transaction, rng_from, segwit_small_tx};
 use bitcoin::consensus::{deserialize, serialize};
+use bitcoin::hex::FromHex;
 use rstest::rstest;
 
 fn decode(hex_str: &str) -> bitcoin::Transaction {
     deserialize::<bitcoin::Transaction>(&Vec::from_hex(hex_str).unwrap()).unwrap()
 }
-
-use bitcoin::hex::FromHex;
 
 /// Legacy Coinbin vector: every offset hand-checked against the hex string.
 ///

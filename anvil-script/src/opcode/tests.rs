@@ -1,9 +1,8 @@
 //! Tests for the Core opcode-name table and push-form helpers.
 
-use rstest::rstest;
-
 use super::{NAMES, display_name, parse_name, push_pushdata, pushdata_form};
 use crate::opcode::{DIRECT_PUSH_MAX, PUSHDATA1_MAX, PUSHDATA2_MAX};
+use rstest::rstest;
 
 /// Canonical rows must parse back to their byte; aliases parse too, and
 /// the display always shows the canonical (first-row) name. The 0x4f and

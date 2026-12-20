@@ -1,6 +1,6 @@
 #!/bin/bash
 
-# Quality gate for the bitcoin-anvil workspace: fmt, clippy, tests, advisories.
+# Quality gate for the bitcoin-anvil workspace: fmt, clippy, samlinter, tests, advisories.
 # Mirrors the nexus-trader gate; fails loudly naming the failed gate.
 set -euo pipefail
 
@@ -17,6 +17,13 @@ echo "fmt: OK"
 
 "$CARGO_BIN" clippy --all --all-targets -- -D warnings
 echo "clippy: OK"
+
+# samlinter is the project's method linter (direct_rng, rest_pattern, item_order,
+# item_spacing, matches_macro, module_shape, patch_version, forbidden words, ...),
+# configured in samlinter.toml at the workspace root; installed via `cargo install samlinter`.
+# Run directly: a failure trips the ERR trap like every other gate.
+"${SAMLINTER:-samlinter}"
+echo "samlinter: OK"
 
 "$CARGO_BIN" nextest run --all
 echo "tests: OK"

@@ -1,5 +1,8 @@
 //! Tests for structured disassembly and Core asm display.
 
+use crate::disasm::{DisasmError, ItemPayload, ScriptItem, disassemble, reassemble, to_asm_string};
+use crate::test_util::{random_script, random_seed, rng_from};
+use crate::{AsmMode, assemble};
 use bitcoin::ScriptBuf;
 use bitcoin::blockdata::script::ScriptHash;
 use bitcoin::hashes::Hash;
@@ -11,10 +14,6 @@ use bitcoin::opcodes::all::{
 use bitcoin::script::PushBytes;
 use bitcoin::{PubkeyHash, WPubkeyHash, WScriptHash};
 use rstest::rstest;
-
-use crate::disasm::{DisasmError, ItemPayload, ScriptItem, disassemble, reassemble, to_asm_string};
-use crate::test_util::{random_script, random_seed, rng_from};
-use crate::{AsmMode, assemble};
 
 /// The well-known hash160 of the secp256k1 generator point (compressed).
 const GENERATOR_HASH160: &str = "751e76e8199196d454941c45d1b3a323f1433bd6";

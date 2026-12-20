@@ -1,0 +1,23 @@
+[package]
+name = "anvil-psbt"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+anvil-chain = { workspace = true }
+anvil-core = { workspace = true }
+anvil-keys = { workspace = true }
+anvil-script = { workspace = true }
+bitcoin = { workspace = true }
+serde = { workspace = true }
+strum = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+randomness = { workspace = true }
+rstest = { workspace = true }
+serde_json = { workspace = true }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(samlinter)'] }

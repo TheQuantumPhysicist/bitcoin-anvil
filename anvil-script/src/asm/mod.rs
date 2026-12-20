@@ -21,13 +21,12 @@
 //!   remaining ambiguity is a 10-digit pure-digit token (a decimal push
 //!   or 5 bytes of hex data), which this crate parses as a decimal.
 
+use crate::opcode::{PushFormError, parse_name, push_pushdata, pushdata_form};
+use crate::scriptnum::{self, MAX_SUPPORTED_WIDTH, ScriptNumError};
 use bitcoin::ScriptBuf;
 use bitcoin::hex::FromHex;
 use bitcoin::script::PushBytes;
 use thiserror::Error;
-
-use crate::opcode::{PushFormError, parse_name, push_pushdata, pushdata_form};
-use crate::scriptnum::{self, MAX_SUPPORTED_WIDTH, ScriptNumError};
 
 /// Assembled scripts above this byte length are rejected.
 ///

@@ -6,9 +6,8 @@
 //! - `Opcode` is a struct, not an enum, so strum's `EnumIter` cannot apply;
 //!   a const table is the sanctioned alternative.
 
-use std::borrow::Cow;
-
 use bitcoin::opcodes::all::{OP_PUSHDATA1, OP_PUSHDATA2, OP_PUSHDATA4};
+use std::borrow::Cow;
 use thiserror::Error;
 
 /// Canonical Bitcoin Core names, ordered by opcode byte so the first match

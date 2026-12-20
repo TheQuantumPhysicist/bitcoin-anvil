@@ -1,0 +1,272 @@
+//! Tests for `anvil psbt edit` via direct calls on parsed argument structs.
+//! Fixture PSBTs are the BIP 174 vectors (same bytes as anvil-psbt's
+//! fixtures.rs; provenance there).
+
+use super::*;
+use crate::cli::{PsbtEditArgs, PsbtEditOp, PsbtEncoding, PsbtSource};
+use crate::error::CliError;
+use crate::output::EXIT_OK;
+use crate::test_util::{random_below, random_seed, rng_from};
+use bitcoin::hex::DisplayHex as _;
+use rstest::rstest;
+use serde_json::Value;
+
+/// BIP 174 "Input 1" UTXO stage: unsigned tx (1 input, 2 outputs), the spent
+/// output in the non-witness UTXO, no signature metadata yet.
+const BIP174_UTXO_STAGE_BASE64: &str = "cHNidP8BAHUCAAAAASaBcTce3/KF6Tet7qSze3gADAVmy7OtZGQXE8pCFxv2AAAAAAD+////AtPf9QUAAAAAGXapFNDFmQPFusKGh2DpD9UhpGZap2UgiKwA4fUFAAAAABepFDVF5uM7gyxHBQ8k0+65PJwDlIvHh7MuEwAAAQD9pQEBAAAAAAECiaPHHqtNIOA3G7ukzGmPopXJRjr6Ljl/hTPMti+VZ+UBAAAAFxYAFL4Y0VKpsBIDna89p95PUzSe7LmF/////4b4qkOnHf8USIk6UwpyN+9rRgi7st0tAXHmOuxqSJC0AQAAABcWABT+Pp7xp0XpdNkCxDVZQ6vLNL1TU/////8CAMLrCwAAAAAZdqkUhc/xCX/Z4Ai7NK9wnGIZeziXikiIrHL++E4sAAAAF6kUM5cluiHv1irHU6m80GfWx6ajnQWHAkcwRAIgJxK+IuAnDzlPVoMR3HyppolwuAJf3TskAinwf4pfOiQCIAGLONfc0xTnNMkna9b7QPZzMlvEuqFEyADS8vAtsnZcASED0uFWdJQbrUqZY3LLh+GFbTZSYG2YVi/jnF6efkE/IQUCSDBFAiEA0SuFLYXc2WHS9fSrZgZU327tzHlMDDPOXMMJ/7X85Y0CIGczio4OFyXBl/saiK9Z9R5E5CVbIBZ8hoQDHAXR8lkqASECI7cr7vCWXRC+B3jv7NYfysb3mk6haTkzgHNEZPhPKrMAAAAAAAAA";
+
+/// BIP 174 "Input 2" P2SH-P2WSH 2-of-2 multisig carrying a partial signature,
+/// so signature-dependent edits have something to invalidate.
+const BIP174_MULTISIG_HEX: &str = "70736274ff0100550200000001279a2323a5dfb51fc45f220fa58b0fc13e1e3342792a85d7e36cd6333b5cbc390000000000ffffffff01a05aea0b000000001976a914ffe9c0061097cc3b636f2cb0460fa4fc427d2b4588ac0000000000010120955eea0b0000000017a9146345200f68d189e1adc0df1c4d16ea8f14c0dbeb87220203b1341ccba7683b6af4f1238cd6e97e7167d569fac47f1e48d47541844355bd4646304302200424b58effaaa694e1559ea5c93bbfd4a89064224055cdf070b6771469442d07021f5c8eb0fea6516d60b8acb33ad64ede60e8785bfb3aa94b99bdf86151db9a9a010104220020771fd18ad459666dd49f3d564e3dbc42f4c84774e360ada16816a8ed488d5681010547522103b1341ccba7683b6af4f1238cd6e97e7167d569fac47f1e48d47541844355bd462103de55d1e1dac805e3f8a58c1fbf9b94c02f3dbaafe127fefca4995f26f82083bd52ae220603b1341ccba7683b6af4f1238cd6e97e7167d569fac47f1e48d47541844355bd4610b4a6ba67000000800000008004000080220603de55d1e1dac805e3f8a58c1fbf9b94c02f3dbaafe127fefca4995f26f82083bd10b4a6ba670000008000000080050000800000";
+
+/// BIP 174 invalid vector 1: raw transaction bytes, not a PSBT.
+const BIP174_INVALID_MAGIC_HEX: &str = "0200000001268171371edff285e937adeea4b37b78000c0566cbb3ad64641713ca42171bf6000000006a473044022070b2245123e6bf474d60c5b50c043d4c691a5d2435f09a34a7662a9dc251790a022001329ca9dacf280bdf30740ec0390422422c81cb45839457aeb76fc12edd95b3012102657d118d3357b8e0f4c2cd46db7b39f6d9c38d9a70abcb9b2de5dc8dbfe4ce31feffffff02d3dff505000000001976a914d0c59903c5bac2868760e90fd521a4665aa7652088ac00e1f5050000000017a9143545e6e33b832c47050f24d3eeb93c9c03948bc787b32e1300";
+
+fn source(psbt: &str) -> PsbtSource {
+    PsbtSource {
+        psbt: psbt.to_owned(),
+        encoding: PsbtEncoding::Auto,
+    }
+}
+
+fn edit_args(op: PsbtEditOp) -> PsbtEditArgs {
+    PsbtEditArgs { op }
+}
+
+fn outpoint_of_fixture_psbt() -> bitcoin::OutPoint {
+    anvil_psbt::parse_base64(BIP174_UTXO_STAGE_BASE64)
+        .expect("fixture parses")
+        .unsigned_tx
+        .input[0]
+        .previous_output
+}
+
+#[test]
+fn set_value_edits_the_output_and_reports_invalidation() {
+    let output = run(edit_args(PsbtEditOp::SetValue {
+        psbt_source: source(BIP174_MULTISIG_HEX),
+        index: 0,
+        value_sats: 12345,
+    }))
+    .expect("set-value applies");
+    assert_eq!(output.exit_code, EXIT_OK);
+    let edited = anvil_psbt::parse_base64(output.stdout.trim()).expect("output is base64 PSBT");
+    assert_eq!(edited.unsigned_tx.output[0].value.to_sat(), 12345);
+    // The input carries a partial signature: the edit invalidated it, named
+    // with index and metadata, on stderr.
+    let report: Value = serde_json::from_str(&output.stderr).expect("stderr is valid JSON");
+    assert_eq!(report["invalidated"][0]["index"], 0);
+    assert_eq!(report["invalidated"][0]["metadata"], "PartialSigs");
+}
+
+#[test]
+fn set_value_preserves_the_utxo_data_the_fee_seam_reads() {
+    // The PSBT keeps its UTXO amounts internally: after an output edit the
+    // non-witness UTXO still describes the spent output, so `psbt inspect`
+    // of the edited PSBT still shows the exact fee.
+    let output = run(edit_args(PsbtEditOp::SetValue {
+        psbt_source: source(BIP174_UTXO_STAGE_BASE64),
+        index: 0,
+        value_sats: 42,
+    }))
+    .expect("set-value applies");
+    let report = crate::commands::psbt::inspect(crate::cli::PsbtInspectArgs {
+        psbt: output.stdout.trim().to_owned(),
+        profile: anvil_chain::ChainProfile::Mainnet,
+        encoding: PsbtEncoding::Auto,
+        format: crate::cli::Format::Json,
+    })
+    .expect("edited PSBT inspects");
+    let parsed: Value = serde_json::from_str(&report.stdout).expect("stdout is valid JSON");
+    assert_eq!(parsed["outputs"][0]["value_sat"], 42);
+    assert_eq!(
+        parsed["fee"]["exact"]["fee_sats"],
+        200000000 - 42 - 100000000
+    );
+}
+
+#[test]
+fn add_input_appends_an_empty_map_and_never_reorders() {
+    let outpoint = outpoint_of_fixture_psbt();
+    let output = run(edit_args(PsbtEditOp::AddInput {
+        psbt_source: source(BIP174_UTXO_STAGE_BASE64),
+        txid: outpoint.txid.to_string(),
+        vout: 1,
+        sequence: 0xffffffff,
+    }))
+    .expect("add-input applies");
+    assert!(
+        output.stderr.is_empty(),
+        "no signature metadata to invalidate"
+    );
+    let edited = anvil_psbt::parse_base64(output.stdout.trim()).expect("output is base64 PSBT");
+    assert_eq!(edited.unsigned_tx.input.len(), 2);
+    assert_eq!(edited.unsigned_tx.input[0].previous_output, outpoint);
+    assert_eq!(edited.inputs[1], bitcoin::psbt::Input::default());
+    // The untouched input's map (its non-witness UTXO) is preserved.
+    assert!(edited.inputs[0].non_witness_utxo.is_some());
+}
+
+#[test]
+fn add_output_checks_addresses_against_the_profile() {
+    // A mainnet address on mainnet: accepted, the output map grows with it.
+    let output = run(edit_args(PsbtEditOp::AddOutput {
+        psbt_source: source(BIP174_UTXO_STAGE_BASE64),
+        profile: anvil_chain::ChainProfile::Mainnet,
+        address_or_script: "1BvBMSEYstWetqTFn5Au4m4GFg7xJaNVN2".to_owned(),
+        value_sats: 1000,
+    }))
+    .expect("mainnet address on mainnet is accepted");
+    let edited = anvil_psbt::parse_base64(output.stdout.trim()).expect("output is base64 PSBT");
+    assert_eq!(edited.unsigned_tx.output.len(), 3);
+    assert!(edited.outputs[2].bip32_derivation.is_empty());
+}
+
+#[test]
+fn add_output_rejects_a_wrong_network_address() {
+    // A testnet address against --profile mainnet: data error naming both
+    // profiles (spec section 20).
+    let error = run(edit_args(PsbtEditOp::AddOutput {
+        psbt_source: source(BIP174_UTXO_STAGE_BASE64),
+        profile: anvil_chain::ChainProfile::Mainnet,
+        address_or_script: "tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx".to_owned(),
+        value_sats: 1000,
+    }))
+    .expect_err("a testnet address never passes on mainnet");
+    assert!(matches!(error, CliError::Data(_)), "exit code 3: {error}");
+}
+
+#[test]
+fn malformed_psbt_input_is_structured_data_error() {
+    let error = run(edit_args(PsbtEditOp::SetLocktime {
+        psbt_source: source(BIP174_INVALID_MAGIC_HEX),
+        locktime: 0,
+    }))
+    .expect_err("a non-PSBT is a data error");
+    assert!(matches!(error, CliError::Data(_)), "exit code 3: {error}");
+}
+
+#[test]
+fn set_sequence_and_set_locktime_apply() {
+    let output = run(edit_args(PsbtEditOp::SetSequence {
+        psbt_source: source(BIP174_UTXO_STAGE_BASE64),
+        index: 0,
+        sequence: 5,
+    }))
+    .expect("set-sequence applies");
+    let edited = anvil_psbt::parse_base64(output.stdout.trim()).expect("output is base64 PSBT");
+    assert_eq!(
+        edited.unsigned_tx.input[0].sequence,
+        bitcoin::Sequence::from_consensus(5)
+    );
+
+    let output = run(edit_args(PsbtEditOp::SetLocktime {
+        psbt_source: source(BIP174_UTXO_STAGE_BASE64),
+        locktime: 700_000,
+    }))
+    .expect("set-locktime applies");
+    let edited = anvil_psbt::parse_base64(output.stdout.trim()).expect("output is base64 PSBT");
+    assert_eq!(
+        edited.unsigned_tx.lock_time,
+        bitcoin::absolute::LockTime::from_consensus(700_000)
+    );
+}
+
+#[test]
+fn index_out_of_range_is_data_error() {
+    let error = run(edit_args(PsbtEditOp::SetValue {
+        psbt_source: source(BIP174_UTXO_STAGE_BASE64),
+        index: 9,
+        value_sats: 1,
+    }))
+    .expect_err("output index 9 of 2 outputs is rejected");
+    assert!(matches!(error, CliError::Data(_)), "exit code 3: {error}");
+}
+
+/// The spec section 24 acceptance case: an 81-byte OP_RETURN payload becomes
+/// an 84-byte script (OP_RETURN + OP_PUSHDATA1 + length + data) in the
+/// unsigned transaction of the edited PSBT.
+#[test]
+fn op_return_81_bytes_become_an_84_byte_script() {
+    let data = "aa".repeat(81);
+    let output = run(edit_args(PsbtEditOp::AddOpReturn {
+        psbt_source: source(BIP174_UTXO_STAGE_BASE64),
+        data_hex: data,
+        value: None,
+    }))
+    .expect("add-op-return applies");
+    assert!(output.stderr.is_empty(), "zero value raises no warning");
+    let edited = anvil_psbt::parse_base64(output.stdout.trim()).expect("output is base64 PSBT");
+    let script = &edited
+        .unsigned_tx
+        .output
+        .last()
+        .expect("an output was appended")
+        .script_pubkey;
+    assert_eq!(script.len(), 84);
+    assert_eq!(script.as_bytes()[0], 0x6a, "OP_RETURN");
+    assert_eq!(script.as_bytes()[1], 0x4c, "OP_PUSHDATA1 for 81 bytes");
+    assert_eq!(script.as_bytes()[2], 81);
+}
+
+#[test]
+fn op_return_nonzero_value_warns_on_stderr() {
+    let output = run(edit_args(PsbtEditOp::AddOpReturn {
+        psbt_source: source(BIP174_UTXO_STAGE_BASE64),
+        data_hex: "deadbeef".to_owned(),
+        value: Some(1000),
+    }))
+    .expect("add-op-return applies");
+    let report: Value = serde_json::from_str(&output.stderr).expect("stderr is valid JSON");
+    assert_eq!(report["warnings"][0], "NonzeroOpReturnValue");
+    // The value still landed on the output: reported, never refused.
+    let edited = anvil_psbt::parse_base64(output.stdout.trim()).expect("output is base64 PSBT");
+    assert_eq!(edited.unsigned_tx.output[2].value.to_sat(), 1000);
+}
+
+#[test]
+fn op_return_over_the_push_limit_is_data_error() {
+    let error = run(edit_args(PsbtEditOp::AddOpReturn {
+        psbt_source: source(BIP174_UTXO_STAGE_BASE64),
+        data_hex: "aa".repeat(256),
+        value: None,
+    }))
+    .expect_err("256 bytes exceed the single-push limit");
+    assert!(matches!(error, CliError::Data(_)), "exit code 3: {error}");
+}
+
+#[test]
+fn bad_data_hex_is_data_error() {
+    let error = run(edit_args(PsbtEditOp::AddOpReturn {
+        psbt_source: source(BIP174_UTXO_STAGE_BASE64),
+        data_hex: "not-hex".to_owned(),
+        value: None,
+    }))
+    .expect_err("malformed data hex is a data error");
+    assert!(matches!(error, CliError::Data(_)), "exit code 3: {error}");
+}
+
+/// Randomized payload sizes: the script is always OP_RETURN + minimal push
+/// (direct push up to 75 bytes, OP_PUSHDATA1 above), and the edited PSBT's
+/// unsigned transaction still parses (spec section 20: malformed never
+/// silently produced).
+#[rstest]
+#[trace]
+fn op_return_script_size_follows_the_minimal_push_rule(random_seed: u64) {
+    let mut rng = rng_from(random_seed);
+    for _ in 0..16 {
+        let len = random_below(&mut rng, 256);
+        let data: Vec<u8> = (0..len).map(|_| 0xbb).collect();
+        let output = run(edit_args(PsbtEditOp::AddOpReturn {
+            psbt_source: source(BIP174_UTXO_STAGE_BASE64),
+            data_hex: data.to_lower_hex_string(),
+            value: None,
+        }))
+        .expect("add-op-return applies");
+        let edited = anvil_psbt::parse_base64(output.stdout.trim()).expect("output is base64 PSBT");
+        let script = &edited.unsigned_tx.output[2].script_pubkey;
+        let expected = if len <= 75 { len + 2 } else { len + 3 };
+        assert_eq!(script.len(), expected, "payload of {len} bytes");
+        assert_eq!(script.as_bytes()[0], 0x6a);
+    }
+}

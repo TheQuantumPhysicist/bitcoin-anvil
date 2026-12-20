@@ -8,6 +8,7 @@
 //!   lives in `validity`.
 //! - Money fields serialize as integer satoshis (see `serde_sats`).
 
+use crate::serde_sats::amount_as_sat;
 use anvil_script::{ItemPayload, disassemble, to_asm_string};
 use bitcoin::absolute::LockTime;
 use bitcoin::blockdata::transaction::Version;
@@ -16,8 +17,6 @@ use bitcoin::hex::{DisplayHex, FromHex};
 use bitcoin::{Script, ScriptBuf, Transaction, Txid, Wtxid};
 use serde::Serialize;
 use thiserror::Error;
-
-use crate::serde_sats::amount_as_sat;
 
 /// Decode failures, structured by class. Never a bare string.
 #[derive(Debug, Error)]
@@ -155,9 +154,10 @@ pub fn parse_tx(raw: &[u8]) -> Result<Transaction, DecodeError> {
             // engine routes end-of-data through its io abstraction.
             DecodeError::Truncated
         }
-        bitcoin::consensus::encode::Error::OversizedVectorAllocation { .. } => {
-            DecodeError::ExcessiveCount
-        }
+        bitcoin::consensus::encode::Error::OversizedVectorAllocation {
+            requested: _,
+            max: _,
+        } => DecodeError::ExcessiveCount,
         bitcoin::consensus::encode::Error::NonMinimalVarInt
         | bitcoin::consensus::encode::Error::OversizedVarInt => DecodeError::NonMinimalVarInt,
         bitcoin::consensus::encode::Error::ParseFailed(detail) => DecodeError::Malformed { detail },
@@ -220,7 +220,8 @@ fn script_hex(script: &ScriptBuf) -> String {
 
 /// Best-effort classification, checked so that no earlier class can swallow a
 /// later one: OP_RETURN first, then the fixed programs, then bare multisig.
-fn classify(script: &Script) -> ScriptClass {
+/// Shared seam: anvil-psbt reuses it to classify PSBT UTXO scripts.
+pub fn classify(script: &Script) -> ScriptClass {
     if script.is_op_return() {
         ScriptClass::OpReturn
     } else if script.is_p2pkh() {
@@ -251,21 +252,21 @@ fn is_multisig(script: &Script) -> bool {
     // decide here whether it can open, close, or carry a bare multisig.
     let m_op = match items.first().map(|item| item.payload) {
         Some(ItemPayload::Opcode(op)) => op,
-        Some(ItemPayload::Push { .. }) | Some(ItemPayload::Truncated { .. }) | None => {
-            return false;
-        }
+        Some(ItemPayload::Push { opcode: _, data: _ })
+        | Some(ItemPayload::Truncated { opcode: _ })
+        | None => return false,
     };
     let n_op = match items.get(items.len() - 2).map(|item| item.payload) {
         Some(ItemPayload::Opcode(op)) => op,
-        Some(ItemPayload::Push { .. }) | Some(ItemPayload::Truncated { .. }) | None => {
-            return false;
-        }
+        Some(ItemPayload::Push { opcode: _, data: _ })
+        | Some(ItemPayload::Truncated { opcode: _ })
+        | None => return false,
     };
     let last_op = match items.last().map(|item| item.payload) {
         Some(ItemPayload::Opcode(op)) => op,
-        Some(ItemPayload::Push { .. }) | Some(ItemPayload::Truncated { .. }) | None => {
-            return false;
-        }
+        Some(ItemPayload::Push { opcode: _, data: _ })
+        | Some(ItemPayload::Truncated { opcode: _ })
+        | None => return false,
     };
     if last_op.to_u8() != bitcoin::opcodes::all::OP_CHECKMULTISIG.to_u8() {
         return false;
@@ -281,8 +282,8 @@ fn is_multisig(script: &Script) -> bool {
     let middle_pushes_only = items[1..items.len() - 2]
         .iter()
         .all(|item| match item.payload {
-            ItemPayload::Push { .. } => true,
-            ItemPayload::Opcode(_) | ItemPayload::Truncated { .. } => false,
+            ItemPayload::Push { opcode: _, data: _ } => true,
+            ItemPayload::Opcode(_) | ItemPayload::Truncated { opcode: _ } => false,
         });
     m <= n && key_count_ok && middle_pushes_only
 }

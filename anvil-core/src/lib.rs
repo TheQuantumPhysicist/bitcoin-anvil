@@ -16,6 +16,7 @@ mod edit;
 mod fee;
 mod raw;
 mod serde_sats;
+mod sighash;
 mod structure;
 mod validity;
 
@@ -23,7 +24,8 @@ pub use compare::{
     InputChanged, InputListDiff, OutputChanged, OutputListDiff, TransactionDiff, diff,
 };
 pub use decode::{
-    DecodeError, DecodeReport, InputReport, OutputReport, ScriptClass, decode, decode_hex, parse_tx,
+    DecodeError, DecodeReport, InputReport, OutputReport, ScriptClass, classify, decode,
+    decode_hex, parse_tx,
 };
 pub use edit::{
     EditError, EditOutcome, EditReport, EditedField, InvalidatedInput, InvalidationReason,
@@ -32,6 +34,11 @@ pub use edit::{
 };
 pub use fee::{DustCheck, FeeError, FeeEstimate, FeeRate, fee, fee_rate, standardness_dust};
 pub use raw::{Cursor, RawError, VarInt, VarIntForm, write_varint, write_varint_form};
+pub use sighash::{
+    ChangedCoverage, CommitmentChange, FieldCoverage, InvalidReason, NotVerifiableReason,
+    SighashAlgorithm, SighashCoverage, SighashError, SighashExplanation, SighashMode,
+    SignatureValidity, diff_coverage, explain, verify,
+};
 pub use structure::{
     ByteField, InputStructure, MarkerFlag, OutputStructure, StructureError, StructureReport,
     WitnessItemStructure, WitnessStackStructure, structure,

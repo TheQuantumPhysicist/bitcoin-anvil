@@ -20,18 +20,34 @@ pub mod rngs {
 }
 
 /// OS-entropy-seeded ChaCha20 stream for cryptographic use (keys, nonces, blinding).
+#[cfg_attr(
+    samlinter,
+    expect(
+        direct_rng,
+        reason = "the sanctioned RNG construction site: this crate is the seam"
+    )
+)]
 #[must_use]
 pub fn make_true_rng() -> impl CryptoRng {
     rand::make_rng::<rand::rngs::StdRng>()
 }
 
 /// Thread-local fast generator for non-cryptographic use (shuffling, sampling, jitter).
+/// No direct_rng exemption: ThreadRng::default() is not classified as direct RNG
+/// construction by the linter, and its seed still comes from OS entropy.
 #[must_use]
 pub fn make_pseudo_rng() -> impl Rng {
     rand::rngs::ThreadRng::default()
 }
 
 /// Deterministic ChaCha20 stream from a fixed seed; reproducible tests only.
+#[cfg_attr(
+    samlinter,
+    expect(
+        direct_rng,
+        reason = "seeded construction is this crate's own business; consumers pass rng"
+    )
+)]
 #[must_use]
 pub fn test_rng(seed: u64) -> impl Rng {
     rand::rngs::StdRng::seed_from_u64(seed)

@@ -5,17 +5,16 @@
 //! - Everything shown mirrors a field of the corresponding report struct; the
 //!   JSON output of the same command remains the machine-readable form.
 
+use crate::reports::{
+    AddressEncoded, AssembleReport, DisassembleReport, FeeReport, KeyInspectReport,
+    ScriptInspectReport, SighashExplainReport,
+};
 use anvil_chain::ChainProfile;
 use anvil_core::{
     DecodeReport, SignatureEvidence, SignatureStatus, SignatureUnknownReason, StructureReport,
     TransactionDiff, ValidityReport, VarInt,
 };
 use bitcoin::hex::DisplayHex;
-
-use crate::reports::{
-    AddressEncoded, AssembleReport, DisassembleReport, FeeReport, KeyInspectReport,
-    ScriptInspectReport,
-};
 
 /// Renders a decode report; the profile is context labeling (decode is
 /// profile-independent), the structure view is appended when present, and the
@@ -488,4 +487,345 @@ fn secret_note(has_secret_material: bool) -> String {
 /// instead of an empty column.
 fn hex_field(hex: &str) -> &str {
     if hex.is_empty() { "(empty)" } else { hex }
+}
+
+/// Renders a full-field PSBT inspection: global map, every input and output
+/// field, the per-input missing-for-signing/finalization report, and the fee
+/// view over the PSBT's own UTXO values. One fact per line; money only as
+/// integer satoshis.
+pub fn psbt_inspect(report: &anvil_psbt::InspectReport, fee: &FeeReport) -> String {
+    let mut out = String::new();
+    out.push_str(&format!(
+        "psbt: txid {} version {} locktime {} psbt-version {}\n",
+        report.global.txid,
+        report.global.version,
+        report.global.locktime,
+        report.global.psbt_version
+    ));
+    if !report.global.xpubs.is_empty() {
+        out.push_str(&format!("xpubs: {}\n", report.global.xpubs.len()));
+        for xpub in &report.global.xpubs {
+            out.push_str(&format!(
+                "  xpub: {} fingerprint {} path {}\n",
+                xpub.xpub, xpub.fingerprint, xpub.derivation_path
+            ));
+        }
+    }
+    raw_fields_section(&mut out, "unknown", &report.global.unknown);
+    raw_fields_section(&mut out, "proprietary", &report.global.proprietary);
+    out.push_str(&format!("inputs: {}\n", report.inputs.len()));
+    for (index, input) in report.inputs.iter().enumerate() {
+        out.push_str(&format!(
+            "input {index}: type {}\n",
+            report.missing.inputs[index].input_type
+        ));
+        utxo_line(&mut out, "witness utxo", input.witness_utxo.as_ref());
+        if let Some(non_witness) = &input.non_witness_utxo {
+            out.push_str(&format!(
+                "  non-witness utxo: {}:{} value {} sat\n",
+                non_witness.txid, non_witness.vout, non_witness.spent_output.value_sat
+            ));
+            script_lines(
+                &mut out,
+                "    spent scriptPubKey",
+                &non_witness.spent_output.script,
+            );
+        }
+        script_line(&mut out, "  redeem script", input.redeem_script.as_ref());
+        script_line(&mut out, "  witness script", input.witness_script.as_ref());
+        if !input.bip32_derivation.is_empty() {
+            out.push_str(&format!(
+                "  bip32 derivations: {}\n",
+                input.bip32_derivation.len()
+            ));
+            for origin in &input.bip32_derivation {
+                out.push_str(&format!(
+                    "    pubkey {} fingerprint {} path {} p2pkh {}\n",
+                    origin.pubkey, origin.fingerprint, origin.derivation_path, origin.p2pkh_address
+                ));
+            }
+        }
+        out.push_str(&format!("  partial sigs: {}\n", input.partial_sigs.count));
+        for entry in &input.partial_sigs.entries {
+            out.push_str(&format!(
+                "    pubkey {} signature {}\n",
+                entry.pubkey, entry.signature_hex
+            ));
+        }
+        if let Some(sighash) = &input.sighash_type {
+            out.push_str(&format!(
+                "  sighash type: {} ({})\n",
+                sighash.standard_name.as_deref().unwrap_or("non-standard"),
+                sighash.raw
+            ));
+        }
+        if let Some(taproot) = &input.taproot {
+            taproot_input_lines(&mut out, "  ", taproot);
+        }
+        script_line(
+            &mut out,
+            "  final scriptSig",
+            input.final_script_sig.as_ref(),
+        );
+        if let Some(witness) = &input.final_script_witness {
+            out.push_str(&format!(
+                "  final scriptWitness: {} item(s)\n",
+                witness.items.len()
+            ));
+            for (item_index, item) in witness.items.iter().enumerate() {
+                out.push_str(&format!("    item {item_index}: {item}\n"));
+            }
+        }
+        raw_fields_section(&mut out, "  unknown", &input.unknown);
+        raw_fields_section(&mut out, "  proprietary", &input.proprietary);
+        let missing = &report.missing.inputs[index];
+        out.push_str(&format!(
+            "  missing for signing: {}\n",
+            missing_fields_label(&missing.missing_for_signing)
+        ));
+        out.push_str(&format!(
+            "  missing for finalization: {}\n",
+            missing_fields_label(&missing.missing_for_finalization)
+        ));
+    }
+    out.push_str(&format!("outputs: {}\n", report.outputs.len()));
+    for (index, output) in report.outputs.iter().enumerate() {
+        out.push_str(&format!("output {index}: value {} sat\n", output.value_sat));
+        script_lines(&mut out, "  scriptPubKey", &output.script_pubkey);
+        if let Some(address) = &output.address {
+            out.push_str(&format!("  address: {address}\n"));
+        }
+        script_line(&mut out, "  redeem script", output.redeem_script.as_ref());
+        script_line(&mut out, "  witness script", output.witness_script.as_ref());
+        if !output.bip32_derivation.is_empty() {
+            out.push_str(&format!(
+                "  bip32 derivations: {}\n",
+                output.bip32_derivation.len()
+            ));
+        }
+        if let Some(taproot) = &output.taproot {
+            taproot_output_lines(&mut out, "  ", taproot);
+        }
+        raw_fields_section(&mut out, "  unknown", &output.unknown);
+        raw_fields_section(&mut out, "  proprietary", &output.proprietary);
+    }
+    out.push_str(&fee_line(fee));
+    out
+}
+
+/// One UTXO line with its script detail below it.
+fn utxo_line(out: &mut String, label: &str, utxo: Option<&anvil_psbt::UtxoReport>) {
+    let Some(utxo) = utxo else { return };
+    out.push_str(&format!("  {label}: value {} sat\n", utxo.value_sat));
+    script_lines(out, "    script", &utxo.script);
+    if let Some(address) = &utxo.address {
+        out.push_str(&format!("    address: {address}\n"));
+    }
+}
+
+/// Script hex plus asm, indented under `label`.
+fn script_lines(out: &mut String, label: &str, script: &anvil_psbt::ScriptReport) {
+    out.push_str(&format!(
+        "{label} ({} bytes): {}\n",
+        script.hex.len() / 2,
+        script.hex
+    ));
+    out.push_str(&format!("{label} asm: {}\n", script.asm));
+}
+
+/// One script line, or nothing when the field is absent.
+fn script_line(out: &mut String, label: &str, script: Option<&anvil_psbt::ScriptReport>) {
+    let Some(script) = script else { return };
+    out.push_str(&format!(
+        "{label} ({} bytes): {}\n",
+        script.hex.len() / 2,
+        script.hex
+    ));
+    if !script.asm.is_empty() {
+        out.push_str(&format!("{label} asm: {}\n", script.asm));
+    }
+}
+
+/// One raw key/value field block (unknown or proprietary fields), or nothing
+/// when the list is empty.
+fn raw_fields_section(out: &mut String, label: &str, fields: &[anvil_psbt::RawField]) {
+    if fields.is_empty() {
+        return;
+    }
+    out.push_str(&format!("{label} fields: {}\n", fields.len()));
+    for field in fields {
+        out.push_str(&format!(
+            "  key type {} key {} value {}\n",
+            field.key_type, field.key_hex, field.value_hex
+        ));
+    }
+}
+
+/// Taproot input field lines; only meaningful fields are rendered.
+fn taproot_input_lines(out: &mut String, indent: &str, taproot: &anvil_psbt::TaprootInputReport) {
+    out.push_str(&format!(
+        "{indent}taproot: script sigs {} scripts {} key origins {}\n",
+        taproot.script_sig_count, taproot.script_count, taproot.key_origin_count
+    ));
+    if let Some(internal_key) = &taproot.internal_key {
+        out.push_str(&format!("{indent}  internal key: {internal_key}\n"));
+    }
+    if let Some(key_sig) = &taproot.key_sig {
+        out.push_str(&format!("{indent}  key sig: {key_sig}\n"));
+    }
+    if let Some(merkle_root) = &taproot.merkle_root {
+        out.push_str(&format!("{indent}  merkle root: {merkle_root}\n"));
+    }
+}
+
+/// Taproot output field lines.
+fn taproot_output_lines(out: &mut String, indent: &str, taproot: &anvil_psbt::TaprootOutputReport) {
+    out.push_str(&format!(
+        "{indent}taproot: tree {} key origins {}\n",
+        if taproot.has_tap_tree {
+            "present"
+        } else {
+            "none"
+        },
+        taproot.key_origin_count
+    ));
+    if let Some(internal_key) = &taproot.internal_key {
+        out.push_str(&format!("{indent}  internal key: {internal_key}\n"));
+    }
+}
+
+/// The missing-field list, or the named "none" so an empty requirement set
+/// is explicit rather than an empty column.
+fn missing_fields_label(fields: &[anvil_psbt::MissingField]) -> String {
+    if fields.is_empty() {
+        return String::from("none");
+    }
+    fields
+        .iter()
+        .map(|field| field.to_string())
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Renders a sighash explanation: the digest, its algorithm and decomposed
+/// type, the per-field commitment coverage, and the verification verdict when
+/// one was requested. Not-computed and not-verifiable render as explicit
+/// states; nothing is claimed that was not checked (spec sections 7 and 12).
+pub fn sighash_explain(report: &SighashExplainReport) -> String {
+    match report {
+        SighashExplainReport::Explained {
+            explanation,
+            verdict,
+        } => {
+            let mut out = String::new();
+            out.push_str(&format!("digest: {}\n", explanation.digest_hex));
+            out.push_str(&format!(
+                "algorithm: {}\n",
+                algorithm_label(explanation.algorithm)
+            ));
+            out.push_str(&format!(
+                "sighash type: {} (0x{:02x})\n",
+                explanation.sighash_type,
+                explanation.sighash_type.to_consensus_u32()
+            ));
+            out.push_str(&format!(
+                "commits to inputs: {}\n",
+                coverage_label(&explanation.coverage.inputs)
+            ));
+            out.push_str(&format!(
+                "commits to outputs: {}\n",
+                coverage_label(&explanation.coverage.outputs)
+            ));
+            out.push_str(&format!(
+                "commits to sequences: {}\n",
+                coverage_label(&explanation.coverage.sequences)
+            ));
+            out.push_str(&format!(
+                "commits to version: {}\n",
+                coverage_label(&explanation.coverage.version)
+            ));
+            out.push_str(&format!(
+                "commits to locktime: {}\n",
+                coverage_label(&explanation.coverage.locktime)
+            ));
+            if let Some(script_code) = &explanation.script_code_hex {
+                out.push_str(&format!(
+                    "script code ({} bytes): {script_code}\n",
+                    script_code.len() / 2
+                ));
+            }
+            if let Some(amount) = explanation.prevout_amount {
+                out.push_str(&format!("prevout amount: {} sat\n", amount.to_sat()));
+            }
+            if let Some(script) = &explanation.prevout_script_hex {
+                out.push_str(&format!(
+                    "prevout script ({} bytes): {script}\n",
+                    script.len() / 2
+                ));
+            }
+            if let Some(verdict) = verdict {
+                out.push_str(&format!("verdict: {}\n", verdict_label(*verdict)));
+            }
+            out
+        }
+        SighashExplainReport::TaprootNeedsPrevouts { input, missing } => {
+            let mut out = String::new();
+            out.push_str("digest: not computed\n");
+            out.push_str(&format!(
+                "reason: taproot input {input} commits to every prevout's amount and scriptPubKey; {missing} needed prevout(s) were not supplied\n"
+            ));
+            out.push_str(
+                "supply --prevout TXID:VOUT:SATS:SCRIPT for every input to compute the digest\n",
+            );
+            out
+        }
+    }
+}
+
+/// The algorithm as a lowercase label.
+fn algorithm_label(algorithm: anvil_core::SighashAlgorithm) -> String {
+    match algorithm {
+        anvil_core::SighashAlgorithm::Legacy => String::from("legacy"),
+        anvil_core::SighashAlgorithm::SegwitV0 => String::from("segwit v0"),
+        anvil_core::SighashAlgorithm::Taproot => String::from("taproot"),
+    }
+}
+
+/// One coverage fact: all positions, a half-open range, or none.
+fn coverage_label(coverage: &anvil_core::FieldCoverage) -> String {
+    match coverage {
+        anvil_core::FieldCoverage::All => String::from("all"),
+        anvil_core::FieldCoverage::Range { start, end } => format!("positions {start}..{end}"),
+        anvil_core::FieldCoverage::None => String::from("none"),
+    }
+}
+
+/// One verification verdict line. `Invalid` names the reason; `NotVerifiable`
+/// is an explicit not-checked state, never a failure claim.
+fn verdict_label(verdict: anvil_core::SignatureValidity) -> String {
+    match verdict {
+        anvil_core::SignatureValidity::Valid => String::from("valid"),
+        anvil_core::SignatureValidity::Invalid { reason } => match reason {
+            anvil_core::InvalidReason::EcdsaMismatch => {
+                String::from("invalid (ECDSA signature does not verify)")
+            }
+            anvil_core::InvalidReason::SchnorrMismatch => {
+                String::from("invalid (Schnorr signature does not verify)")
+            }
+            anvil_core::InvalidReason::SighashTypeMismatch {
+                signature_type,
+                requested,
+            } => format!(
+                "invalid (signature carries sighash type 0x{signature_type:x}, requested 0x{requested:x})"
+            ),
+        },
+        anvil_core::SignatureValidity::NotVerifiable { why } => match why {
+            anvil_core::NotVerifiableReason::SignatureEncoding => {
+                String::from("not verifiable (signature material is unparsable)")
+            }
+            anvil_core::NotVerifiableReason::PubkeyEncoding => {
+                String::from("not verifiable (public key is unparsable)")
+            }
+        },
+    }
 }

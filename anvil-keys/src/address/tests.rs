@@ -287,7 +287,10 @@ fn invalid_inputs_give_structured_errors(#[from(random_seed)] seed: u64) {
             .collect();
         match decode_address(&candidate, ChainProfile::Mainnet) {
             Ok(decoded) => assert_eq!(decoded.to_address().to_string(), candidate),
-            Err(AddressError::Parse { .. }) => {}
+            Err(AddressError::Parse {
+                input: _,
+                source: _,
+            }) => {}
             Err(e) => panic!("unexpected error class {e} for {candidate:?}"),
         }
     }

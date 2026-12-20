@@ -138,10 +138,28 @@ fn never_reorders_untouched_entries() {
         );
         // Ops touch at most the dummy entry with identity 1 (index 0);
         // remove/replace drop it, reorder moves it. Nothing else may move.
-        let touched_input_order =
-            matches!(op, Op::RemoveInput | Op::ReplaceInput | Op::ReorderInput);
-        let touched_output_order =
-            matches!(op, Op::RemoveOutput | Op::ReplaceOutput | Op::ReorderOutput);
+        let touched_input_order = match op {
+            Op::RemoveInput | Op::ReplaceInput | Op::ReorderInput => true,
+            Op::AddInput
+            | Op::AddOutput
+            | Op::RemoveOutput
+            | Op::ReplaceOutput
+            | Op::ReorderOutput
+            | Op::SetVersion
+            | Op::SetLocktime
+            | Op::SetSequence => false,
+        };
+        let touched_output_order = match op {
+            Op::RemoveOutput | Op::ReplaceOutput | Op::ReorderOutput => true,
+            Op::AddInput
+            | Op::RemoveInput
+            | Op::ReplaceInput
+            | Op::ReorderInput
+            | Op::AddOutput
+            | Op::SetVersion
+            | Op::SetLocktime
+            | Op::SetSequence => false,
+        };
         let input_excluded: &[u8] = if touched_input_order { &[1] } else { &[] };
         let output_excluded: &[u64] = if touched_output_order { &[1] } else { &[] };
         assert!(
@@ -153,31 +171,37 @@ fn never_reorders_untouched_entries() {
             "{op:?} broke output relative order"
         );
         // Lists the op does not touch at all must be exactly preserved.
-        if matches!(
-            op,
-            Op::AddOutput | Op::RemoveOutput | Op::ReplaceOutput | Op::ReorderOutput
-        ) {
-            assert_eq!(
-                input_order(edited),
-                input_order(&tx),
-                "{op:?} must not touch inputs"
-            );
-        }
-        if matches!(
-            op,
+        match op {
+            Op::AddOutput | Op::RemoveOutput | Op::ReplaceOutput | Op::ReorderOutput => {
+                assert_eq!(
+                    input_order(edited),
+                    input_order(&tx),
+                    "{op:?} must not touch inputs"
+                );
+            }
             Op::AddInput
-                | Op::RemoveInput
-                | Op::ReplaceInput
-                | Op::ReorderInput
-                | Op::SetVersion
-                | Op::SetLocktime
-                | Op::SetSequence
-        ) {
-            assert_eq!(
-                output_order(edited),
-                output_order(&tx),
-                "{op:?} must not touch outputs"
-            );
+            | Op::RemoveInput
+            | Op::ReplaceInput
+            | Op::ReorderInput
+            | Op::SetVersion
+            | Op::SetLocktime
+            | Op::SetSequence => {}
+        }
+        match op {
+            Op::AddInput
+            | Op::RemoveInput
+            | Op::ReplaceInput
+            | Op::ReorderInput
+            | Op::SetVersion
+            | Op::SetLocktime
+            | Op::SetSequence => {
+                assert_eq!(
+                    output_order(edited),
+                    output_order(&tx),
+                    "{op:?} must not touch outputs"
+                );
+            }
+            Op::AddOutput | Op::RemoveOutput | Op::ReplaceOutput | Op::ReorderOutput => {}
         }
     }
 }

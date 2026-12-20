@@ -70,6 +70,11 @@ pub enum InvalidationReason {
 }
 
 /// A transaction field an edit changed that signatures can commit to.
+///
+/// The last two variants are never produced by the transaction edit
+/// operations here: they name script-map data that only the PSBT layer
+/// (anvil-psbt) edits, kept in this enum so the invalidation vocabulary
+/// stays shared instead of duplicated per layer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub enum EditedField {
     /// Transaction version (committed by segwit v0 and taproot sighash).
@@ -78,6 +83,10 @@ pub enum EditedField {
     LockTime,
     /// An input's sequence (committed depending on sighash type).
     Sequence,
+    /// A P2SH redeem script whose validation the signatures go through.
+    RedeemScript,
+    /// A P2WSH witness script whose validation the signatures go through.
+    WitnessScript,
 }
 
 /// Edit operation failures: always an invalid operation, never invalid data.

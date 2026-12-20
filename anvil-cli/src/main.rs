@@ -16,14 +16,11 @@ mod error;
 mod human;
 mod output;
 mod reports;
-#[cfg(test)]
-mod test_util;
-
-use std::io::Write as _;
-use std::process::ExitCode;
 
 use clap::Parser as _;
 use error::CliError;
+use std::io::Write as _;
+use std::process::ExitCode;
 
 fn main() -> ExitCode {
     let parsed = cli::Cli::parse();
@@ -55,3 +52,6 @@ fn write_stdout(payload: &str) -> std::io::Result<()> {
     stdout.write_all(payload.as_bytes())?;
     stdout.flush()
 }
+
+#[cfg(test)]
+mod test_util;

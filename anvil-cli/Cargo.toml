@@ -12,6 +12,7 @@ path = "src/main.rs"
 anvil-chain = { workspace = true }
 anvil-core = { workspace = true }
 anvil-keys = { workspace = true }
+anvil-psbt = { workspace = true }
 anvil-script = { workspace = true }
 anyhow = { workspace = true }
 bitcoin = { workspace = true }
