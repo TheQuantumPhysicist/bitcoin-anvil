@@ -8,7 +8,10 @@
 //! - Supported input types: P2PKH, P2SH (multisig redeem scripts), P2WPKH,
 //!   P2WSH, P2SH-P2WPKH, P2SH-P2WSH, and taproot key-path spends. Taproot
 //!   script-path spends are reported as not finalizable (leaf selection is
-//!   the signer's choice; the report names it).
+//!   the signer's choice; the report names it). A P2SH redeem script or
+//!   P2WSH witness script that is not bare multisig has no finalization
+//!   path: it is refused as an unsupported script shape rather than
+//!   finalized into a consensus-invalid scriptSig or witness.
 //! - Nothing is guessed: an input missing signature material is reported
 //!   as blocked with the absent field named, and a PSBT with any blocked
 //!   input is not finalized.
@@ -74,9 +77,14 @@ pub enum BlockageReason {
     AmbiguousSignature,
     /// The input type has no finalization path in this crate.
     UnsupportedType,
-    /// A P2SH or P2WSH script that is not a recognized finalizable shape
-    /// (bare multisig).
+    /// A P2SH redeem script or P2WSH witness script that is not a
+    /// recognized finalizable shape (bare multisig). Finalizing it would
+    /// emit a consensus-invalid scriptSig or witness.
     UnsupportedScriptShape,
+    /// The input carries final fields but they do not cover what its
+    /// type spends through (a pure witness program without a witness, a
+    /// legacy input without a scriptSig).
+    IncompleteFinalFields,
 }
 
 /// One blocked input.
@@ -185,8 +193,12 @@ fn finalize_input(
     t: InputType,
 ) -> Result<(Option<ScriptBuf>, Option<Witness>), Vec<BlockageReason>> {
     // An already-finalized input (combine of a finalized PSBT) passes
-    // through untouched; re-running finalization on it is a no-op.
+    // through untouched when the final fields cover what its type spends
+    // through; re-running finalization on it is a no-op. A partial final
+    // surface (a witness program with only a scriptSig) is refused
+    // instead of extracting a witness-less transaction.
     if input.final_script_sig.is_some() || input.final_script_witness.is_some() {
+        final_surface_complete(input, t)?;
         return Ok((
             input.final_script_sig.clone(),
             input.final_script_witness.clone(),
@@ -217,17 +229,20 @@ fn finalize_input(
         }
         InputType::P2sh => {
             let redeem = redeem(input)?;
+            recognized_multisig_shape(&redeem)?;
             let script = legacy_script_sig(&redeem, input)?;
             Ok((Some(script), Some(Witness::default())))
         }
         InputType::P2wsh => {
             let witness_script = witness_script(input)?;
+            recognized_multisig_shape(&witness_script)?;
             let witness = segwit_witness(&witness_script, input)?;
             Ok((None, Some(witness)))
         }
         InputType::P2shP2wsh => {
             let redeem = redeem(input)?;
             let witness_script = witness_script(input)?;
+            recognized_multisig_shape(&witness_script)?;
             let script = Builder::new()
                 .push_slice(push_bytes(redeem.as_bytes()))
                 .into_script();
@@ -248,6 +263,42 @@ fn finalize_input(
             Err(vec![BlockageReason::UnsupportedType])
         }
     }
+}
+
+/// The final fields present must cover the input type's final surface:
+/// legacy spends finalize into a scriptSig, pure witness programs into a
+/// witness. A nested (P2SH-wrapped segwit) spend finalizes into both,
+/// but BIP 174's own finalization example records only the scriptSig
+/// (the witness may live only in the transaction), so either final field
+/// stands as a complete external finalization there. An Unknown type has
+/// no requirements to check.
+fn final_surface_complete(input: &psbt::Input, t: InputType) -> Result<(), Vec<BlockageReason>> {
+    let complete = match t {
+        InputType::P2pkh | InputType::P2sh => input.final_script_sig.is_some(),
+        InputType::P2wpkh
+        | InputType::P2wsh
+        | InputType::P2trKeyPath
+        | InputType::P2trScriptPath => input.final_script_witness.is_some(),
+        InputType::P2shP2wpkh | InputType::P2shP2wsh | InputType::Unknown => true,
+    };
+    if complete {
+        Ok(())
+    } else {
+        Err(vec![BlockageReason::IncompleteFinalFields])
+    }
+}
+
+/// A P2SH redeem script or P2WSH witness script finalizes only as bare
+/// multisig (the shared `classify` seam answers the same shape question
+/// as `anvil-core`'s multisig check). Anything else (a P2PKH-shaped
+/// redeem, a custom script) has no signature-to-push mapping; the
+/// signature ordering would silently skip its non-key pushes and emit a
+/// consensus-invalid script.
+fn recognized_multisig_shape(script: &ScriptBuf) -> Result<(), Vec<BlockageReason>> {
+    if classify(script) == ScriptClass::Multisig {
+        return Ok(());
+    }
+    Err(vec![BlockageReason::UnsupportedScriptShape])
 }
 
 fn merge_final_fields(
@@ -296,18 +347,16 @@ fn witness_script(input: &psbt::Input) -> Result<ScriptBuf, Vec<BlockageReason>>
         )])
 }
 
-/// scriptSig for a legacy script spend: the CHECKMULTISIG dummy (when the
-/// script is multisig), then each signature in script key order, then the
-/// script itself.
+/// scriptSig for a legacy script spend: the CHECKMULTISIG dummy, then
+/// each signature in script key order, then the script itself. The
+/// caller's shape gate guarantees the script is bare multisig.
 fn legacy_script_sig(
     script: &ScriptBuf,
     input: &psbt::Input,
 ) -> Result<ScriptBuf, Vec<BlockageReason>> {
     let signatures = script_order_signatures(script, input)?;
     let mut builder = Builder::new();
-    if classify(script) == ScriptClass::Multisig {
-        builder = builder.push_slice(PushBytesBuf::new());
-    }
+    builder = builder.push_slice(PushBytesBuf::new());
     for signature in signatures {
         builder = builder.push_slice(push_bytes(&signature.to_vec()));
     }
@@ -316,15 +365,13 @@ fn legacy_script_sig(
         .into_script())
 }
 
-/// Witness for a segwit script spend: the CHECKMULTISIG dummy (when the
-/// script is multisig), then each signature in script key order, then the
-/// script itself.
+/// Witness for a segwit script spend: the CHECKMULTISIG dummy, then
+/// each signature in script key order, then the script itself. The
+/// caller's shape gate guarantees the script is bare multisig.
 fn segwit_witness(script: &ScriptBuf, input: &psbt::Input) -> Result<Witness, Vec<BlockageReason>> {
     let signatures = script_order_signatures(script, input)?;
     let mut items: Vec<Vec<u8>> = Vec::with_capacity(signatures.len() + 2);
-    if classify(script) == ScriptClass::Multisig {
-        items.push(Vec::new());
-    }
+    items.push(Vec::new());
     for signature in signatures {
         items.push(signature.to_vec());
     }

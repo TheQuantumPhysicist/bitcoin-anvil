@@ -7,6 +7,10 @@
 //!   requires for signing and for finalization, and which of those are
 //!   absent, so missing information is explicit rather than discovered by
 //!   failure (spec section 10).
+//! - Each input names the exact outpoint and sequence it spends, the global
+//!   report carries the raw unsigned-transaction hex, and cross-check
+//!   failures (a non-witness UTXO that is not the outpoint's own
+//!   transaction) surface as typed warnings, never silent renders.
 //! - Report types are Serialize-only: inspection output is produced, never
 //!   re-consumed as input.
 //! - Addresses are rendered for the explicit `ChainProfile` only; the
@@ -71,6 +75,10 @@ pub struct GlobalReport {
     pub version: i32,
     /// Locktime of the unsigned transaction, consensus encoding.
     pub locktime: u32,
+    /// Consensus serialization of the unsigned transaction, lower hex: the
+    /// exact bytes an external signer commits to. `txid` is this byte
+    /// string's computed TXID, so the two can be cross-checked.
+    pub unsigned_tx_hex: String,
     /// PSBT serialization version (0 when the field is absent).
     pub psbt_version: u32,
     /// Global extended-public-key entries with their key origins.
@@ -92,9 +100,24 @@ pub struct XpubReport {
     pub derivation_path: String,
 }
 
+/// The outpoint one input spends, from the unsigned transaction.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct OutpointReport {
+    /// TXID of the transaction whose output is spent.
+    pub txid: String,
+    /// Index of the spent output.
+    pub vout: u32,
+}
+
 /// One input map, aligned with the input of the same index.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct InputReport {
+    /// The outpoint this input spends, from the unsigned transaction: the
+    /// exact spend a signer commits to, independent of the (optional) UTXO
+    /// maps.
+    pub outpoint: OutpointReport,
+    /// Consensus sequence of the unsigned transaction's input.
+    pub sequence: u32,
     /// Witness UTXO, present for segwit inputs.
     pub witness_utxo: Option<UtxoReport>,
     /// Non-witness UTXO, present for legacy inputs.
@@ -119,6 +142,25 @@ pub struct InputReport {
     pub unknown: Vec<RawField>,
     /// Proprietary input fields as raw key/value hex.
     pub proprietary: Vec<RawField>,
+    /// Cross-check failures between the input map and the unsigned
+    /// transaction: suspect data is named, never silently rendered.
+    pub warnings: Vec<InputWarning>,
+}
+
+/// A detected inconsistency in one input's map data.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, strum::Display)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum InputWarning {
+    /// The non-witness UTXO's TXID does not match the input's prevout TXID:
+    /// the embedded transaction is not the one the unsigned transaction
+    /// spends (UTXO substitution). Its rendered value and spent output are
+    /// untrusted.
+    NonWitnessUtxoTxidMismatch {
+        /// Prevout TXID from the unsigned transaction.
+        outpoint_txid: String,
+        /// TXID of the embedded non-witness UTXO transaction.
+        utxo_txid: String,
+    },
 }
 
 /// A spent transaction output: value, script, and derived address.
@@ -331,8 +373,8 @@ pub fn inspect(psbt: &psbt::Psbt, profile: ChainProfile) -> Result<InspectReport
         inputs: psbt
             .inputs
             .iter()
-            .enumerate()
-            .map(|(index, input)| input_report(input, psbt, index, profile))
+            .zip(&psbt.unsigned_tx.input)
+            .map(|(input, txin)| input_report(input, txin, profile))
             .collect(),
         outputs: psbt
             .outputs
@@ -367,6 +409,7 @@ fn global_report(psbt: &psbt::Psbt) -> GlobalReport {
         txid: psbt.unsigned_tx.compute_txid().to_string(),
         version: psbt.unsigned_tx.version.0,
         locktime: psbt.unsigned_tx.lock_time.to_consensus_u32(),
+        unsigned_tx_hex: bitcoin::consensus::serialize(&psbt.unsigned_tx).to_lower_hex_string(),
         psbt_version: psbt.version,
         xpubs: psbt
             .xpub
@@ -386,18 +429,18 @@ fn xpub_report(xpub: &Xpub, (fingerprint, path): &KeySource) -> XpubReport {
     }
 }
 
-fn input_report(
-    input: &psbt::Input,
-    psbt: &psbt::Psbt,
-    index: usize,
-    profile: ChainProfile,
-) -> InputReport {
+fn input_report(input: &psbt::Input, txin: &bitcoin::TxIn, profile: ChainProfile) -> InputReport {
     InputReport {
+        outpoint: OutpointReport {
+            txid: txin.previous_output.txid.to_string(),
+            vout: txin.previous_output.vout,
+        },
+        sequence: txin.sequence.to_consensus_u32(),
         witness_utxo: input
             .witness_utxo
             .as_ref()
             .map(|txout| utxo_report(&txout.script_pubkey, txout.value, profile)),
-        non_witness_utxo: non_witness_utxo_report(input, psbt, index, profile),
+        non_witness_utxo: non_witness_utxo_report(input, txin, profile),
         redeem_script: input.redeem_script.as_ref().map(script_report),
         witness_script: input.witness_script.as_ref().map(script_report),
         bip32_derivation: key_origins(&input.bip32_derivation, profile),
@@ -416,20 +459,35 @@ fn input_report(
             }),
         unknown: unknown_fields(&input.unknown),
         proprietary: proprietary_fields(&input.proprietary),
+        warnings: input_warnings(input, txin),
     }
 }
 
+/// Cross-checks between one input map and its unsigned-transaction input:
+/// a tampered UTXO is a named warning instead of a silently rendered lie.
+fn input_warnings(input: &psbt::Input, txin: &bitcoin::TxIn) -> Vec<InputWarning> {
+    let mut warnings = Vec::new();
+    if let Some(tx) = &input.non_witness_utxo {
+        let utxo_txid = tx.compute_txid();
+        if utxo_txid != txin.previous_output.txid {
+            warnings.push(InputWarning::NonWitnessUtxoTxidMismatch {
+                outpoint_txid: txin.previous_output.txid.to_string(),
+                utxo_txid: utxo_txid.to_string(),
+            });
+        }
+    }
+    warnings
+}
+
 /// The spent output inside a non-witness UTXO. The prevout index is a u32
-/// that a 64-bit `usize` always holds, and strict parses keep inputs
-/// aligned; a vout past the end has no spent output to report.
+/// that a 64-bit `usize` always holds; a vout past the embedded
+/// transaction's outputs has no spent output to report.
 fn non_witness_utxo_report(
     input: &psbt::Input,
-    psbt: &psbt::Psbt,
-    index: usize,
+    txin: &bitcoin::TxIn,
     profile: ChainProfile,
 ) -> Option<NonWitnessUtxoReport> {
     let tx = input.non_witness_utxo.as_ref()?;
-    let txin = psbt.unsigned_tx.input.get(index)?;
     let vout = usize::try_from(txin.previous_output.vout).ok()?;
     let txout = tx.output.get(vout)?;
     Some(NonWitnessUtxoReport {

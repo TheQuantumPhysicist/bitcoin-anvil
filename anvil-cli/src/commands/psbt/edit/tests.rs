@@ -195,7 +195,11 @@ fn op_return_81_bytes_become_an_84_byte_script() {
         value: None,
     }))
     .expect("add-op-return applies");
-    assert!(output.stderr.is_empty(), "zero value raises no warning");
+    // The zero value raises no nonzero-value warning, but 81 bytes is above
+    // the 80-byte standardness limit, so the standardness warning must fire.
+    let report: Value = serde_json::from_str(&output.stderr).expect("stderr is valid JSON");
+    assert_eq!(report["warnings"][0], "NonstandardOpReturnPayload");
+    assert_eq!(report["warnings"].as_array().map(Vec::len), Some(1));
     let edited = anvil_psbt::parse_base64(output.stdout.trim()).expect("output is base64 PSBT");
     let script = &edited
         .unsigned_tx

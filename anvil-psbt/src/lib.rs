@@ -36,9 +36,9 @@ pub use finalize::{
     InputBlockage, InputStatus, finalizability, finalize,
 };
 pub use inspect::{
-    GlobalReport, InputMissingReport, InputReport, InputType, InspectReport, MissingField,
-    MissingReport, OutputReport, ScriptReport, SighashReport, TaprootInputReport,
-    TaprootOutputReport, UtxoReport, WitnessReport, inspect,
+    GlobalReport, InputMissingReport, InputReport, InputType, InputWarning, InspectReport,
+    MissingField, MissingReport, OutpointReport, OutputReport, ScriptReport, SighashReport,
+    TaprootInputReport, TaprootOutputReport, UtxoReport, WitnessReport, inspect,
 };
 pub use metadata::{FieldSnapshot, RawField, preserved_on_untouched, snapshot};
 pub use parse::{ParseError, parse_base64, parse_hex, parse_wire};

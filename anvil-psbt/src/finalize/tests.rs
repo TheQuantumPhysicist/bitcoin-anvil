@@ -277,6 +277,120 @@ fn partial_multisig_reports_missing_signature() {
     }
 }
 
+/// A P2SH input whose redeem script is a P2PKH-shaped script has no
+/// finalization path: refused as an unsupported script shape, whether
+/// or not signatures are present (finalizing it would emit a
+/// consensus-invalid scriptSig of just the pushed script).
+#[test]
+fn p2sh_p2pkh_redeem_is_unsupported_shape() {
+    let mut psbt = parse_hex(crate::fixtures::BIP174_INPUT1_SIGHASH_ALL_HEX).unwrap();
+    psbt.inputs[0].witness_utxo = Some(bitcoin::TxOut {
+        value: bitcoin::Amount::from_sat(100_000_000),
+        script_pubkey: ScriptBuf::from_hex("a9143545e6e33b832c47050f24d3eeb93c9c03948bc787")
+            .unwrap(),
+    });
+    psbt.inputs[0].redeem_script =
+        Some(ScriptBuf::from_hex("76a914768a40bbd740cbe81d988e71de2a4d5c71396b1d88ac").unwrap());
+
+    let error = finalize(&psbt).unwrap_err();
+    match error {
+        crate::finalize::FinalizeError::NotFinalizable { blockages } => {
+            assert_eq!(blockages[0].input_type, InputType::P2sh);
+            assert_eq!(blockages[0].reason, BlockageReason::UnsupportedScriptShape);
+        }
+        other => panic!("expected NotFinalizable, got {other:?}"),
+    }
+
+    // A signature changes nothing: the shape gate fires before signature
+    // ordering (the script's embedded pubkey push is not a multisig key).
+    let (key, sig) = random_partial_sig(&mut rng_from(23));
+    psbt.inputs[0].partial_sigs.insert(key, sig);
+    let error = finalize(&psbt).unwrap_err();
+    match error {
+        crate::finalize::FinalizeError::NotFinalizable { blockages } => {
+            assert_eq!(blockages[0].reason, BlockageReason::UnsupportedScriptShape);
+        }
+        other => panic!("expected NotFinalizable, got {other:?}"),
+    }
+}
+
+/// A P2SH input whose redeem script IS bare multisig still demands
+/// every script key's signature: zero signatures report the missing
+/// field, never an empty (invalid) scriptSig.
+#[test]
+fn p2sh_multisig_zero_sigs_missing_field() {
+    let mut psbt = parse_hex(crate::fixtures::BIP174_INPUT1_SIGHASH_ALL_HEX).unwrap();
+    psbt.inputs[0].witness_utxo = Some(bitcoin::TxOut {
+        value: bitcoin::Amount::from_sat(100_000_000),
+        script_pubkey: ScriptBuf::from_hex("a9143545e6e33b832c47050f24d3eeb93c9c03948bc787")
+            .unwrap(),
+    });
+    // 1-of-1 multisig: OP_1 <compressed key> OP_1 OP_CHECKMULTISIG.
+    psbt.inputs[0].redeem_script = Some(
+        ScriptBuf::from_hex(
+            "5121035cdc61fc7ba971c0b501a646a2a83b102cb43881217ca682dc86e2d73fa8829251ae",
+        )
+        .unwrap(),
+    );
+    let error = finalize(&psbt).unwrap_err();
+    match error {
+        crate::finalize::FinalizeError::NotFinalizable { blockages } => {
+            assert_eq!(blockages[0].input_type, InputType::P2sh);
+            assert_eq!(
+                blockages[0].reason,
+                BlockageReason::MissingField(MissingField::PartialSignature)
+            );
+        }
+        other => panic!("expected NotFinalizable, got {other:?}"),
+    }
+}
+
+/// An already-final-looking P2WPKH input carrying only a final scriptSig
+/// (no witness) is refused: a witness program finalizes into a witness,
+/// not into a legacy scriptSig, and extraction would produce a
+/// witness-less transaction.
+#[test]
+fn segwit_final_script_sig_only_blocks() {
+    let mut psbt = p2wpkh_psbt();
+    let (_, sig) = random_partial_sig(&mut rng_from(29));
+    psbt.inputs[1].final_script_sig = Some(
+        bitcoin::ScriptBuf::builder()
+            .push_slice(push_bytes(&sig.to_vec()))
+            .into_script(),
+    );
+    let error = finalize(&psbt).unwrap_err();
+    match error {
+        crate::finalize::FinalizeError::NotFinalizable { blockages } => {
+            assert_eq!(blockages[0].index, 1);
+            assert_eq!(blockages[0].input_type, InputType::P2wpkh);
+            assert_eq!(blockages[0].reason, BlockageReason::IncompleteFinalFields);
+        }
+        other => panic!("expected NotFinalizable, got {other:?}"),
+    }
+    // The preview reports the input blocked too.
+    let report = finalizability(&psbt);
+    assert!(matches!(
+        report.inputs[1].status,
+        FinalizableStatus::Blocked(_)
+    ));
+}
+
+/// A legacy input carrying only a final witness is refused: a legacy
+/// spend finalizes into a scriptSig.
+#[test]
+fn legacy_final_witness_only_blocks() {
+    let mut psbt = parse_hex(crate::fixtures::BIP174_INPUT1_SIGHASH_ALL_HEX).unwrap();
+    psbt.inputs[0].final_script_witness = Some(bitcoin::Witness::from_slice(&[vec![1u8]]));
+    let error = finalize(&psbt).unwrap_err();
+    match error {
+        crate::finalize::FinalizeError::NotFinalizable { blockages } => {
+            assert_eq!(blockages[0].input_type, InputType::P2pkh);
+            assert_eq!(blockages[0].reason, BlockageReason::IncompleteFinalFields);
+        }
+        other => panic!("expected NotFinalizable, got {other:?}"),
+    }
+}
+
 /// A random no-signature PSBT never finalizes but never panics.
 #[rstest]
 fn random_unsigned_never_finalizes_panic_free(random_seed: u64) {

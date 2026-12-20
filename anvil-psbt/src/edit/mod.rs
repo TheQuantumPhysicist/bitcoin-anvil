@@ -78,6 +78,11 @@ pub enum EditWarning {
     /// A nonzero value was assigned to an OP_RETURN output. An unspendable
     /// output's value is forever lost to the miners.
     NonzeroOpReturnValue,
+    /// An OP_RETURN payload above the 80-byte standardness limit. The
+    /// output is consensus-valid up to the push limit, but standard
+    /// relay policy rejects it, so wallets and nodes may refuse to
+    /// handle the transaction.
+    NonstandardOpReturnPayload,
 }
 
 /// Edit operation failures.
@@ -141,6 +146,10 @@ impl From<anvil_core::EditError> for EditError {
 /// below it and `OP_PUSHDATA2` above it are outside OP_RETURN's useful
 /// range here.
 const PUSHDATA1_MAX: usize = 255;
+
+/// OP_RETURN payload size standard relay policy accepts; larger payloads
+/// are consensus-valid but non-standard to relay.
+const OP_RETURN_STANDARD_PAYLOAD_MAX: usize = 80;
 
 /// Add an input: the transaction input through the `anvil-core` seam, the
 /// PSBT input map appended to match. Invalidates every input's signature
@@ -288,7 +297,8 @@ pub fn add_op_return(psbt: &psbt::Psbt, data: &[u8]) -> Result<PsbtEditOutcome, 
 /// is unspendable by consensus. The script uses the engine's minimal push
 /// encoding: data up to 75 bytes rides a direct push, up to 255 bytes an
 /// `OP_PUSHDATA1` (the spec section 24 acceptance case: 81 data bytes make
-/// an 84-byte script).
+/// an 84-byte script). A payload above the 80-byte standardness limit adds
+/// a second warning (spec section 9: surface it, never refuse it).
 pub fn add_op_return_with_value(
     psbt: &psbt::Psbt,
     data: &[u8],
@@ -310,13 +320,18 @@ pub fn add_op_return_with_value(
         psbt::Output::default(),
     )
     .map(|mut outcome| {
-        if value == Amount::ZERO {
-            return outcome;
+        if value != Amount::ZERO {
+            outcome
+                .report
+                .warnings
+                .push(EditWarning::NonzeroOpReturnValue);
         }
-        outcome
-            .report
-            .warnings
-            .push(EditWarning::NonzeroOpReturnValue);
+        if data.len() > OP_RETURN_STANDARD_PAYLOAD_MAX {
+            outcome
+                .report
+                .warnings
+                .push(EditWarning::NonstandardOpReturnPayload);
+        }
         outcome
     })
 }

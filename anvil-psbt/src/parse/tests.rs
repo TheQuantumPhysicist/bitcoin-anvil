@@ -9,7 +9,7 @@ use crate::fixtures::{
 };
 use crate::parse::{ParseError, parse_base64, parse_hex, parse_wire};
 use crate::roundtrip::to_base64;
-use crate::test_util::{random_bytes, random_seed, rng_from};
+use crate::test_util::{random_bytes, random_range, random_seed, rng_from};
 use bitcoin::hex::{DisplayHex, FromHex};
 use rstest::rstest;
 
@@ -100,6 +100,10 @@ fn layer_of(error: &ParseError) -> ParseErrorLayer {
         ParseError::Base64(_) => ParseErrorLayer::Base64,
         ParseError::Hex(_) => ParseErrorLayer::Hex,
         ParseError::Magic => ParseErrorLayer::Magic,
+        // Trailing bytes are a structural wire fact (data beyond the
+        // encoding); the variant is standalone because no engine error
+        // exists to wrap.
+        ParseError::TrailingBytes { offset: _ } => ParseErrorLayer::Wire,
         ParseError::Wire(_) => ParseErrorLayer::Wire,
         ParseError::Semantic(_) => ParseErrorLayer::Semantic,
     }
@@ -171,4 +175,63 @@ fn random_garbage_never_panics(random_seed: u64) {
 fn random_range_len(rng: &mut impl randomness::Rng) -> usize {
     use randomness::distributions::uniform::SampleRange;
     (0..=300usize).sample_single(rng).unwrap()
+}
+
+/// The PSBT seam enforces exact consumption like the transaction decode
+/// seam: bytes after the last output map are a typed error naming the
+/// offset where they begin.
+#[test]
+fn trailing_bytes_refused() {
+    let valid = Vec::<u8>::from_hex(BIP174_UNKNOWN_FIELD_HEX).unwrap();
+    let mut with_trailer = valid.clone();
+    with_trailer.extend_from_slice(&[0xde, 0xad, 0xbe, 0xef]);
+    let error = parse_wire(&with_trailer).unwrap_err();
+    assert_trailing_bytes(error, valid.len());
+    // The same bytes through the base64 path land on the same error.
+    let error = parse_base64(&crate::base64::encode(&with_trailer)).unwrap_err();
+    assert_trailing_bytes(error, valid.len());
+    // Even a single trailing zero byte is refused.
+    let mut one_extra = valid.clone();
+    one_extra.push(0);
+    let error = parse_wire(&one_extra).unwrap_err();
+    assert_trailing_bytes(error, valid.len());
+}
+
+/// Assert the error is the trailing-bytes variant at `offset`.
+fn assert_trailing_bytes(error: ParseError, offset: usize) {
+    match error {
+        ParseError::TrailingBytes { offset: actual } => assert_eq!(actual, offset),
+        other => panic!("expected TrailingBytes at {offset}, got {other:?}"),
+    }
+}
+
+/// Valid vectors still parse exactly (no trailing-byte false positive).
+#[test]
+fn valid_vectors_consume_exactly() {
+    for hex in [
+        crate::fixtures::BIP174_INPUT2_NESTED_HEX,
+        crate::fixtures::BIP174_INPUT1_SIGHASH_ALL_HEX,
+        crate::fixtures::BIP174_INPUT2_KEYPATHS_HEX,
+        crate::fixtures::BIP174_INPUT2_MULTISIG_P2WSH_HEX,
+        BIP174_UNKNOWN_FIELD_HEX,
+    ] {
+        let bytes = Vec::<u8>::from_hex(hex).unwrap();
+        assert!(parse_wire(&bytes).is_ok());
+    }
+}
+
+/// Random garbage appended to a valid PSBT is always a typed
+/// trailing-bytes error at the same offset, never a partial parse.
+#[rstest]
+fn random_trailing_bytes_refused(random_seed: u64) {
+    let mut rng = rng_from(random_seed);
+    let valid = Vec::<u8>::from_hex(BIP174_UNKNOWN_FIELD_HEX).unwrap();
+    for _ in 0..32 {
+        let len = random_range(&mut rng, 1..=64usize);
+        let trailer = random_bytes(&mut rng, len);
+        let mut bytes = valid.clone();
+        bytes.extend_from_slice(&trailer);
+        let error = parse_wire(&bytes).unwrap_err();
+        assert_trailing_bytes(error, valid.len());
+    }
 }

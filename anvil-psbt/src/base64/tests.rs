@@ -2,6 +2,7 @@
 //! whitespace tolerance, and error offsets.
 
 use super::{Base64Error, decode, encode};
+use crate::test_util::{random_bytes, random_range, random_seed, rng_from};
 use rstest::rstest;
 
 /// RFC 4648 test vectors (section 10), the shared reference for every
@@ -68,4 +69,52 @@ fn single_pad_must_be_last() {
         decode("cHN0=Q=="),
         Err(Base64Error::MisplacedPadding { offset: 4 })
     );
+}
+
+/// Two pad bytes with non-zero discarded bits (a `Zh==` encoding of the
+/// byte canonically written `Zg==`) are rejected, not silently decoded.
+#[test]
+fn non_canonical_two_pad_group_rejected() {
+    assert_eq!(
+        decode("Zh=="),
+        Err(Base64Error::NonCanonicalTrailingBits { offset: 0 })
+    );
+    // The canonical encoding of the same byte decodes.
+    assert_eq!(decode("Zg==").unwrap(), b"f");
+}
+
+/// One pad byte with non-zero discarded bits is rejected; the canonical
+/// form of the same two bytes decodes.
+#[test]
+fn non_canonical_one_pad_group_rejected() {
+    // h rides the last data slot with low bits set; g is its canonical
+    // form.
+    assert_eq!(
+        decode("ZXh="),
+        Err(Base64Error::NonCanonicalTrailingBits { offset: 0 })
+    );
+    assert_eq!(decode("ZXg=").unwrap(), vec![101, 120]);
+}
+
+/// The offset of the non-canonical group points into the original input,
+/// past stripped whitespace.
+#[test]
+fn non_canonical_offset_names_original_input() {
+    assert_eq!(
+        decode("\n Zh=="),
+        Err(Base64Error::NonCanonicalTrailingBits { offset: 2 })
+    );
+}
+
+/// Encoded output is always canonical: every padded group produced by
+/// `encode` survives the trailing-bits check (randomized round trip).
+#[rstest]
+fn random_encoding_is_canonical(random_seed: u64) {
+    let mut rng = rng_from(random_seed);
+    for _ in 0..64 {
+        let len = random_range(&mut rng, 0..=40usize);
+        let data = random_bytes(&mut rng, len);
+        let encoded = encode(&data);
+        assert_eq!(decode(&encoded).unwrap(), data);
+    }
 }

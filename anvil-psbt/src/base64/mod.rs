@@ -52,6 +52,15 @@ pub enum Base64Error {
         /// Byte offset into the original input.
         offset: usize,
     },
+    /// The final padded group carries set bits in the positions the
+    /// padding discards (a `Zh==`-style encoding of a byte whose
+    /// canonical form is `Zg==`); the decoded length cannot represent
+    /// them, so the encoding is not canonical.
+    NonCanonicalTrailingBits {
+        /// Byte offset of the final group's first character into the
+        /// original input.
+        offset: usize,
+    },
 }
 
 impl fmt::Display for Base64Error {
@@ -65,6 +74,13 @@ impl fmt::Display for Base64Error {
             }
             Base64Error::MisplacedPadding { offset } => {
                 write!(f, "base64 padding byte at non-final offset {}", offset)
+            }
+            Base64Error::NonCanonicalTrailingBits { offset } => {
+                write!(
+                    f,
+                    "non-canonical padding bits in the final base64 group at offset {}",
+                    offset
+                )
             }
         }
     }
@@ -136,6 +152,18 @@ pub fn decode(input: &str) -> Result<Vec<u8>, Base64Error> {
             acc = (acc << 6) | u32::from(digit);
         }
         let is_last_group = (gi + 1) * 4 == len;
+        // Canonical form: the last data character's low `pad_count * 2`
+        // bits are discarded when the 24-bit group truncates to whole
+        // bytes, so they must be zero (`Zh==` would otherwise decode to
+        // the same byte as `Zg==` while re-encoding differently).
+        if is_last_group && pad_count > 0 {
+            let discarded = acc >> (6 * pad_count);
+            if discarded & ((1u32 << (2 * pad_count)) - 1) != 0 {
+                return Err(Base64Error::NonCanonicalTrailingBits {
+                    offset: significant[gi * 4].0,
+                });
+            }
+        }
         let emit = if is_last_group { 3 - pad_count } else { 3 };
         // The high byte of the 32-bit accumulator is always empty: at most
         // 24 bits are ever shifted in, and the output bytes are the top

@@ -10,6 +10,7 @@
 //!   signers), and disjoint data, merges; conflicts are typed errors
 //!   naming scope and field.
 
+use bitcoin::bip32::{ChildNumber, KeySource, Xpub};
 use bitcoin::psbt;
 use bitcoin::psbt::raw::Key;
 use std::collections::BTreeMap;
@@ -80,6 +81,13 @@ pub enum ConflictingField {
     NonWitnessUtxo,
     /// The witness UTXO differs.
     WitnessUtxo,
+    /// The two UTXO forms (witness and non-witness) disagree on the
+    /// output spent; BIP 174 requires UTXO data provided in both forms
+    /// to be identical.
+    UtxoMismatch,
+    /// The same xpub carries different key origins (master fingerprint
+    /// or derivation path).
+    Xpub,
     /// Sighash type differs.
     SighashType,
     /// Redeem script differs.
@@ -135,7 +143,15 @@ pub fn combine(a: &psbt::Psbt, b: &psbt::Psbt) -> Result<psbt::Psbt, CombineErro
     }
     let mut conflicts = global_conflicts(a, b);
     for (index, (input_a, input_b)) in a.inputs.iter().zip(b.inputs.iter()).enumerate() {
-        conflicts.extend(input_conflicts(input_a, input_b, index));
+        // Both sides share the unsigned transaction (checked above), so
+        // the prevout naming a non-witness UTXO's spent output is the
+        // same on both sides.
+        let vout = a
+            .unsigned_tx
+            .input
+            .get(index)
+            .map(|txin| txin.previous_output.vout);
+        conflicts.extend(input_conflicts(input_a, input_b, index, vout));
     }
     for (index, (output_a, output_b)) in a.outputs.iter().zip(b.outputs.iter()).enumerate() {
         conflicts.extend(output_conflicts(output_a, output_b, index));
@@ -163,10 +179,60 @@ fn global_conflicts(a: &psbt::Psbt, b: &psbt::Psbt) -> Vec<Conflict> {
             field: ConflictingField::Proprietary,
         },
     ));
+    conflicts.extend(xpub_conflicts(&a.xpub, &b.xpub));
+    // A version difference is not scanned: the engine's max() is BIP
+    // 174's "higher version wins" combiner rule, not a silent pick.
     conflicts
 }
 
-fn input_conflicts(a: &psbt::Input, b: &psbt::Input, index: usize) -> Vec<Conflict> {
+/// Same-xpub different-origin conflicts. The engine's combine silently
+/// keeps the longer derivation path when one path is a strict suffix of
+/// the other, without comparing fingerprints, and overwrites an equal
+/// path with the other side's fingerprint; the pre-scan refuses both
+/// (BIP 174: the same xpub must carry consistent origins). Suffix paths
+/// with the SAME fingerprint are the legitimate partial-knowledge merge:
+/// the longer derivation wins.
+fn xpub_conflicts(
+    mine: &BTreeMap<Xpub, KeySource>,
+    other: &BTreeMap<Xpub, KeySource>,
+) -> Vec<Conflict> {
+    mine.iter()
+        .filter(|(xpub, mine_source)| {
+            other
+                .get(*xpub)
+                .is_some_and(|other_source| !sources_agree(mine_source, other_source))
+        })
+        .map(|_| Conflict::Global {
+            field: ConflictingField::Xpub,
+        })
+        .collect()
+}
+
+/// Two key origins agree when the fingerprints match and the derivation
+/// paths match, or one path is a strict suffix of the other (a shorter
+/// derivation the longer path passes through).
+fn sources_agree(mine: &KeySource, other: &KeySource) -> bool {
+    if mine.0 != other.0 {
+        return false;
+    }
+    let mine_children: Vec<ChildNumber> = mine.1.clone().into();
+    let other_children: Vec<ChildNumber> = other.1.clone().into();
+    mine_children == other_children
+        || is_strict_suffix(&mine_children, &other_children)
+        || is_strict_suffix(&other_children, &mine_children)
+}
+
+/// True when `short` is a strict suffix of `long`.
+fn is_strict_suffix(short: &[ChildNumber], long: &[ChildNumber]) -> bool {
+    short.len() < long.len() && &long[long.len() - short.len()..] == short
+}
+
+fn input_conflicts(
+    a: &psbt::Input,
+    b: &psbt::Input,
+    index: usize,
+    vout: Option<u32>,
+) -> Vec<Conflict> {
     let conflict = |field| Conflict::Input { index, field };
     let mut conflicts = Vec::new();
     if both_some_differ(&a.non_witness_utxo, &b.non_witness_utxo) {
@@ -174,6 +240,22 @@ fn input_conflicts(a: &psbt::Input, b: &psbt::Input, index: usize) -> Vec<Confli
     }
     if both_some_differ(&a.witness_utxo, &b.witness_utxo) {
         conflicts.push(conflict(ConflictingField::WitnessUtxo));
+    }
+    // BIP 174 validator rule: UTXO data provided in both forms must
+    // agree. When the sides carry different forms, the engine keeps the
+    // witness form and silently clears the non-witness form, hiding the
+    // disagreement; the pre-scan compares the outputs the two forms name
+    // and refuses on mismatch. An unresolvable prevout (misaligned maps)
+    // leaves nothing to compare; the shape is refused elsewhere.
+    let forms_differ = a.witness_utxo.is_some() != b.witness_utxo.is_some();
+    let both_have_utxo = (a.witness_utxo.is_some() || a.non_witness_utxo.is_some())
+        && (b.witness_utxo.is_some() || b.non_witness_utxo.is_some());
+    if forms_differ
+        && both_have_utxo
+        && let (Some(spent_a), Some(spent_b)) = (spent_output(a, vout), spent_output(b, vout))
+        && spent_a != spent_b
+    {
+        conflicts.push(conflict(ConflictingField::UtxoMismatch));
     }
     if both_some_differ(&a.sighash_type, &b.sighash_type) {
         conflicts.push(conflict(ConflictingField::SighashType));
@@ -303,6 +385,19 @@ fn both_some_differ<T: PartialEq>(mine: &Option<T>, other: &Option<T>) -> bool {
         (Some(mine), Some(other)) => mine != other,
         _ => false,
     }
+}
+
+/// The output an input spends, from whichever UTXO form carries it: the
+/// witness UTXO is the output itself, the non-witness UTXO names it
+/// through the transaction's prevout. No UTXO form or an unresolvable
+/// prevout yields None (nothing to compare).
+fn spent_output(input: &psbt::Input, vout: Option<u32>) -> Option<bitcoin::TxOut> {
+    if let Some(txout) = &input.witness_utxo {
+        return Some(txout.clone());
+    }
+    let tx = input.non_witness_utxo.as_ref()?;
+    let vout = usize::try_from(vout?).ok()?;
+    tx.output.get(vout).cloned()
 }
 
 /// Conflict detection over two maps: a key present on both sides with

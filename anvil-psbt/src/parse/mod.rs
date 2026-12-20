@@ -41,6 +41,15 @@ pub enum ParseError {
     /// The wire encoding is well formed but violates PSBT semantics.
     #[error("semantic layer: {0}")]
     Semantic(#[source] psbt::Error),
+    /// Well-formed PSBT data followed by extra bytes. The encoding ends
+    /// at the last output map; anything after it is a different object,
+    /// not part of the PSBT (the transaction decode seam requires exact
+    /// consumption; this seam matches it).
+    #[error("wire layer: trailing bytes after the PSBT starting at offset {offset}")]
+    TrailingBytes {
+        /// Byte offset where the trailing data begins.
+        offset: usize,
+    },
 }
 
 /// Parse a base64 PSBT, tolerating embedded whitespace and newlines.
@@ -58,7 +67,19 @@ pub fn parse_hex(text: &str) -> Result<psbt::Psbt, ParseError> {
 /// Parse the raw PSBT wire encoding.
 pub fn parse_wire(bytes: &[u8]) -> Result<psbt::Psbt, ParseError> {
     check_magic(bytes)?;
-    psbt::Psbt::deserialize(bytes).map_err(classify_engine_error)
+    // The engine's slice `deserialize` stops after the last output map
+    // without asserting full consumption; reading through a cursor keeps
+    // the engine parser and exposes how much it consumed, so trailing
+    // bytes are refused exactly like the transaction decode seam refuses
+    // them.
+    let mut reader = std::io::Cursor::new(bytes);
+    let parsed = psbt::Psbt::deserialize_from_reader(&mut reader).map_err(classify_engine_error)?;
+    let consumed =
+        usize::try_from(reader.position()).expect("cursor position is bounded by the slice length");
+    if consumed < bytes.len() {
+        return Err(ParseError::TrailingBytes { offset: consumed });
+    }
+    Ok(parsed)
 }
 
 /// The magic is `psbt` followed by the 0xff separator.

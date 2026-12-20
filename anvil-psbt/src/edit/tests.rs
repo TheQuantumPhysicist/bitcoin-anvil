@@ -197,7 +197,9 @@ fn script_edits_touch_only_own_input() {
 }
 
 /// OP_RETURN: 81 data bytes make an 84-byte script with minimal push
-/// (OP_PUSHDATA1), zero value, and no warning (spec section 24).
+/// (OP_PUSHDATA1) and zero value. Above the 80-byte standardness limit
+/// the payload is accepted but reported as a standardness warning
+/// (spec sections 9 and 24).
 #[test]
 fn op_return_eighty_one_bytes() {
     let original = unsigned_psbt_with_sig();
@@ -211,10 +213,22 @@ fn op_return_eighty_one_bytes() {
     assert_eq!(script[2], 0x51); // 81 = 0x51
     assert_eq!(&script[3..], &data[..]);
     assert_eq!(output.value, Amount::ZERO);
-    assert!(outcome.report.warnings.is_empty());
+    assert_eq!(
+        outcome.report.warnings,
+        vec![EditWarning::NonstandardOpReturnPayload]
+    );
     // The map side stays aligned.
     assert_eq!(outcome.psbt.outputs.len(), 3);
     assert_eq!(outcome.psbt.outputs[2], psbt::Output::default());
+}
+
+/// OP_RETURN at exactly the 80-byte standardness limit carries no
+/// warning.
+#[test]
+fn op_return_standard_payload_no_warning() {
+    let original = unsigned_psbt_with_sig();
+    let outcome = add_op_return(&original, &[0xa5; 80]).unwrap();
+    assert!(outcome.report.warnings.is_empty());
 }
 
 /// OP_RETURN data up to 75 bytes rides a direct push (77-byte script for
@@ -255,6 +269,22 @@ fn op_return_nonzero_value_warns() {
     assert_eq!(
         outcome.report.warnings,
         vec![EditWarning::NonzeroOpReturnValue]
+    );
+}
+
+/// Both OP_RETURN conditions together report both warnings: a nonzero
+/// value on an over-standard (81-byte) payload.
+#[test]
+fn op_return_warnings_accumulate() {
+    let original = unsigned_psbt_with_sig();
+    let outcome =
+        add_op_return_with_value(&original, &[0xa5; 81], Amount::from_sat(1_000)).unwrap();
+    assert_eq!(
+        outcome.report.warnings,
+        vec![
+            EditWarning::NonzeroOpReturnValue,
+            EditWarning::NonstandardOpReturnPayload
+        ]
     );
 }
 

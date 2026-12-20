@@ -76,19 +76,32 @@ fn fee_report(psbt: &psbt::Psbt) -> Result<crate::reports::FeeReport, CliError> 
         .inputs
         .iter()
         .zip(&psbt.unsigned_tx.input)
-        .map(|(input, txin)| input_value(input, txin))
-        .collect();
+        .enumerate()
+        .map(|(index, (input, txin))| input_value(index, input, txin))
+        .collect::<Result<Vec<_>, _>>()?;
     super::fee_view(&psbt.unsigned_tx, &prevouts)
 }
 
-/// The value an input spends, when the PSBT carries it.
-fn input_value(input: &psbt::Input, txin: &TxIn) -> Option<Amount> {
+/// The value an input spends, when the PSBT carries it. A non-witness UTXO
+/// whose transaction does not match the input's prevout is refused: its
+/// value is untrusted (UTXO substitution, exit-3 policy refusal), never
+/// fed into the fee view.
+fn input_value(index: usize, input: &psbt::Input, txin: &TxIn) -> Result<Option<Amount>, CliError> {
     if let Some(witness_utxo) = &input.witness_utxo {
-        return Some(witness_utxo.value);
+        return Ok(Some(witness_utxo.value));
     }
-    let previous_tx = input.non_witness_utxo.as_ref()?;
-    let vout = usize::try_from(txin.previous_output.vout).ok()?;
-    previous_tx.output.get(vout).map(|spent| spent.value)
+    let Some(previous_tx) = &input.non_witness_utxo else {
+        return Ok(None);
+    };
+    let utxo_txid = previous_tx.compute_txid();
+    if utxo_txid != txin.previous_output.txid {
+        return Err(CliError::msg(format!(
+            "input {index}: non-witness UTXO txid {utxo_txid} does not match the outpoint's txid {outpoint}: the embedded transaction is not the spent one",
+            outpoint = txin.previous_output.txid,
+        )));
+    }
+    let vout = usize::try_from(txin.previous_output.vout).ok();
+    Ok(vout.and_then(|vout| previous_tx.output.get(vout).map(|spent| spent.value)))
 }
 
 /// `anvil psbt combine`: BIP 174 merge of compatible PSBTs. Different

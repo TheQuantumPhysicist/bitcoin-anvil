@@ -126,6 +126,60 @@ fn inspect_fee_is_unknown_when_utxo_data_is_absent() {
     assert_eq!(parsed["missing"]["inputs"][0]["input_type"], "Unknown");
 }
 
+/// The JSON pins the exact spend: per-input outpoint (txid + vout) and
+/// sequence from the unsigned transaction, plus the raw unsigned-transaction
+/// hex whose TXID is the reported global txid (spec section 10).
+#[test]
+fn inspect_json_pins_outpoint_sequence_and_unsigned_tx_hex() {
+    let psbt = anvil_psbt::parse_base64(BIP174_UTXO_STAGE_BASE64).expect("fixture parses");
+    let output = inspect(inspect_args(BIP174_UTXO_STAGE_BASE64, Format::Json)).expect("inspects");
+    let parsed: Value = serde_json::from_str(&output.stdout).expect("stdout is valid JSON");
+    let outpoint = &parsed["inputs"][0]["outpoint"];
+    assert_eq!(
+        outpoint["txid"],
+        psbt.unsigned_tx.input[0].previous_output.txid.to_string()
+    );
+    assert_eq!(outpoint["vout"], 0);
+    assert_eq!(parsed["inputs"][0]["sequence"], 0xffff_fffe_u32);
+    // Consistent fixture: no input warnings.
+    assert_eq!(parsed["inputs"][0]["warnings"].as_array().unwrap().len(), 0);
+    let hex = parsed["global"]["unsigned_tx_hex"].as_str().unwrap();
+    assert_eq!(
+        hex,
+        bitcoin::consensus::serialize(&psbt.unsigned_tx).to_lower_hex_string()
+    );
+    // The txid cross-check: the reported txid is the raw hex's own TXID.
+    let raw = Vec::<u8>::from_hex(hex).expect("hex decodes");
+    let tx: bitcoin::Transaction = bitcoin::consensus::deserialize(&raw).expect("tx parses");
+    assert_eq!(tx.compute_txid().to_string(), parsed["global"]["txid"]);
+}
+
+/// A non-witness UTXO that is not the outpoint's own transaction is
+/// refused: its value must never reach the fee view (exit 3, policy
+/// refusal).
+#[test]
+fn inspect_refuses_non_witness_utxo_txid_mismatch() {
+    let mut psbt = anvil_psbt::parse_base64(BIP174_UTXO_STAGE_BASE64).expect("fixture parses");
+    let mut embedded = psbt.inputs[0]
+        .non_witness_utxo
+        .take()
+        .expect("fixture has one");
+    embedded.output[0].value = Amount::from_sat(embedded.output[0].value.to_sat() + 1);
+    let tampered = anvil_psbt::to_base64(&{
+        psbt.inputs[0].non_witness_utxo = Some(embedded);
+        psbt
+    });
+    let error = inspect(inspect_args(&tampered, Format::Json))
+        .expect_err("a substituted UTXO is a policy refusal");
+    assert!(matches!(error, CliError::Data(_)), "exit code 3: {error}");
+    let message = error.to_string();
+    assert!(
+        message.contains("does not match the outpoint's txid"),
+        "{message}"
+    );
+    assert!(message.contains("input 0"), "{message}");
+}
+
 fn combine_args(operands: &[&str]) -> PsbtCombineArgs {
     PsbtCombineArgs {
         psbt_a: operands[0].to_owned(),

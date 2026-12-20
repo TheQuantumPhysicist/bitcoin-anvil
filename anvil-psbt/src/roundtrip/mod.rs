@@ -20,4 +20,7 @@ pub fn to_hex(psbt: &psbt::Psbt) -> String {
 }
 
 #[cfg(test)]
+mod workflow;
+
+#[cfg(test)]
 mod tests;

@@ -6,11 +6,12 @@ use crate::fixtures::{
     BIP174_INPUT1_SIGHASH_ALL_HEX, BIP174_INPUT1_UTXO_STAGE_BASE64, BIP174_INPUT2_KEYPATHS_HEX,
     BIP174_INPUT2_MULTISIG_P2WSH_HEX, BIP174_INPUT2_NESTED_HEX, BIP174_UNKNOWN_FIELD_HEX,
 };
-use crate::inspect::{InputType, InspectError, input_type, inspect};
+use crate::inspect::{InputType, InputWarning, InspectError, input_type, inspect};
 use crate::parse::parse_hex;
 use anvil_chain::ChainProfile;
 use bitcoin::Transaction;
 use bitcoin::hex::DisplayHex;
+use bitcoin::hex::FromHex as _;
 use bitcoin::psbt;
 use rstest::rstest;
 use std::str::FromStr;
@@ -62,6 +63,74 @@ fn utxo_stage_global_and_utxo() {
     assert_eq!(input.partial_sigs.count, 0);
     assert!(input.final_script_sig.is_none());
     assert!(input.final_script_witness.is_none());
+}
+
+/// The input names the exact outpoint and sequence it spends, and the
+/// global report carries the raw unsigned transaction whose TXID is the
+/// reported one (spec section 10: inspect the exact inputs before signing).
+#[test]
+fn input_outpoint_sequence_and_unsigned_tx_hex() {
+    let psbt = crate::parse::parse_base64(BIP174_INPUT1_UTXO_STAGE_BASE64).unwrap();
+    let report = inspect(&psbt, MAINNET).unwrap();
+    // Outpoint and sequence come from the unsigned transaction itself.
+    let txin = &psbt.unsigned_tx.input[0];
+    assert_eq!(
+        report.inputs[0].outpoint.txid,
+        txin.previous_output.txid.to_string()
+    );
+    assert_eq!(report.inputs[0].outpoint.vout, 0);
+    assert_eq!(report.inputs[0].sequence, 0xffff_fffe);
+    // The raw hex round-trips to the unsigned transaction, and its TXID is
+    // the reported global txid: signer and inspector agree on the bytes.
+    let raw = Vec::from_hex(&report.global.unsigned_tx_hex).unwrap();
+    let tx: Transaction = bitcoin::consensus::deserialize(&raw).unwrap();
+    assert_eq!(tx.compute_txid().to_string(), report.global.txid);
+    assert_eq!(tx.input[0].sequence.to_consensus_u32(), 0xffff_fffe);
+}
+
+/// A non-witness UTXO whose transaction is not the outpoint's own
+/// transaction is a named warning: UTXO substitution must not render
+/// silently, and the embedded data stays visible (flagged, not dropped).
+#[test]
+fn non_witness_utxo_txid_mismatch_is_a_warning() {
+    let mut psbt = crate::parse::parse_base64(BIP174_INPUT1_UTXO_STAGE_BASE64).unwrap();
+    let outpoint_txid = psbt.unsigned_tx.input[0].previous_output.txid.to_string();
+    let mut embedded = psbt.inputs[0].non_witness_utxo.take().unwrap();
+    // One extra satoshi changes the embedded transaction's TXID; its shape
+    // (and the spent output it exposes at vout 0) stays intact.
+    embedded.output[0].value = bitcoin::Amount::from_sat(embedded.output[0].value.to_sat() + 1);
+    let utxo_txid = embedded.compute_txid().to_string();
+    psbt.inputs[0].non_witness_utxo = Some(embedded);
+
+    let report = inspect(&psbt, MAINNET).unwrap();
+    assert_eq!(
+        report.inputs[0].warnings,
+        vec![InputWarning::NonWitnessUtxoTxidMismatch {
+            outpoint_txid: outpoint_txid.clone(),
+            utxo_txid: utxo_txid.clone(),
+        }]
+    );
+    assert_eq!(
+        report.inputs[0].non_witness_utxo.as_ref().unwrap().txid,
+        utxo_txid
+    );
+    // JSON field names are pinned: tagged variant plus both txids.
+    let json = serde_json::to_value(&report).unwrap();
+    let warning = &json["inputs"][0]["warnings"][0];
+    assert_eq!(warning["kind"], "non_witness_utxo_txid_mismatch");
+    assert_eq!(warning["outpoint_txid"], outpoint_txid);
+    assert_eq!(warning["utxo_txid"], utxo_txid);
+}
+
+/// Consistent UTXO data carries no warnings.
+#[test]
+fn consistent_inputs_carry_no_warnings() {
+    let psbt = crate::parse::parse_base64(BIP174_INPUT1_UTXO_STAGE_BASE64).unwrap();
+    assert!(
+        inspect(&psbt, MAINNET).unwrap().inputs[0]
+            .warnings
+            .is_empty()
+    );
 }
 
 /// The nested-segwit vector: input 0 is finalized, input 1 is P2SH-P2WPKH

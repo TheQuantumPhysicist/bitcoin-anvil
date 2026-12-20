@@ -513,12 +513,30 @@ pub fn psbt_inspect(report: &anvil_psbt::InspectReport, fee: &FeeReport) -> Stri
     }
     raw_fields_section(&mut out, "unknown", &report.global.unknown);
     raw_fields_section(&mut out, "proprietary", &report.global.proprietary);
+    out.push_str(&format!(
+        "unsigned tx: {}\n",
+        hex_field(&report.global.unsigned_tx_hex)
+    ));
     out.push_str(&format!("inputs: {}\n", report.inputs.len()));
     for (index, input) in report.inputs.iter().enumerate() {
         out.push_str(&format!(
             "input {index}: type {}\n",
             report.missing.inputs[index].input_type
         ));
+        out.push_str(&format!(
+            "  outpoint: {}:{} sequence {}\n",
+            input.outpoint.txid, input.outpoint.vout, input.sequence
+        ));
+        for warning in &input.warnings {
+            match warning {
+                anvil_psbt::InputWarning::NonWitnessUtxoTxidMismatch {
+                    outpoint_txid,
+                    utxo_txid,
+                } => out.push_str(&format!(
+                    "  warning: embedded non-witness utxo is not the outpoint's transaction (outpoint {outpoint_txid}, utxo {utxo_txid})\n"
+                )),
+            }
+        }
         utxo_line(&mut out, "witness utxo", input.witness_utxo.as_ref());
         if let Some(non_witness) = &input.non_witness_utxo {
             out.push_str(&format!(
