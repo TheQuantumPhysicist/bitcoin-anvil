@@ -4,9 +4,12 @@
 //! bytes ever reach the output.
 
 use super::*;
-use crate::cli::{Format, KeyInspectArgs};
+use crate::cli::{Cli, Format, KeyDeriveArgs, KeyInspectArgs};
 use crate::error::CliError;
-use crate::test_util::{random_secret, random_seed, rng_from};
+use crate::test_util::{random_below, random_secret, random_seed, rng_from};
+use bitcoin::Network;
+use bitcoin::bip32::{ChildNumber, Xpriv};
+use clap::Parser as _;
 use rstest::rstest;
 use serde_json::Value;
 
@@ -36,6 +39,17 @@ const BIP32_MASTER_XPRV: &str = "xprv9s21ZrQH143K3QTDL4LXw2F7HEK3wJUD2nW2nRk4stb
 
 /// BIP 32 vector 1 master xpub (mainnet).
 const BIP32_MASTER_XPUB: &str = "xpub661MyMwAqRbcFtXgS5sYJABqqG9YLmC4Q1Rdap9gSE8NqtwybGhePY2gZ29ESFjqJoCu1Rupje8YtGqsefD265TMg7usUDFdp6W1EGMcet8";
+
+/// BIP 32 vector 1, the m/0'/1/2'/2/1000000000 node (published chain).
+const BIP32_V1_LEAF_XPRV: &str = "xprvA41z7zogVVwxVSgdKUHDy1SKmdb533PjDz7J6N6mV6uS3ze1ai8FHa8kmHScGpWmj4WggLyQjgPie1rFSruoUihUZREPSL39UNdE3BBDu76";
+
+fn derive_args(xprv: &str, path: &str, format: Format) -> KeyDeriveArgs {
+    KeyDeriveArgs {
+        xprv: xprv.to_owned(),
+        path: path.to_owned(),
+        format,
+    }
+}
 
 fn inspect_args(key: &str, format: Format) -> KeyInspectArgs {
     KeyInspectArgs {
@@ -219,4 +233,131 @@ fn read_input_uses_non_dash_arguments_verbatim() {
     let resolved =
         crate::commands::read_input(COINBIN_WIF_COMPRESSED).expect("verbatim resolution");
     assert_eq!(resolved, COINBIN_WIF_COMPRESSED);
+}
+
+/// BIP 32 vector 1: the derived leaf xprv is the published chain value, and
+/// the fingerprints are the first 4 bytes of HASH160 of the published
+/// public keys (child 022a4714... -> d69aa102, parent m/0'/1/2'/2
+/// 02e84450... -> d880d7d8; computed independently of the CLI).
+#[test]
+fn derive_pins_bip32_vector1_leaf() {
+    let output = derive(derive_args(
+        BIP32_MASTER_XPRV,
+        "m/0'/1/2'/2/1000000000",
+        Format::Json,
+    ))
+    .expect("derives");
+    let parsed: Value = serde_json::from_str(&output.stdout).expect("valid JSON");
+    assert_eq!(parsed["xprv"], BIP32_V1_LEAF_XPRV);
+    assert_eq!(parsed["fingerprint"], "d69aa102");
+    assert_eq!(parsed["parent_fingerprint"], "d880d7d8");
+}
+
+#[test]
+fn derive_human_renders_the_same_facts() {
+    let output = derive(derive_args(
+        BIP32_MASTER_XPRV,
+        "m/0'/1/2'/2/1000000000",
+        Format::Human,
+    ))
+    .expect("derives");
+    assert!(
+        output
+            .stdout
+            .contains(&format!("xprv: {BIP32_V1_LEAF_XPRV}"))
+    );
+    assert!(output.stdout.contains("fingerprint: d69aa102"));
+    assert!(output.stdout.contains("parent fingerprint: d880d7d8"));
+}
+
+/// The stdout carries secret key material BY DESIGN (the command derives
+/// keys for CLI composition): the derived child xprv is present in every
+/// output form. Pinned here so a future "fix" that strips it is a
+/// deliberate decision, not a silent one.
+#[test]
+fn derive_output_carries_the_secret_xprv_by_design() {
+    for format in [Format::Json, Format::Human] {
+        let output = derive(derive_args(BIP32_MASTER_XPRV, "m/0'", format)).expect("derives");
+        assert!(output.stdout.contains("xprv9uHRZZhk6KAJC1avXpDAp4MDc3sQKNxDiPvvkX8Br5ngLNv1TxvUxt4cV1rGL5hj6KCesnDYUhd7oWgT11eZG7XnxHrnYeSvkzY7d2bhkJ7"));
+    }
+}
+
+/// The stdin form resolves through the shared `-` resolver and produces
+/// byte-identical output to the argv form.
+#[test]
+fn derive_stdin_path_matches_argv() {
+    let from_stdin =
+        crate::commands::read_trimmed(&mut format!("\n{BIP32_MASTER_XPRV}\n").as_bytes())
+            .expect("stdin read succeeds");
+    let via_stdin = derive(derive_args(
+        &from_stdin,
+        "m/0'/1/2'/2/1000000000",
+        Format::Json,
+    ))
+    .expect("stdin form derives");
+    let via_argv = derive(derive_args(
+        BIP32_MASTER_XPRV,
+        "m/0'/1/2'/2/1000000000",
+        Format::Json,
+    ))
+    .expect("argv form derives");
+    assert_eq!(via_stdin.stdout, via_argv.stdout);
+}
+
+/// A malformed path string is a data error (exit 3): content-level
+/// validation, like txids and hex. The pin lives here because the exit
+/// classification is the CLI's contract.
+#[test]
+fn derive_bad_path_is_data_error() {
+    let error = derive(derive_args(BIP32_MASTER_XPRV, "m/not-a-step", Format::Json))
+        .expect_err("malformed path must fail");
+    assert!(matches!(error, CliError::Data(_)), "exit code 3: {error}");
+}
+
+/// A missing --path flag is a usage error (exit 2): argument shape, clap's
+/// domain.
+#[test]
+fn derive_missing_path_flag_is_usage_error() {
+    let error = Cli::try_parse_from(["anvil", "key", "derive", BIP32_MASTER_XPRV])
+        .expect_err("--path is required");
+    assert_eq!(error.exit_code(), 2);
+}
+
+/// An xpub names no spendable key: refused with a data error naming the
+/// defect (the engine's unknown-version failure for an xpub string).
+#[test]
+fn derive_xpub_is_data_error() {
+    let error = derive(derive_args(BIP32_MASTER_XPUB, "m/0'", Format::Json))
+        .expect_err("an xpub cannot derive private children");
+    assert!(matches!(error, CliError::Data(_)), "exit code 3: {error}");
+}
+
+/// Randomized: a random master key and a random short path derive through
+/// the command to exactly what anvil-sign's engine derivation produces.
+#[rstest]
+#[trace]
+fn randomized_cli_derive_matches_engine(random_seed: u64) {
+    use randomness::distributions::Distribution as _;
+    use randomness::distributions::StandardUniform;
+    let mut rng = rng_from(random_seed);
+    let seed: [u8; 16] = core::array::from_fn(|_| StandardUniform.sample(&mut rng));
+    let master = Xpriv::new_master(Network::Bitcoin, &seed).expect("random seed derives");
+    let steps: Vec<ChildNumber> = (0..random_below(&mut rng, 4))
+        .map(|_| {
+            let index = random_below(&mut rng, 0x100);
+            if index.is_multiple_of(2) {
+                ChildNumber::from_hardened_idx(u32::try_from(index).expect("small index"))
+                    .expect("index is below 2^31")
+            } else {
+                ChildNumber::from(u32::try_from(index).expect("small index"))
+            }
+        })
+        .collect();
+    let path = bitcoin::bip32::DerivationPath::from(steps);
+    let path_string = path.to_string();
+    let output =
+        derive(derive_args(&master.to_string(), &path_string, Format::Json)).expect("derives");
+    let parsed: Value = serde_json::from_str(&output.stdout).expect("valid JSON");
+    let engine = anvil_sign::derive_xprv(&master.to_string(), &path).expect("engine derives");
+    assert_eq!(parsed["xprv"], engine.to_string());
 }

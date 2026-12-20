@@ -4,6 +4,7 @@
 //! the results.
 
 pub mod edit;
+pub mod replay_mark;
 
 use crate::cli::{Format, TxCommand, TxDecodeArgs, TxDiffArgs, TxSubcommand, TxValidateArgs};
 use crate::error::CliError;
@@ -19,6 +20,7 @@ pub fn run(command: TxCommand) -> Result<Output, CliError> {
         TxSubcommand::Validate(args) => validate(args),
         TxSubcommand::Diff(args) => diff(args),
         TxSubcommand::Edit(args) => edit::run(args),
+        TxSubcommand::ReplayMark(args) => replay_mark::run(args),
     }
 }
 
@@ -159,6 +161,31 @@ fn fee_report(tx: &Transaction, specs: &[String]) -> Result<FeeReport, CliError>
         .map(|input| values.get(&input.previous_output).copied())
         .collect();
     super::fee_view(tx, &prevouts)
+}
+
+/// Indices of inputs that carry signature material in the source transaction,
+/// per anvil-core's validity layer. Both `Signed` and `Unknown` carry material
+/// (interpretable or not), so both are tracked; `Unsigned` is not. When the
+/// signature layer was not reached, all inputs are tracked: over-reporting an
+/// invalidation is conservative, under-reporting would hide one. Shared by
+/// `tx edit` and `tx replay-mark`.
+fn tracked_signatures(hex_input: &str, tx: &Transaction) -> Result<Vec<usize>, CliError> {
+    let report = anvil_core::validity_hex(hex_input);
+    match &report.signatures {
+        anvil_core::SignatureLayer::PerInput(statuses) => Ok(statuses
+            .iter()
+            .enumerate()
+            .filter_map(|(index, status)| match status {
+                anvil_core::SignatureStatus::Signed { evidence: _ }
+                | anvil_core::SignatureStatus::Unknown { reason: _ } => Some(index),
+                anvil_core::SignatureStatus::Unsigned => None,
+            })
+            .collect()),
+        // The parse layer already rejected this input, so the edit above
+        // fails before these indices are used; the conservative set keeps
+        // the function total without pretending a verdict was reached.
+        anvil_core::SignatureLayer::NotReached => Ok((0..tx.input.len()).collect()),
+    }
 }
 
 #[cfg(test)]

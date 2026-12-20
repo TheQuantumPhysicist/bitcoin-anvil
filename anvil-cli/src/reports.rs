@@ -52,6 +52,55 @@ pub enum FeeReport {
     },
 }
 
+/// `anvil tx replay-mark` report: what the mark appended and what it costs.
+/// Printed as JSON on stderr; the stdout channel carries the marked
+/// transaction hex, the same channel split `tx edit` uses.
+#[derive(Debug, serde::Serialize)]
+pub struct ReplayMarkReport {
+    /// Chain profile the mark targets (context only; never guessed from
+    /// the bytes).
+    pub profile: String,
+    /// Mark payload length in bytes.
+    pub payload_bytes: usize,
+    /// Index of the appended OP_RETURN output (always the last output).
+    pub op_return_index: usize,
+    /// vsize before the mark, in vbytes.
+    pub vsize_before: usize,
+    /// vsize after the mark, in vbytes.
+    pub vsize_after: usize,
+    /// Fee view over the supplied prevout values.
+    pub fee: ReplayMarkFee,
+    /// Tracked input signatures the append invalidated.
+    pub invalidated_inputs: Vec<anvil_core::InvalidatedInput>,
+    /// Standardness warnings the mark raised (spec section 9).
+    pub warnings: Vec<anvil_core::EditWarning>,
+}
+
+/// Fee view of a replay mark. The absolute fee never changes (the mark
+/// appends a zero-value output); the fee RATE drops because the transaction
+/// grows. Without prevout coverage the fee is unknown with the missing
+/// count, never fabricated (spec section 8).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum ReplayMarkFee {
+    /// Prevout values covered every input.
+    Exact {
+        /// Fee in integer satoshis (identical before and after the mark).
+        fee_sats: u64,
+        /// Fee change in satoshis; zero for the zero-value mark.
+        fee_delta_sats: u64,
+        /// Fee rate before the mark, sat/vbyte floor.
+        sat_per_vbyte_floor_before: u64,
+        /// Fee rate after the mark, sat/vbyte floor.
+        sat_per_vbyte_floor_after: u64,
+    },
+    /// Some inputs lack a supplied prevout value.
+    Unknown {
+        /// How many inputs' prevout values were not supplied.
+        missing_count: usize,
+    },
+}
+
 /// `anvil psbt inspect` JSON envelope: the library's full-field inspection
 /// report (flattened, serialized verbatim) plus the fee view computed on the
 /// same seam as `tx decode` -- exact when every input's value is known from
@@ -93,6 +142,67 @@ pub enum SighashExplainReport {
         /// How many prevouts the digest needs that were not supplied.
         missing: usize,
     },
+}
+
+/// `anvil psbt sign` per-input summary, printed as JSON on stderr for every
+/// run: which inputs were signed, how, and what was warned. The stdout
+/// channel carries the signed PSBT itself.
+#[derive(Debug, serde::Serialize)]
+pub struct PsbtSignReport {
+    /// One row per requested input index, in request order.
+    pub inputs: Vec<PsbtSignInputReport>,
+}
+
+/// One signed input's facts.
+#[derive(Debug, serde::Serialize)]
+pub struct PsbtSignInputReport {
+    /// The input index as requested.
+    pub index: usize,
+    /// The input's type in the PSBT inspector/finalizer vocabulary.
+    pub input_type: anvil_psbt::InputType,
+    /// Whether this run added the partial signature; `false` means an
+    /// existing signature for this key was kept unchanged.
+    pub signature_added: bool,
+    /// Typed warnings raised for this input.
+    pub warnings: Vec<PsbtSignWarning>,
+}
+
+/// Warnings `anvil psbt sign` can raise for one input.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, strum::Display)]
+#[serde(rename_all = "snake_case")]
+#[strum(serialize_all = "snake_case")]
+pub enum PsbtSignWarning {
+    /// A partial signature for this key was already present; it is kept
+    /// unchanged (deterministic signing would reproduce it).
+    ExistingSignatureKept,
+}
+
+/// `anvil sign message` report.
+#[derive(Debug, serde::Serialize)]
+pub struct MessageSignReport {
+    /// The signature in Core's `signmessage` base64 form (recoverable
+    /// ECDSA, 65-byte compact).
+    pub signature: String,
+    /// The signing address: the P2PKH address of the key's public form
+    /// (compressed or uncompressed, matching the key encoding), which
+    /// Core's `verifymessage` accepts.
+    pub address: String,
+    /// Canonical profile name the address was rendered for.
+    pub profile: String,
+}
+
+/// `anvil key derive` report. The `xprv` field carries secret key material
+/// BY DESIGN: the command's purpose is deriving keys for CLI composition,
+/// so its output is local-only and must never be piped to logs, telemetry,
+/// or shared files.
+#[derive(Debug, serde::Serialize)]
+pub struct KeyDeriveReport {
+    /// The derived child key, serialized xprv (secret material by design).
+    pub xprv: String,
+    /// Fingerprint of the child key, hex.
+    pub fingerprint: String,
+    /// Fingerprint of the parent key, hex.
+    pub parent_fingerprint: String,
 }
 
 /// `anvil script assemble` report.

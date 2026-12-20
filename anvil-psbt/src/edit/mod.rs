@@ -10,13 +10,15 @@
 //! - The report names which PSBT signature metadata (partial signatures,
 //!   final fields, taproot signatures) the edit invalidated, and why (spec
 //!   section 8: clearly indicate which signatures are affected and why).
+//! - Warnings use the shared `anvil-core` `EditWarning` vocabulary.
 //! - Unknown and proprietary fields are preserved by construction: edits
 //!   replace only the fields they target (pinned in the `metadata` module).
 
-use anvil_core::{EditedField, InvalidationReason};
-use anvil_core::{add_input as core_add_input, add_output as core_add_output};
+pub use anvil_core::EditWarning;
 use anvil_core::{
-    replace_output, set_locktime as core_set_locktime, set_sequence as core_set_sequence,
+    EditedField, InvalidationReason, add_input as core_add_input, add_output as core_add_output,
+    remove_input as core_remove_input, remove_output as core_remove_output, replace_output,
+    set_locktime as core_set_locktime, set_sequence as core_set_sequence,
 };
 use bitcoin::absolute::LockTime;
 use bitcoin::psbt;
@@ -72,19 +74,6 @@ pub enum SignatureMetadata {
     TapScriptSigs,
 }
 
-/// Non-fatal conditions an edit report must surface.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-pub enum EditWarning {
-    /// A nonzero value was assigned to an OP_RETURN output. An unspendable
-    /// output's value is forever lost to the miners.
-    NonzeroOpReturnValue,
-    /// An OP_RETURN payload above the 80-byte standardness limit. The
-    /// output is consensus-valid up to the push limit, but standard
-    /// relay policy rejects it, so wallets and nodes may refuse to
-    /// handle the transaction.
-    NonstandardOpReturnPayload,
-}
-
 /// Edit operation failures.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 pub enum EditError {
@@ -138,18 +127,12 @@ impl From<anvil_core::EditError> for EditError {
                 index,
                 output_count,
             },
+            anvil_core::EditError::OpReturnDataTooLong { len, max } => {
+                EditError::OpReturnDataTooLong { len, max }
+            }
         }
     }
 }
-
-/// Largest payload of a single `OP_PUSHDATA1` push; the direct-push forms
-/// below it and `OP_PUSHDATA2` above it are outside OP_RETURN's useful
-/// range here.
-const PUSHDATA1_MAX: usize = 255;
-
-/// OP_RETURN payload size standard relay policy accepts; larger payloads
-/// are consensus-valid but non-standard to relay.
-const OP_RETURN_STANDARD_PAYLOAD_MAX: usize = 80;
 
 /// Add an input: the transaction input through the `anvil-core` seam, the
 /// PSBT input map appended to match. Invalidates every input's signature
@@ -182,6 +165,38 @@ pub fn add_output(
     let outcome = core_add_output(&psbt.unsigned_tx, output, &[])?;
     let mut edited = with_transaction(psbt, outcome.transaction);
     edited.outputs.push(output_map);
+    validate_shape(&edited)?;
+    Ok(PsbtEditOutcome {
+        psbt: edited,
+        report: report(psbt, InvalidationReason::OutputSetChanged),
+    })
+}
+
+/// Remove the input at `index`, transaction input and input map together.
+/// The report enumerates every ORIGINAL input's signature metadata (the
+/// removed input's own metadata is destroyed with it, the survivors'
+/// committed outpoint list is gone), so a removal that discards a signed
+/// input is always visible (spec section 8).
+pub fn remove_input(psbt: &psbt::Psbt, index: usize) -> Result<PsbtEditOutcome, EditError> {
+    validate_shape(psbt)?;
+    let outcome = core_remove_input(&psbt.unsigned_tx, index, &[])?;
+    let mut edited = with_transaction(psbt, outcome.transaction);
+    edited.inputs.remove(index);
+    validate_shape(&edited)?;
+    Ok(PsbtEditOutcome {
+        psbt: edited,
+        report: report(psbt, InvalidationReason::InputSetChanged),
+    })
+}
+
+/// Remove the output at `index`, transaction output and output map
+/// together. Invalidates every input's signature metadata: signatures
+/// commit to the output set.
+pub fn remove_output(psbt: &psbt::Psbt, index: usize) -> Result<PsbtEditOutcome, EditError> {
+    validate_shape(psbt)?;
+    let outcome = core_remove_output(&psbt.unsigned_tx, index, &[])?;
+    let mut edited = with_transaction(psbt, outcome.transaction);
+    edited.outputs.remove(index);
     validate_shape(&edited)?;
     Ok(PsbtEditOutcome {
         psbt: edited,
@@ -293,64 +308,23 @@ pub fn add_op_return(psbt: &psbt::Psbt, data: &[u8]) -> Result<PsbtEditOutcome, 
 
 /// Add an OP_RETURN output carrying `data` with an explicit value.
 ///
-/// Warns in the report that the value is unrecoverable: an OP_RETURN output
-/// is unspendable by consensus. The script uses the engine's minimal push
-/// encoding: data up to 75 bytes rides a direct push, up to 255 bytes an
-/// `OP_PUSHDATA1` (the spec section 24 acceptance case: 81 data bytes make
-/// an 84-byte script). A payload above the 80-byte standardness limit adds
-/// a second warning (spec section 9: surface it, never refuse it).
+/// The output and its warnings come from `anvil-core`'s canonical
+/// `op_return_output` construction: an OP_RETURN output is unspendable by
+/// consensus (a nonzero value is unrecoverable and warned), the script is
+/// the engine's minimal push (data up to 75 bytes direct, up to 255 bytes
+/// an `OP_PUSHDATA1`; the spec section 24 acceptance case: 81 data bytes
+/// make an 84-byte script), and a payload above the 80-byte standardness
+/// limit adds a second warning (spec section 9: surface it, never refuse
+/// it).
 pub fn add_op_return_with_value(
     psbt: &psbt::Psbt,
     data: &[u8],
     value: Amount,
 ) -> Result<PsbtEditOutcome, EditError> {
-    if data.len() > PUSHDATA1_MAX {
-        return Err(EditError::OpReturnDataTooLong {
-            len: data.len(),
-            max: PUSHDATA1_MAX,
-        });
-    }
-    let script = op_return_script(data)?;
-    add_output(
-        psbt,
-        TxOut {
-            value,
-            script_pubkey: script,
-        },
-        psbt::Output::default(),
-    )
-    .map(|mut outcome| {
-        if value != Amount::ZERO {
-            outcome
-                .report
-                .warnings
-                .push(EditWarning::NonzeroOpReturnValue);
-        }
-        if data.len() > OP_RETURN_STANDARD_PAYLOAD_MAX {
-            outcome
-                .report
-                .warnings
-                .push(EditWarning::NonstandardOpReturnPayload);
-        }
-        outcome
-    })
-}
-
-/// OP_RETURN followed by the minimal push of `data`. The engine's builder
-/// picks the minimal push form by length, which is exactly the spec's
-/// acceptance criterion.
-fn op_return_script(data: &[u8]) -> Result<ScriptBuf, EditError> {
-    use bitcoin::opcodes::all::OP_RETURN;
-    use bitcoin::script::{Builder, PushBytesBuf};
-    let mut buffer = PushBytesBuf::with_capacity(data.len());
-    // The caller caps data at 255 bytes, far below the PushBytes limit.
-    buffer
-        .extend_from_slice(data)
-        .expect("OP_RETURN data capped at 255 bytes before this call");
-    Ok(Builder::new()
-        .push_opcode(OP_RETURN)
-        .push_slice(buffer)
-        .into_script())
+    let (output, warnings) = anvil_core::op_return_output(data, value)?;
+    let mut outcome = add_output(psbt, output, psbt::Output::default())?;
+    outcome.report.warnings = warnings;
+    Ok(outcome)
 }
 
 fn edit_output(

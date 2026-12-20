@@ -24,12 +24,12 @@ mod metadata;
 mod parse;
 mod roundtrip;
 
+pub use anvil_core::EditWarning;
 pub use combine::{CombineError, Conflict, ConflictingField, combine};
 pub use edit::{
-    EditError, EditWarning, InvalidatedSignature, PsbtEditOutcome, PsbtEditReport,
-    SignatureMetadata, add_input, add_op_return, add_op_return_with_value, add_output,
-    set_locktime, set_redeem_script, set_script_pubkey, set_sequence, set_value,
-    set_witness_script,
+    EditError, InvalidatedSignature, PsbtEditOutcome, PsbtEditReport, SignatureMetadata, add_input,
+    add_op_return, add_op_return_with_value, add_output, remove_input, remove_output, set_locktime,
+    set_redeem_script, set_script_pubkey, set_sequence, set_value, set_witness_script,
 };
 pub use finalize::{
     BlockageReason, FinalizabilityReport, FinalizableStatus, FinalizeError, FinalizeOutcome,

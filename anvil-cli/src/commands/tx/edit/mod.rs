@@ -66,6 +66,58 @@ fn run_op(op: &EditOp) -> Result<Output, CliError> {
             )
             .map_err(CliError::data)
         }),
+        EditOp::AddScriptOutput {
+            tx_source,
+            script_hex,
+            value_sats,
+        } => run_with(tx_source, |tx, tracked| {
+            let value = crate::commands::checked_amount(*value_sats)?;
+            let script_pubkey = ScriptBuf::from_hex(script_hex).map_err(CliError::data)?;
+            anvil_core::add_output(
+                tx,
+                TxOut {
+                    value,
+                    script_pubkey,
+                },
+                tracked,
+            )
+            .map_err(CliError::data)
+        }),
+        EditOp::AddMultisigOutput {
+            tx_source,
+            required,
+            pubkeys,
+            value_sats,
+        } => run_with(tx_source, |tx, tracked| {
+            let (script_pubkey, warnings) =
+                crate::commands::multisig_script_pubkey(*required, pubkeys)?;
+            let value = crate::commands::checked_amount(*value_sats)?;
+            let mut outcome = anvil_core::add_output(
+                tx,
+                TxOut {
+                    value,
+                    script_pubkey,
+                },
+                tracked,
+            )
+            .map_err(CliError::data)?;
+            outcome.report.warnings = warnings;
+            Ok(outcome)
+        }),
+        EditOp::AddOpReturn {
+            tx_source,
+            data_hex,
+            value,
+        } => run_with(tx_source, |tx, tracked| {
+            let data = Vec::from_hex(data_hex).map_err(CliError::data)?;
+            let value = match value {
+                // Zero is the default: a nonzero value on an unspendable
+                // output is unrecoverable (spec section 9).
+                Some(value_sats) => crate::commands::checked_amount(*value_sats)?,
+                None => bitcoin::Amount::ZERO,
+            };
+            anvil_core::add_op_return_with_value(tx, &data, value, tracked).map_err(CliError::data)
+        }),
         EditOp::RemoveInput { tx_source, index } => run_with(tx_source, |tx, tracked| {
             anvil_core::remove_input(tx, *index, tracked).map_err(CliError::data)
         }),
@@ -117,7 +169,8 @@ fn run_op(op: &EditOp) -> Result<Output, CliError> {
 }
 
 /// Loads the transaction named by `tx_source` (hex or `-` for standard
-/// input), derives the tracked-signature list, and applies one edit closure.
+/// input), derives the tracked-signature list through the shared
+/// `tx::tracked_signatures` seam, and applies one edit closure.
 fn run_with(
     tx_source: &TxSource,
     edit: impl Fn(&Transaction, &[usize]) -> Result<anvil_core::EditOutcome, CliError>,
@@ -125,45 +178,22 @@ fn run_with(
     let hex_input = read_input(&tx_source.tx)?;
     let raw = Vec::from_hex(&hex_input).map_err(CliError::data)?;
     let tx = anvil_core::parse_tx(&raw).map_err(CliError::data)?;
-    let tracked = tracked_signatures(&hex_input, &tx)?;
+    let tracked = super::tracked_signatures(&hex_input, &tx)?;
     let outcome = edit(&tx, &tracked)?;
     let edited_hex = bitcoin::consensus::serialize(&outcome.transaction)
         .as_hex()
         .to_string();
-    let stderr = if outcome.report.invalidated_inputs.is_empty() {
-        String::new()
-    } else {
-        output::json(&outcome.report)?
-    };
+    let stderr =
+        if outcome.report.invalidated_inputs.is_empty() && outcome.report.warnings.is_empty() {
+            String::new()
+        } else {
+            output::json(&outcome.report)?
+        };
     Ok(Output::with_verdict(
         format!("{edited_hex}\n"),
         stderr,
         output::EXIT_OK,
     ))
-}
-
-/// Indices of inputs that carry signature material in the source transaction,
-/// per anvil-core's validity layer. Both `Signed` and `Unknown` carry material
-/// (interpretable or not), so both are tracked; `Unsigned` is not. When the
-/// signature layer was not reached, all inputs are tracked: over-reporting an
-/// invalidation is conservative, under-reporting would hide one.
-fn tracked_signatures(hex_input: &str, tx: &Transaction) -> Result<Vec<usize>, CliError> {
-    let report = anvil_core::validity_hex(hex_input);
-    match &report.signatures {
-        anvil_core::SignatureLayer::PerInput(statuses) => Ok(statuses
-            .iter()
-            .enumerate()
-            .filter_map(|(index, status)| match status {
-                anvil_core::SignatureStatus::Signed { evidence: _ }
-                | anvil_core::SignatureStatus::Unknown { reason: _ } => Some(index),
-                anvil_core::SignatureStatus::Unsigned => None,
-            })
-            .collect()),
-        // The parse layer already rejected this input, so the edit above
-        // fails before these indices are used; the conservative set keeps
-        // the function total without pretending a verdict was reached.
-        anvil_core::SignatureLayer::NotReached => Ok((0..tx.input.len()).collect()),
-    }
 }
 
 /// Applies an explicit permutation as a composition of anvil-core reorder
@@ -232,6 +262,7 @@ fn apply_permutation(
         transaction: current,
         report: anvil_core::EditReport {
             invalidated_inputs: Vec::new(),
+            warnings: Vec::new(),
         },
     })
 }

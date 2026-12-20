@@ -13,7 +13,10 @@
 
 use crate::cli::{PsbtEditArgs, PsbtEditOp, PsbtSource};
 use crate::commands::psbt::parse_psbt_text;
-use crate::commands::{checked_amount, read_input, script_pubkey_from_address_or_script};
+use crate::commands::{
+    checked_amount, multisig_script_pubkey, read_input, replay_mark_payload,
+    script_pubkey_from_address_or_script,
+};
 use crate::error::CliError;
 use crate::output::{self, Output};
 use bitcoin::absolute::LockTime;
@@ -66,6 +69,56 @@ fn run_op(op: &PsbtEditOp) -> Result<Output, CliError> {
                 psbt::Output::default(),
             )
             .map_err(CliError::data)
+        }),
+        PsbtEditOp::AddScriptOutput {
+            psbt_source,
+            script_hex,
+            value_sats,
+        } => run_with(psbt_source, |psbt| {
+            let value = checked_amount(*value_sats)?;
+            let script_pubkey = ScriptBuf::from_hex(script_hex).map_err(CliError::data)?;
+            anvil_psbt::add_output(
+                psbt,
+                TxOut {
+                    value,
+                    script_pubkey,
+                },
+                psbt::Output::default(),
+            )
+            .map_err(CliError::data)
+        }),
+        PsbtEditOp::AddMultisigOutput {
+            psbt_source,
+            required,
+            pubkeys,
+            value_sats,
+        } => run_with(psbt_source, |psbt| {
+            let (script_pubkey, warnings) = multisig_script_pubkey(*required, pubkeys)?;
+            let value = checked_amount(*value_sats)?;
+            let mut outcome = anvil_psbt::add_output(
+                psbt,
+                TxOut {
+                    value,
+                    script_pubkey,
+                },
+                psbt::Output::default(),
+            )
+            .map_err(CliError::data)?;
+            outcome.report.warnings = warnings;
+            Ok(outcome)
+        }),
+        PsbtEditOp::RemoveInput { psbt_source, index } => run_with(psbt_source, |psbt| {
+            anvil_psbt::remove_input(psbt, *index).map_err(CliError::data)
+        }),
+        PsbtEditOp::RemoveOutput { psbt_source, index } => run_with(psbt_source, |psbt| {
+            anvil_psbt::remove_output(psbt, *index).map_err(CliError::data)
+        }),
+        PsbtEditOp::ReplayMark {
+            psbt_source,
+            payload,
+        } => run_with(psbt_source, |psbt| {
+            let payload = replay_mark_payload(payload)?;
+            anvil_psbt::add_op_return(psbt, &payload).map_err(CliError::data)
         }),
         PsbtEditOp::SetValue {
             psbt_source,

@@ -37,10 +37,12 @@ pub enum Command {
     Address(AddressCommand),
     /// Inspect keys and extended keys; secret bytes are never printed.
     Key(KeyCommand),
-    /// Inspect, combine, finalize, extract, and edit PSBTs (BIP 174).
+    /// Inspect, combine, finalize, extract, edit, and sign PSBTs (BIP 174).
     Psbt(PsbtCommand),
     /// Explain what a signature commits to and verify one signature.
     Sighash(SighashCommand),
+    /// Sign messages with a private key (Core's `signmessage` format).
+    Sign(SignCommand),
 }
 
 /// `anvil psbt ...`
@@ -63,6 +65,8 @@ pub enum PsbtSubcommand {
     Extract(PsbtExtractArgs),
     /// Apply one explicit edit operation; nothing reorders implicitly.
     Edit(PsbtEditArgs),
+    /// Add partial signatures to named inputs; the key comes from stdin.
+    Sign(PsbtSignArgs),
 }
 
 /// Input encoding of a PSBT argument.
@@ -175,6 +179,60 @@ pub enum PsbtEditOp {
         /// Value in integer satoshis.
         value_sats: u64,
     },
+    /// Append an output paying a raw scriptPubKey given as hex (no address
+    /// decoding: the bytes are the script).
+    AddScriptOutput {
+        #[command(flatten)]
+        psbt_source: PsbtSource,
+        /// scriptPubKey hex.
+        script_hex: String,
+        /// Value in integer satoshis.
+        value_sats: u64,
+    },
+    /// Append a bare multisig output: OP_<m> <keys...> OP_<n>
+    /// OP_CHECKMULTISIG, assembled by the script assembler. Degenerate
+    /// shapes are refused explicitly (m in 1..=n, n at most 20, the
+    /// CHECKMULTISIG consensus limit; no smaller silent cap); a key count
+    /// above the 3-key standardness limit is consensus-valid but
+    /// non-standard to relay, so it is reported as a warning, never refused.
+    AddMultisigOutput {
+        #[command(flatten)]
+        psbt_source: PsbtSource,
+        /// Required signature count m (1..=n).
+        #[arg(long)]
+        required: usize,
+        /// Public key hex (33 or 65 bytes), one per key, in script order.
+        #[arg(long = "pubkey", required = true, value_name = "HEX")]
+        pubkeys: Vec<String>,
+        /// Value in integer satoshis.
+        value_sats: u64,
+    },
+    /// Remove the input at the given index, transaction input and input
+    /// map together. Signature metadata destroyed by the removal (the
+    /// removed input's own included) is reported on stderr.
+    RemoveInput {
+        #[command(flatten)]
+        psbt_source: PsbtSource,
+        /// Input index to remove.
+        index: usize,
+    },
+    /// Remove the output at the given index, transaction output and
+    /// output map together. Invalidates signature metadata (the output set
+    /// changed); reported on stderr.
+    RemoveOutput {
+        #[command(flatten)]
+        psbt_source: PsbtSource,
+        /// Output index to remove.
+        index: usize,
+    },
+    /// Append the zero-value OP_RETURN replay mark with an explicit
+    /// payload: exactly one of --payload-hex, --message, --default-mark.
+    ReplayMark {
+        #[command(flatten)]
+        psbt_source: PsbtSource,
+        #[command(flatten)]
+        payload: ReplayMarkPayload,
+    },
     /// Set the value of the output at the given index.
     SetValue {
         #[command(flatten)]
@@ -214,6 +272,31 @@ pub enum PsbtEditOp {
         #[arg(long)]
         value: Option<u64>,
     },
+}
+
+/// Arguments of `anvil psbt sign`.
+#[derive(Debug, Args)]
+pub struct PsbtSignArgs {
+    /// PSBT base64 or hex, or `-` to read standard input. `-` here AND in
+    /// the key slot cannot both be served: standard input is read once per
+    /// process.
+    pub psbt: String,
+    /// Chain profile the key encoding must belong to (the WIF version byte
+    /// and the xprv version bytes are checked against it).
+    #[arg(long, value_parser = parse_profile)]
+    pub profile: ChainProfile,
+    /// Input index to sign (repeatable, at least one).
+    #[arg(long, required = true)]
+    pub input: Vec<usize>,
+    /// BIP 32 derivation path applied to the xprv before signing (for
+    /// example m/84'/0'/0'/0/0); a WIF carries no path.
+    #[arg(long = "path", value_name = "BIP32_PATH")]
+    pub path: Option<String>,
+    /// Key material slot: `-` is the only accepted value, reading the WIF
+    /// or xprv from standard input. There is no argv form for key material:
+    /// argv leaks via shell history and /proc cmdline (spec section 18).
+    #[arg(value_name = "KEY-FROM-STDIN", value_parser = stdin_only_key)]
+    pub key: String,
 }
 
 /// `anvil sighash ...`
@@ -279,6 +362,9 @@ pub enum TxSubcommand {
     Diff(TxDiffArgs),
     /// Apply one explicit edit operation; nothing reorders implicitly.
     Edit(EditArgs),
+    /// Append the zero-value OP_RETURN replay mark (the replay-prevention
+    /// convenience path; spec section 15's motivating workflow).
+    ReplayMark(ReplayMarkArgs),
 }
 
 /// Arguments of `anvil tx decode`.
@@ -336,6 +422,49 @@ pub struct TxDiffArgs {
     pub format: Format,
 }
 
+/// Arguments of `anvil tx replay-mark`.
+#[derive(Debug, Args)]
+pub struct ReplayMarkArgs {
+    /// Raw transaction hex to mark, or `-` to read standard input.
+    pub tx: String,
+    /// Chain profile the mark targets, shown as output context; the
+    /// profile is never guessed from the bytes.
+    #[arg(long, value_parser = parse_profile)]
+    pub profile: ChainProfile,
+    /// The mark payload: exactly one of --payload-hex, --message, or
+    /// --default-mark.
+    #[command(flatten)]
+    pub payload: ReplayMarkPayload,
+    /// Previous output value per outpoint as TXID:VOUT:SATS (repeatable).
+    /// When the supplied values cover every input, the report carries the
+    /// exact fee and its floor rate before and after the mark; otherwise
+    /// the fee is reported as unknown with the missing count, never
+    /// fabricated.
+    #[arg(long = "prevout", value_name = "TXID:VOUT:SATS")]
+    pub prevout: Vec<String>,
+}
+
+/// The replay-mark payload sources: exactly one, chosen explicitly. There
+/// is no silent default: a mark is a deliberate on-chain statement, and
+/// the documented 81-byte payload is used only when `--default-mark` says
+/// so.
+#[derive(Debug, Args)]
+#[group(required = true, multiple = false)]
+pub struct ReplayMarkPayload {
+    /// Payload bytes to push after OP_RETURN, hex.
+    #[arg(long)]
+    pub payload_hex: Option<String>,
+    /// Payload as UTF-8 text (the message's bytes are pushed; the message
+    /// goes on-chain, so it is public data and safe as an argument).
+    #[arg(long)]
+    pub message: Option<String>,
+    /// Use the documented default mark: the 81-byte domain-separation
+    /// payload (ASCII tag plus zero padding), producing the 84-byte
+    /// minimally pushed script of the motivating workflow.
+    #[arg(long)]
+    pub default_mark: bool,
+}
+
 /// Arguments of `anvil tx edit`: one operation over one transaction.
 #[derive(Debug, Args)]
 pub struct EditArgs {
@@ -380,6 +509,47 @@ pub enum EditOp {
         address_or_script: String,
         /// Value in integer satoshis.
         value_sats: u64,
+    },
+    /// Append an output paying a raw scriptPubKey given as hex (no address
+    /// decoding: the bytes are the script).
+    AddScriptOutput {
+        #[command(flatten)]
+        tx_source: TxSource,
+        /// scriptPubKey hex.
+        script_hex: String,
+        /// Value in integer satoshis.
+        value_sats: u64,
+    },
+    /// Append a bare multisig output: OP_<m> <keys...> OP_<n>
+    /// OP_CHECKMULTISIG, assembled by the script assembler. Degenerate
+    /// shapes are refused explicitly (m in 1..=n, n at most 20, the
+    /// CHECKMULTISIG consensus limit; no smaller silent cap); a key count
+    /// above the 3-key standardness limit is consensus-valid but
+    /// non-standard to relay, so it is reported as a warning, never refused.
+    AddMultisigOutput {
+        #[command(flatten)]
+        tx_source: TxSource,
+        /// Required signature count m (1..=n).
+        #[arg(long)]
+        required: usize,
+        /// Public key hex (33 or 65 bytes), one per key, in script order.
+        #[arg(long = "pubkey", required = true, value_name = "HEX")]
+        pubkeys: Vec<String>,
+        /// Value in integer satoshis.
+        value_sats: u64,
+    },
+    /// Append an OP_RETURN output carrying the data. The value defaults to
+    /// zero: an OP_RETURN output is unspendable, so a nonzero value is
+    /// unrecoverable (the edit reports a warning, it does not refuse).
+    AddOpReturn {
+        #[command(flatten)]
+        tx_source: TxSource,
+        /// Data bytes to push after OP_RETURN, hex.
+        data_hex: String,
+        /// Value in satoshis; UNRECOVERABLE on an unspendable output.
+        /// Defaults to zero.
+        #[arg(long)]
+        value: Option<u64>,
     },
     /// Remove the input at the given index.
     RemoveInput {
@@ -588,6 +758,39 @@ pub enum AddressEncodeKind {
     },
 }
 
+/// `anvil sign ...`
+#[derive(Debug, Args)]
+pub struct SignCommand {
+    #[command(subcommand)]
+    pub subcommand: SignSubcommand,
+}
+
+/// Sign subcommands.
+#[derive(Debug, Subcommand)]
+pub enum SignSubcommand {
+    /// Sign a message with a private key (Core's `signmessage` format).
+    Message(SignMessageArgs),
+}
+
+/// Arguments of `anvil sign message`.
+#[derive(Debug, Args)]
+pub struct SignMessageArgs {
+    /// Message to sign (public data, safe as an argument).
+    pub message: String,
+    /// Chain profile the key encoding must belong to; the signing address
+    /// renders for it.
+    #[arg(long, value_parser = parse_profile)]
+    pub profile: ChainProfile,
+    /// Key material slot: `-` is the only accepted value, reading the WIF
+    /// or xprv from standard input. There is no argv form for key material:
+    /// argv leaks via shell history and /proc cmdline (spec section 18).
+    #[arg(value_name = "KEY-FROM-STDIN", value_parser = stdin_only_key)]
+    pub key: String,
+    /// Output format.
+    #[arg(long, value_enum, default_value_t = Format::Human)]
+    pub format: Format,
+}
+
 /// `anvil key ...`
 #[derive(Debug, Args)]
 pub struct KeyCommand {
@@ -601,6 +804,8 @@ pub enum KeySubcommand {
     /// Inspect a WIF, private-key hex, or extended key; the output contains
     /// public material only, never secret bytes.
     Inspect(KeyInspectArgs),
+    /// Derive a child xprv along a BIP 32 path; the output IS secret.
+    Derive(KeyDeriveArgs),
 }
 
 /// Arguments of `anvil key inspect`.
@@ -618,6 +823,24 @@ pub struct KeyInspectArgs {
     pub format: Format,
 }
 
+/// Arguments of `anvil key derive`.
+#[derive(Debug, Args)]
+pub struct KeyDeriveArgs {
+    /// Serialized xprv; `-` reads it from standard input. Prefer `-`: a
+    /// secret passed as an argument leaks via shell history and /proc
+    /// cmdline (spec section 18). The OUTPUT is also secret: this command
+    /// prints private key material by design (deriving keys for CLI
+    /// composition), so never pipe it to logs, telemetry, or shared files;
+    /// it is a local-only operation.
+    pub xprv: String,
+    /// BIP 32 derivation path (for example m/84'/0'/0'/0/0).
+    #[arg(long = "path", value_name = "BIP32_PATH")]
+    pub path: String,
+    /// Output format.
+    #[arg(long, value_enum, default_value_t = Format::Human)]
+    pub format: Format,
+}
+
 /// Output format of a command.
 #[derive(Debug, Clone, Copy, ValueEnum)]
 pub enum Format {
@@ -625,6 +848,24 @@ pub enum Format {
     Json,
     /// Line-based human rendering (one fact per line, integer satoshis).
     Human,
+}
+
+/// The key-material slot accepts only `-`: there is no argv form for key
+/// material at all, because argv leaks via shell history and /proc cmdline
+/// (spec section 18). The slot exists to carry `-`, and every other value
+/// is a usage error (exit 2) carrying this explanation, so a key can never
+/// end up on the command line by typo or by habit.
+fn stdin_only_key(value: &str) -> Result<String, String> {
+    if value == "-" {
+        Ok(value.to_owned())
+    } else {
+        Err(String::from(
+            "key material is read from standard input only: pass `-` as the last \
+             argument and write the WIF or xprv to standard input; there is no \
+             argv form for key material because argv leaks via shell history \
+             and /proc cmdline (spec section 18)",
+        ))
+    }
 }
 
 /// Parses a profile name case-insensitively ("mainnet", "Mainnet",

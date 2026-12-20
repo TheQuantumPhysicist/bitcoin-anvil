@@ -13,6 +13,10 @@ anvil-chain = { workspace = true }
 anvil-core = { workspace = true }
 anvil-keys = { workspace = true }
 anvil-psbt = { workspace = true }
+# Direct path dependency: anvil-sign has no workspace.dependencies row yet
+# (the root table is outside this crate's ownership), so the path is stated
+# here; the crate's version is workspace-inherited on its own side.
+anvil-sign = { path = "../anvil-sign" }
 anvil-script = { workspace = true }
 anyhow = { workspace = true }
 bitcoin = { workspace = true }

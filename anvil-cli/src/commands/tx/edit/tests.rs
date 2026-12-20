@@ -453,3 +453,234 @@ fn add_output_requires_the_profile_flag() {
     .expect_err("missing --profile is a usage error");
     assert_eq!(error.exit_code(), 2);
 }
+
+/// OP_RETURN on the tx layer matches the psbt semantics exactly: zero value
+/// default, minimal push, and the standardness warning for a payload above
+/// 80 bytes (the 81-byte acceptance case makes an 84-byte script).
+#[test]
+fn add_op_return_zero_value_default_and_standardness_warning() {
+    let output = run(with_tx(
+        |tx_source| EditOp::AddOpReturn {
+            tx_source,
+            data_hex: "aa".repeat(81),
+            value: None,
+        },
+        BIP143_P2WPKH_UNSIGNED_HEX,
+    ))
+    .expect("edit succeeds");
+    let report: serde_json::Value =
+        serde_json::from_str(&output.stderr).expect("report is valid JSON");
+    assert_eq!(report["warnings"][0], "NonstandardOpReturnPayload");
+    assert_eq!(report["warnings"].as_array().map(Vec::len), Some(1));
+    let edited = parse_output(&output);
+    let script = edited.output.last().expect("an output was appended");
+    assert_eq!(script.value.to_sat(), 0);
+    let script = script.script_pubkey.as_bytes();
+    assert_eq!(script.len(), 84);
+    assert_eq!(script[0], 0x6a, "OP_RETURN");
+    assert_eq!(script[1], 0x4c, "OP_PUSHDATA1 for 81 bytes");
+    assert_eq!(script[2], 81);
+}
+
+#[test]
+fn add_op_return_nonzero_value_warns() {
+    let output = run(with_tx(
+        |tx_source| EditOp::AddOpReturn {
+            tx_source,
+            data_hex: "deadbeef".to_owned(),
+            value: Some(1000),
+        },
+        BIP143_P2WPKH_UNSIGNED_HEX,
+    ))
+    .expect("edit succeeds");
+    let report: serde_json::Value =
+        serde_json::from_str(&output.stderr).expect("report is valid JSON");
+    assert_eq!(report["warnings"][0], "NonzeroOpReturnValue");
+    let edited = parse_output(&output);
+    assert_eq!(edited.output[2].value.to_sat(), 1000);
+}
+
+#[test]
+fn add_op_return_over_the_push_limit_is_data_error() {
+    let error = run(with_tx(
+        |tx_source| EditOp::AddOpReturn {
+            tx_source,
+            data_hex: "aa".repeat(256),
+            value: None,
+        },
+        BIP143_P2WPKH_UNSIGNED_HEX,
+    ))
+    .expect_err("256 bytes exceed the single-push limit");
+    assert!(matches!(error, CliError::Data(_)), "exit code 3: {error}");
+}
+
+#[test]
+fn add_op_return_bad_data_hex_is_data_error() {
+    let error = run(with_tx(
+        |tx_source| EditOp::AddOpReturn {
+            tx_source,
+            data_hex: "not-hex".to_owned(),
+            value: None,
+        },
+        BIP143_P2WPKH_UNSIGNED_HEX,
+    ))
+    .expect_err("malformed data hex is a data error");
+    assert!(matches!(error, CliError::Data(_)));
+}
+
+/// Raw scriptPubKey output: the bytes land exactly as given.
+#[test]
+fn add_script_output_pins_the_bytes() {
+    let output = run(with_tx(
+        |tx_source| EditOp::AddScriptOutput {
+            tx_source,
+            script_hex: "6a04deadbeef".to_owned(),
+            value_sats: 0,
+        },
+        BIP143_P2WPKH_UNSIGNED_HEX,
+    ))
+    .expect("edit succeeds");
+    let edited = parse_output(&output);
+    assert_eq!(edited.output[2].value.to_sat(), 0);
+    assert_eq!(
+        edited.output[2]
+            .script_pubkey
+            .as_bytes()
+            .as_hex()
+            .to_string(),
+        "6a04deadbeef"
+    );
+}
+
+#[test]
+fn add_script_output_malformed_hex_is_data_error() {
+    let error = run(with_tx(
+        |tx_source| EditOp::AddScriptOutput {
+            tx_source,
+            script_hex: "6a0".to_owned(),
+            value_sats: 0,
+        },
+        BIP143_P2WPKH_UNSIGNED_HEX,
+    ))
+    .expect_err("odd-length hex must fail");
+    assert!(matches!(error, CliError::Data(_)));
+}
+
+/// The compressed generator point and twice the generator point; valid
+/// keys, fixed bytes (pinned multisig script below).
+const GENERATOR_PUBKEY: &str = "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798";
+const GENERATOR_TWICE_PUBKEY: &str =
+    "02f9308a019258c31049344f85f89d5229b531c845836f99b08601f113bce036f9";
+
+#[test]
+fn add_multisig_output_pins_the_script() {
+    let output = run(with_tx(
+        |tx_source| EditOp::AddMultisigOutput {
+            tx_source,
+            required: 1,
+            pubkeys: vec![
+                GENERATOR_PUBKEY.to_owned(),
+                GENERATOR_TWICE_PUBKEY.to_owned(),
+            ],
+            value_sats: 1000,
+        },
+        BIP143_P2WPKH_UNSIGNED_HEX,
+    ))
+    .expect("edit succeeds");
+    assert!(output.stderr.is_empty(), "2 keys: within standardness");
+    let edited = parse_output(&output);
+    let expected = format!("5121{GENERATOR_PUBKEY}21{GENERATOR_TWICE_PUBKEY}52ae");
+    assert_eq!(edited.output[2].value.to_sat(), 1000);
+    assert_eq!(
+        edited.output[2]
+            .script_pubkey
+            .as_bytes()
+            .as_hex()
+            .to_string(),
+        expected
+    );
+}
+
+/// A bare multisig above the 3-key standardness limit is accepted with the
+/// warning on stderr (spec section 9: surface, never refuse).
+#[test]
+fn add_multisig_output_warns_above_the_standard_key_count() {
+    let keys: Vec<String> = (1..=4u8)
+        .map(|scalar| {
+            anvil_keys::pubkey::from_secret(
+                &bitcoin::secp256k1::SecretKey::from_slice(&[scalar; 32])
+                    .expect("small scalars are valid"),
+                true,
+            )
+            .to_string()
+        })
+        .collect();
+    let output = run(with_tx(
+        |tx_source| EditOp::AddMultisigOutput {
+            tx_source,
+            required: 2,
+            pubkeys: keys.clone(),
+            value_sats: 1000,
+        },
+        BIP143_P2WPKH_UNSIGNED_HEX,
+    ))
+    .expect("4 keys are consensus-legal");
+    let report: serde_json::Value =
+        serde_json::from_str(&output.stderr).expect("report is valid JSON");
+    assert_eq!(report["warnings"][0], "NonstandardBareMultisigKeys");
+    assert_eq!(
+        report["invalidated_inputs"].as_array().map(Vec::len),
+        Some(0)
+    );
+    let edited = parse_output(&output);
+    assert_eq!(edited.output[2].value.to_sat(), 1000);
+}
+
+#[rstest]
+#[case::m_zero(0, 1)]
+#[case::m_above_n(3, 2)]
+#[case::n_over_consensus_limit(1, 21)]
+fn add_multisig_output_refuses_degenerate_shapes(
+    #[case] required: usize,
+    #[case] key_count: usize,
+) {
+    // Deterministic valid keys (any 4 suffice for the m/n checks).
+    let keys: Vec<String> = (1..=key_count as u8)
+        .map(|scalar| {
+            anvil_keys::pubkey::from_secret(
+                &bitcoin::secp256k1::SecretKey::from_slice(&[scalar; 32])
+                    .expect("small scalars are valid"),
+                true,
+            )
+            .to_string()
+        })
+        .collect();
+    let error = run(with_tx(
+        |tx_source| EditOp::AddMultisigOutput {
+            tx_source,
+            required,
+            pubkeys: keys,
+            value_sats: 1000,
+        },
+        BIP143_P2WPKH_UNSIGNED_HEX,
+    ))
+    .expect_err("degenerate m/n must fail");
+    assert!(matches!(error, CliError::Data(_)), "exit code 3: {error}");
+}
+
+#[test]
+fn add_multisig_output_rejects_malformed_pubkeys() {
+    let error = run(with_tx(
+        |tx_source| EditOp::AddMultisigOutput {
+            tx_source,
+            required: 1,
+            pubkeys: vec!["abcd".to_owned()],
+            value_sats: 1000,
+        },
+        BIP143_P2WPKH_UNSIGNED_HEX,
+    ))
+    .expect_err("4 bytes are not a public key");
+    assert!(matches!(error, CliError::Data(_)), "exit code 3: {error}");
+    let message = error.to_string();
+    assert!(message.contains("--pubkey #1"), "names the key: {message}");
+}

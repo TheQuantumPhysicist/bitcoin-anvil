@@ -246,6 +246,7 @@ fn invalidation_table() {
                     reason: InvalidationReason::OutputSetChanged
                 },
             ],
+            warnings: vec![],
         }
     );
     for op in [
@@ -271,13 +272,15 @@ fn invalidation_table() {
     assert_eq!(
         reorder_input(&tx, 0, 2, &signed).unwrap().report,
         EditReport {
-            invalidated_inputs: vec![]
+            invalidated_inputs: vec![],
+            warnings: vec![],
         }
     );
     assert_eq!(
         reorder_output(&tx, 0, 2, &signed).unwrap().report,
         EditReport {
-            invalidated_inputs: vec![]
+            invalidated_inputs: vec![],
+            warnings: vec![],
         }
     );
 
@@ -285,7 +288,8 @@ fn invalidation_table() {
     assert_eq!(
         add_input(&tx, dummy_input(9), &signed).unwrap().report,
         EditReport {
-            invalidated_inputs: vec![]
+            invalidated_inputs: vec![],
+            warnings: vec![],
         }
     );
 }

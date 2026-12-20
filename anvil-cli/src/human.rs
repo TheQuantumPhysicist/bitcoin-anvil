@@ -6,8 +6,8 @@
 //!   JSON output of the same command remains the machine-readable form.
 
 use crate::reports::{
-    AddressEncoded, AssembleReport, DisassembleReport, FeeReport, KeyInspectReport,
-    ScriptInspectReport, SighashExplainReport,
+    AddressEncoded, AssembleReport, DisassembleReport, FeeReport, KeyDeriveReport,
+    KeyInspectReport, MessageSignReport, ScriptInspectReport, SighashExplainReport,
 };
 use anvil_chain::ChainProfile;
 use anvil_core::{
@@ -481,6 +481,30 @@ fn secret_note(has_secret_material: bool) -> String {
     } else {
         String::from("secret material: none\n")
     }
+}
+
+/// Renders an `anvil sign message` report: the Core-format base64 signature
+/// and the signing address, one fact per line.
+pub fn message_sign(report: &MessageSignReport) -> String {
+    let mut out = String::new();
+    out.push_str(&format!("signature: {}\n", report.signature));
+    out.push_str(&format!("address: {}\n", report.address));
+    out.push_str(&format!("profile: {}\n", report.profile));
+    out
+}
+
+/// Renders an `anvil key derive` report. The xprv line is secret key
+/// material by design (the command derives keys for CLI composition); the
+/// output is local-only, never for logs or telemetry.
+pub fn key_derive(report: &KeyDeriveReport) -> String {
+    let mut out = String::new();
+    out.push_str(&format!("xprv: {}\n", report.xprv));
+    out.push_str(&format!("fingerprint: {}\n", report.fingerprint));
+    out.push_str(&format!(
+        "parent fingerprint: {}\n",
+        report.parent_fingerprint
+    ));
+    out
 }
 
 /// Renders a hex payload field; the empty payload gets a named placeholder

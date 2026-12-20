@@ -28,9 +28,11 @@ pub use decode::{
     decode_hex, parse_tx,
 };
 pub use edit::{
-    EditError, EditOutcome, EditReport, EditedField, InvalidatedInput, InvalidationReason,
-    add_input, add_output, remove_input, remove_output, reorder_input, reorder_output,
-    replace_input, replace_output, set_locktime, set_sequence, set_version,
+    EditError, EditOutcome, EditReport, EditWarning, EditedField, InvalidatedInput,
+    InvalidationReason, OP_RETURN_PUSH_MAX, OP_RETURN_STANDARD_PAYLOAD_MAX,
+    REPLAY_MARK_DEFAULT_PAYLOAD, add_input, add_op_return_with_value, add_output, op_return_output,
+    remove_input, remove_output, reorder_input, reorder_output, replace_input, replace_output,
+    replay_mark, set_locktime, set_sequence, set_version,
 };
 pub use fee::{DustCheck, FeeError, FeeEstimate, FeeRate, fee, fee_rate, standardness_dust};
 pub use raw::{Cursor, RawError, VarInt, VarIntForm, write_varint, write_varint_form};

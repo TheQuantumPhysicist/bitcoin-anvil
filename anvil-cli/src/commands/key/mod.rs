@@ -9,18 +9,21 @@
 //!   33/34-byte base58 payload, 32-byte hex), so at most one decodes and the
 //!   others fall through with shape errors.
 
-use crate::cli::{Format, KeyCommand, KeyInspectArgs, KeySubcommand};
+use crate::cli::{Format, KeyCommand, KeyDeriveArgs, KeyInspectArgs, KeySubcommand};
 use crate::error::CliError;
 use crate::output::{self, Output};
-use crate::reports::{ExtendedKeyFields, KeyAddresses, KeyInputKind, KeyInspectReport};
+use crate::reports::{
+    ExtendedKeyFields, KeyAddresses, KeyDeriveReport, KeyInputKind, KeyInspectReport,
+};
 use anvil_chain::ChainProfile;
 use bitcoin::PublicKey;
-use bitcoin::secp256k1::SecretKey;
+use bitcoin::secp256k1::{Secp256k1, SecretKey};
 
 /// Runs one `anvil key ...` invocation.
 pub fn run(command: KeyCommand) -> Result<Output, CliError> {
     match command.subcommand {
         KeySubcommand::Inspect(args) => inspect(args),
+        KeySubcommand::Derive(args) => derive(args),
     }
 }
 
@@ -57,6 +60,37 @@ pub fn inspect(args: KeyInspectArgs) -> Result<Output, CliError> {
     Ok(Output::stdout_only(match args.format {
         Format::Json => output::json(&report)?,
         Format::Human => crate::human::key(&report),
+    }))
+}
+
+/// `anvil key derive <XPRV|-> --path <BIP32_PATH>`: the child xprv with its
+/// own fingerprint and the parent's. Derivation goes through anvil-sign
+/// (`derive_xprv`, engine BIP 32); no version-byte check happens here
+/// because derivation is network-agnostic -- the child carries the input's
+/// version bytes, and the output is the input's own network encoding.
+/// Unlike every other command, the stdout carries secret key material BY
+/// DESIGN: the tool's purpose is deriving keys for CLI composition. The
+/// output is local-only and must never be piped to logs, telemetry, or
+/// shared files.
+pub fn derive(args: KeyDeriveArgs) -> Result<Output, CliError> {
+    // `-` resolves through the shared stdin resolver (secrets stay out of
+    // argv, spec section 18); the resolved material is trimmed.
+    let xprv_input = super::read_input(&args.xprv)?;
+    let xprv_input = xprv_input.trim();
+    let path = super::parse_derivation_path(&args.path)?;
+    let child = anvil_sign::derive_xprv(xprv_input, &path).map_err(CliError::data)?;
+    // Rendering fact, not semantics: the child's fingerprint is the
+    // hash160 of its compressed public key, computed by the engine over the
+    // derived key the signer seam returned.
+    let secp = Secp256k1::signing_only();
+    let report = KeyDeriveReport {
+        xprv: child.to_string(),
+        fingerprint: child.fingerprint(&secp).to_string(),
+        parent_fingerprint: child.parent_fingerprint.to_string(),
+    };
+    Ok(Output::stdout_only(match args.format {
+        Format::Json => output::json(&report)?,
+        Format::Human => crate::human::key_derive(&report),
     }))
 }
 

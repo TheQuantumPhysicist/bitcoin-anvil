@@ -3,7 +3,7 @@
 //! fixtures.rs; provenance there).
 
 use super::*;
-use crate::cli::{PsbtEditArgs, PsbtEditOp, PsbtEncoding, PsbtSource};
+use crate::cli::{PsbtEditArgs, PsbtEditOp, PsbtEncoding, PsbtSource, ReplayMarkPayload};
 use crate::error::CliError;
 use crate::output::EXIT_OK;
 use crate::test_util::{random_below, random_seed, rng_from};
@@ -273,4 +273,224 @@ fn op_return_script_size_follows_the_minimal_push_rule(random_seed: u64) {
         assert_eq!(script.len(), expected, "payload of {len} bytes");
         assert_eq!(script.as_bytes()[0], 0x6a);
     }
+}
+
+/// remove_output on the BIP 174 vector: transaction output and output map
+/// go together, the surviving map keeps its UTXO data, no metadata to
+/// invalidate on this unsigned vector.
+#[test]
+fn remove_output_from_the_bip174_vector() {
+    let output = run(edit_args(PsbtEditOp::RemoveOutput {
+        psbt_source: source(BIP174_UTXO_STAGE_BASE64),
+        index: 0,
+    }))
+    .expect("remove-output applies");
+    assert_eq!(output.exit_code, EXIT_OK);
+    assert!(
+        output.stderr.is_empty(),
+        "unsigned vector: no invalidations"
+    );
+    let edited = anvil_psbt::parse_base64(output.stdout.trim()).expect("output is base64 PSBT");
+    assert_eq!(edited.unsigned_tx.output.len(), 1);
+    assert_eq!(edited.outputs.len(), 1);
+    assert!(edited.inputs[0].non_witness_utxo.is_some());
+}
+
+/// remove_input names the destroyed signature metadata on stderr: the
+/// removed input's own partial signature is discarded with it.
+#[test]
+fn remove_input_reports_the_destroyed_metadata() {
+    let output = run(edit_args(PsbtEditOp::RemoveInput {
+        psbt_source: source(BIP174_MULTISIG_HEX),
+        index: 0,
+    }))
+    .expect("remove-input applies");
+    let report: Value = serde_json::from_str(&output.stderr).expect("stderr is valid JSON");
+    assert_eq!(report["invalidated"][0]["index"], 0);
+    assert_eq!(report["invalidated"][0]["metadata"], "PartialSigs");
+    assert_eq!(report["invalidated"][0]["reason"], "InputSetChanged");
+    let edited = anvil_psbt::parse_base64(output.stdout.trim()).expect("output is base64 PSBT");
+    assert_eq!(edited.unsigned_tx.input.len(), 0);
+    assert_eq!(edited.inputs.len(), 0);
+}
+
+/// remove_output invalidates every input's signature metadata (the output
+/// set changed), reported on stderr.
+#[test]
+fn remove_output_reports_invalidation() {
+    let output = run(edit_args(PsbtEditOp::RemoveOutput {
+        psbt_source: source(BIP174_MULTISIG_HEX),
+        index: 0,
+    }))
+    .expect("remove-output applies");
+    let report: Value = serde_json::from_str(&output.stderr).expect("stderr is valid JSON");
+    assert_eq!(report["invalidated"][0]["metadata"], "PartialSigs");
+    assert_eq!(report["invalidated"][0]["reason"], "OutputSetChanged");
+}
+
+#[test]
+fn remove_index_bounds_are_data_errors() {
+    let input_error = run(edit_args(PsbtEditOp::RemoveInput {
+        psbt_source: source(BIP174_UTXO_STAGE_BASE64),
+        index: 1,
+    }))
+    .expect_err("input index 1 of 1 input is rejected");
+    assert!(matches!(input_error, CliError::Data(_)));
+    let output_error = run(edit_args(PsbtEditOp::RemoveOutput {
+        psbt_source: source(BIP174_UTXO_STAGE_BASE64),
+        index: 2,
+    }))
+    .expect_err("output index 2 of 2 outputs is rejected");
+    assert!(matches!(output_error, CliError::Data(_)));
+}
+
+/// Raw scriptPubKey output: the bytes land exactly as given, the output map
+/// rides along empty.
+#[test]
+fn add_script_output_pins_the_bytes() {
+    let output = run(edit_args(PsbtEditOp::AddScriptOutput {
+        psbt_source: source(BIP174_UTXO_STAGE_BASE64),
+        script_hex: "6a04deadbeef".to_owned(),
+        value_sats: 0,
+    }))
+    .expect("add-script-output applies");
+    let edited = anvil_psbt::parse_base64(output.stdout.trim()).expect("output is base64 PSBT");
+    assert_eq!(edited.unsigned_tx.output[2].value.to_sat(), 0);
+    assert_eq!(
+        edited.unsigned_tx.output[2]
+            .script_pubkey
+            .as_bytes()
+            .as_hex()
+            .to_string(),
+        "6a04deadbeef"
+    );
+    assert_eq!(edited.outputs[2], bitcoin::psbt::Output::default());
+}
+
+/// Bare multisig output: the script is OP_m <keys...> OP_n
+/// OP_CHECKMULTISIG, minimal encodings, assembled by the assembler.
+#[test]
+fn add_multisig_output_pins_the_script() {
+    let key_a = "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798";
+    let key_b = "02f9308a019258c31049344f85f89d5229b531c845836f99b08601f113bce036f9";
+    let output = run(edit_args(PsbtEditOp::AddMultisigOutput {
+        psbt_source: source(BIP174_UTXO_STAGE_BASE64),
+        required: 1,
+        pubkeys: vec![key_a.to_owned(), key_b.to_owned()],
+        value_sats: 1000,
+    }))
+    .expect("add-multisig-output applies");
+    assert!(output.stderr.is_empty(), "2 keys: within standardness");
+    let edited = anvil_psbt::parse_base64(output.stdout.trim()).expect("output is base64 PSBT");
+    let expected = format!("5121{key_a}21{key_b}52ae");
+    assert_eq!(
+        edited.unsigned_tx.output[2]
+            .script_pubkey
+            .as_bytes()
+            .as_hex()
+            .to_string(),
+        expected
+    );
+    assert_eq!(edited.unsigned_tx.output[2].value.to_sat(), 1000);
+}
+
+/// A bare multisig above the 3-key standardness limit warns, never refuses.
+#[test]
+fn add_multisig_output_warns_above_the_standard_key_count() {
+    let keys: Vec<String> = (1..=4u8)
+        .map(|scalar| {
+            anvil_keys::pubkey::from_secret(
+                &bitcoin::secp256k1::SecretKey::from_slice(&[scalar; 32])
+                    .expect("small scalars are valid"),
+                true,
+            )
+            .to_string()
+        })
+        .collect();
+    let output = run(edit_args(PsbtEditOp::AddMultisigOutput {
+        psbt_source: source(BIP174_UTXO_STAGE_BASE64),
+        required: 2,
+        pubkeys: keys,
+        value_sats: 1000,
+    }))
+    .expect("4 keys are consensus-legal");
+    let report: Value = serde_json::from_str(&output.stderr).expect("stderr is valid JSON");
+    assert_eq!(report["warnings"][0], "NonstandardBareMultisigKeys");
+}
+
+#[test]
+fn add_multisig_output_refuses_degenerate_shapes() {
+    let key = "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798";
+    // m = 0 is spendable by anyone; m > n has no satisfying witness.
+    let error = run(edit_args(PsbtEditOp::AddMultisigOutput {
+        psbt_source: source(BIP174_UTXO_STAGE_BASE64),
+        required: 0,
+        pubkeys: vec![key.to_owned()],
+        value_sats: 1000,
+    }))
+    .expect_err("m = 0 is refused");
+    assert!(matches!(error, CliError::Data(_)), "exit code 3: {error}");
+    let error = run(edit_args(PsbtEditOp::AddMultisigOutput {
+        psbt_source: source(BIP174_UTXO_STAGE_BASE64),
+        required: 2,
+        pubkeys: vec![key.to_owned()],
+        value_sats: 1000,
+    }))
+    .expect_err("m above n is refused");
+    assert!(matches!(error, CliError::Data(_)), "exit code 3: {error}");
+}
+
+/// The replay-mark op: the default 81-byte payload becomes the zero-value
+/// 84-byte OP_RETURN in the PSBT's unsigned transaction, with the
+/// standardness warning on stderr.
+#[test]
+fn replay_mark_appends_the_default_mark() {
+    let output = run(edit_args(PsbtEditOp::ReplayMark {
+        psbt_source: source(BIP174_UTXO_STAGE_BASE64),
+        payload: ReplayMarkPayload {
+            payload_hex: None,
+            message: None,
+            default_mark: true,
+        },
+    }))
+    .expect("replay-mark applies");
+    let report: Value = serde_json::from_str(&output.stderr).expect("stderr is valid JSON");
+    assert_eq!(report["warnings"][0], "NonstandardOpReturnPayload");
+    let edited = anvil_psbt::parse_base64(output.stdout.trim()).expect("output is base64 PSBT");
+    let appended = edited.unsigned_tx.output.last().unwrap();
+    assert_eq!(appended.value.to_sat(), 0);
+    assert_eq!(appended.script_pubkey.len(), 84);
+    let expected_prefix = {
+        let mut prefix = vec![0x6a, 0x4c, 0x51];
+        prefix.extend_from_slice(b"bitcoin-anvil replay-mark v1");
+        prefix
+    };
+    assert_eq!(
+        appended.script_pubkey.as_bytes()[..31].to_vec(),
+        expected_prefix,
+        "OP_RETURN + PUSHDATA1 + length + the domain tag prefix"
+    );
+}
+
+#[test]
+fn replay_mark_uses_the_explicit_payload_only() {
+    let output = run(edit_args(PsbtEditOp::ReplayMark {
+        psbt_source: source(BIP174_UTXO_STAGE_BASE64),
+        payload: ReplayMarkPayload {
+            payload_hex: Some("deadbeef".to_owned()),
+            message: None,
+            default_mark: false,
+        },
+    }))
+    .expect("replay-mark applies");
+    assert!(output.stderr.is_empty(), "small payload, zero value");
+    let edited = anvil_psbt::parse_base64(output.stdout.trim()).expect("output is base64 PSBT");
+    assert_eq!(
+        edited.unsigned_tx.output[2]
+            .script_pubkey
+            .as_bytes()
+            .as_hex()
+            .to_string(),
+        "6a04deadbeef"
+    );
 }

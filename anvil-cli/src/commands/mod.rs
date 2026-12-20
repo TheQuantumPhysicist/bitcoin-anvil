@@ -5,6 +5,7 @@ pub mod key;
 pub mod psbt;
 pub mod script;
 pub mod sighash;
+pub mod sign;
 pub mod tx;
 
 use crate::cli::Command;
@@ -12,6 +13,9 @@ use crate::error::CliError;
 use crate::output::Output;
 use crate::reports::FeeReport;
 use anvil_chain::ChainProfile;
+use bitcoin::bip32::DerivationPath;
+use bitcoin::hex::FromHex;
+use bitcoin::secp256k1::SecretKey;
 use bitcoin::{Amount, OutPoint, ScriptBuf, Transaction, Txid};
 use std::collections::HashMap;
 use std::str::FromStr as _;
@@ -25,6 +29,7 @@ pub fn dispatch(cli: crate::cli::Cli) -> Result<Output, CliError> {
         Command::Key(key) => key::run(key),
         Command::Psbt(psbt) => psbt::run(psbt),
         Command::Sighash(sighash) => sighash::run(sighash),
+        Command::Sign(sign) => sign::run(sign),
     }
 }
 
@@ -153,6 +158,79 @@ fn parse_prevout(spec: &str) -> Result<(OutPoint, Amount), CliError> {
     Ok((OutPoint::new(txid, vout), amount))
 }
 
+/// Parses a BIP 32 derivation path (`m/84'/0'/0'` form). Content-level
+/// validation stays a data error (exit 3), like every other value the CLI
+/// interprets (txids, hex, addresses); only argument shape is a clap
+/// usage error.
+fn parse_derivation_path(path: &str) -> Result<DerivationPath, CliError> {
+    DerivationPath::from_str(path).map_err(CliError::data)
+}
+
+/// One resolved signing key: the secret and the compression flag matching
+/// the encoding it entered through. The secret stays a `Copy` engine type
+/// in this scope; nothing here stores a string or byte copy.
+struct SigningKey {
+    secret: SecretKey,
+    compressed: bool,
+}
+
+/// Recognizes the key encoding (WIF, then extended key; the shapes are
+/// disjoint) and applies the optional derivation path. Network validation
+/// happens at the string layer (anvil-keys, against the profile): a
+/// wrong-network WIF or xprv is a data error (exit 3) naming both sides.
+/// Every failed attempt is surfaced in one error; no guess is swallowed.
+/// Shared by `psbt sign` and `sign message`.
+fn read_signing_key(
+    key_material: &str,
+    profile: ChainProfile,
+    path: Option<&DerivationPath>,
+) -> Result<SigningKey, CliError> {
+    match anvil_sign::decode_wif(key_material, profile) {
+        Ok(decoded) => {
+            if let Some(path) = path {
+                return Err(CliError::msg(format!(
+                    "a WIF key cannot derive a path ({path}); --path applies to an xprv"
+                )));
+            }
+            Ok(SigningKey {
+                secret: decoded.secret,
+                compressed: decoded.compressed,
+            })
+        }
+        Err(wif_error) => {
+            let info = anvil_keys::bip32::inspect(key_material, profile).map_err(|xkey_error| {
+                CliError::msg(format!(
+                    "key material is not a recognized signing encoding; \
+                     WIF: {wif_error}; extended key: {xkey_error}"
+                ))
+            })?;
+            let parent_secret = match info.key {
+                anvil_keys::XKey::Private(secret) => secret,
+                // An xpub names no spendable key: refusing is the only
+                // honest answer, never a signature from a guessed key.
+                anvil_keys::XKey::Public(_) => {
+                    return Err(CliError::msg(
+                        "extended key is public (xpub); signing needs a WIF or xprv",
+                    ));
+                }
+            };
+            let secret = match path {
+                Some(path) => {
+                    anvil_sign::derive_xprv(key_material, path)
+                        .map_err(CliError::data)?
+                        .private_key
+                }
+                None => parent_secret,
+            };
+            // BIP 32 serializations carry compressed public keys by definition.
+            Ok(SigningKey {
+                secret,
+                compressed: true,
+            })
+        }
+    }
+}
+
 /// Resolves an `add-output` target: an address string first, then raw script
 /// hex. An address is decoded through anvil-keys against the explicit profile
 /// (spec section 20: a wrong-network address is a data error naming both
@@ -170,5 +248,83 @@ fn script_pubkey_from_address_or_script(
             source: _,
         }) => ScriptBuf::from_hex(address_or_script).map_err(CliError::data),
         Err(error) => Err(CliError::data(error)),
+    }
+}
+
+/// Consensus bound of OP_CHECKMULTISIG: the script interpreter rejects more
+/// than 20 keys; there is no smaller cap to hide behind.
+const CHECKMULTISIG_KEY_MAX: usize = 20;
+
+/// Standard relay policy accepts bare multisig outputs up to 3 keys; above
+/// that the output class is non-standard to relay while consensus-valid.
+const BARE_MULTISIG_STANDARD_KEY_MAX: usize = 3;
+
+/// Bare multisig scriptPubKey through the anvil-script assembler:
+/// `OP_m <keys...> OP_n OP_CHECKMULTISIG`, minimal encodings. Degenerate
+/// shapes are refused explicitly per the no-silent-cap rule: m in 1..=n,
+/// n at most 20 (the CHECKMULTISIG consensus limit), every key parsed as
+/// a real public key. A key count above the 3-key standardness limit is
+/// reported as a warning, never refused. Returns the script and the
+/// warnings; shared by `tx edit` and `psbt edit`.
+fn multisig_script_pubkey(
+    required: usize,
+    pubkey_hexes: &[String],
+) -> Result<(ScriptBuf, Vec<anvil_core::EditWarning>), CliError> {
+    let key_count = pubkey_hexes.len();
+    if key_count == 0 {
+        return Err(CliError::msg("multisig output needs at least one --pubkey"));
+    }
+    if key_count > CHECKMULTISIG_KEY_MAX {
+        return Err(CliError::msg(format!(
+            "multisig key count {key_count} exceeds the CHECKMULTISIG consensus limit of {CHECKMULTISIG_KEY_MAX}"
+        )));
+    }
+    if required == 0 {
+        return Err(CliError::msg(
+            "multisig threshold m must be at least 1: an m-of-n output with m = 0 is spendable by anyone",
+        ));
+    }
+    if required > key_count {
+        return Err(CliError::msg(format!(
+            "multisig threshold m = {required} exceeds the key count n = {key_count}"
+        )));
+    }
+    let mut tokens = required.to_string();
+    for (position, pubkey_hex) in pubkey_hexes.iter().enumerate() {
+        // A multisig script pushes real public keys: a malformed one is a
+        // data error naming the offending key, never a garbage push.
+        anvil_keys::pubkey::from_hex(pubkey_hex)
+            .map_err(|error| CliError::msg(format!("--pubkey #{}: {error}", position + 1)))?;
+        tokens.push_str(" 0x");
+        tokens.push_str(pubkey_hex);
+    }
+    tokens.push(' ');
+    tokens.push_str(&key_count.to_string());
+    tokens.push_str(" OP_CHECKMULTISIG");
+    let script =
+        anvil_script::assemble(&tokens, anvil_script::AsmMode::Minimal).map_err(CliError::data)?;
+    let warnings = if key_count > BARE_MULTISIG_STANDARD_KEY_MAX {
+        vec![anvil_core::EditWarning::NonstandardBareMultisigKeys]
+    } else {
+        Vec::new()
+    };
+    Ok((script, warnings))
+}
+
+/// Resolves the replay-mark payload sources (clap's arg group guarantees
+/// exactly one is set) to the exact bytes pushed after OP_RETURN. There is
+/// no silent payload: the documented 81-byte mark is used only when the
+/// user passes `--default-mark` (spec section 15's motivating workflow).
+fn replay_mark_payload(payload: &crate::cli::ReplayMarkPayload) -> Result<Vec<u8>, CliError> {
+    match (&payload.payload_hex, &payload.message, payload.default_mark) {
+        (Some(hex), None, false) => Vec::from_hex(hex).map_err(CliError::data),
+        (None, Some(text), false) => Ok(text.clone().into_bytes()),
+        (None, None, true) => Ok(anvil_core::REPLAY_MARK_DEFAULT_PAYLOAD.to_vec()),
+        // Clap's arg group enforces exactly one source (exit 2 at the
+        // boundary); this arm absorbs only hand-built structs and fails
+        // loudly instead of guessing.
+        _ => Err(CliError::msg(
+            "exactly one of --payload-hex, --message, or --default-mark is required",
+        )),
     }
 }

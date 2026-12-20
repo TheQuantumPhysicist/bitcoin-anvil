@@ -2,12 +2,19 @@
 
 The command-line binary of Bitcoin Anvil: an offline workbench for
 decoding, validating, diffing, and editing raw Bitcoin transactions, inspecting
-scripts, addresses, and keys, inspecting/combining/finalizing PSBTs, and
-explaining signature hashes. Spec section 18 defines the surface.
+scripts, addresses, and keys, inspecting/combining/finalizing PSBTs, signing
+PSBT inputs and messages, deriving extended keys, and explaining signature
+hashes. Spec section 18 defines the surface.
 
 - Offline by construction: no network I/O, no telemetry, no auto-broadcast.
 - Key inspection is one-directional: secret material is converted FROM only and
   never printed; the output carries public material and a presence flag.
+- Signing (optional software capability, spec section 14) goes through
+  `anvil-sign` over the reviewed secp256k1 engine; deterministic nonces only,
+  no key generation, no network.
+- `key derive` is the one command whose stdout carries secret key material BY
+  DESIGN (deriving keys for CLI composition): never pipe its output to logs,
+  telemetry, or shared files; it is a local-only operation.
 - Secrets are never required as command-line arguments: pass key material with
   `-` (standard input) instead -- argv exposes secrets via shell history and
   /proc cmdline.
@@ -36,6 +43,9 @@ anvil tx diff <HEX_A> <HEX_B>
 # One explicit edit per invocation; edits never reorder implicitly
 anvil tx edit add-input <TXID> <VOUT> <SCRIPTSIG-HEX> <SEQUENCE> --tx <HEX>
 anvil tx edit add-output <ADDRESS-OR-SCRIPT-HEX> <VALUE-SATS> --profile <NAME> --tx <HEX>
+anvil tx edit add-script-output <SCRIPT-HEX> <VALUE-SATS> --tx <HEX>
+anvil tx edit add-multisig-output --required <M> --pubkey <HEX> [--pubkey <HEX>...] <VALUE-SATS> --tx <HEX>
+anvil tx edit add-op-return <HEX_DATA> [--value SATS] --tx <HEX>
 anvil tx edit remove-input <IDX> --tx <HEX>
 anvil tx edit remove-output <IDX> --tx <HEX>
 anvil tx edit reorder-inputs <i1> <i2> ... --tx <HEX>   # a permutation of ALL indices
@@ -43,6 +53,11 @@ anvil tx edit reorder-outputs <i1> <i2> ... --tx <HEX>
 anvil tx edit set-version <N> --tx <HEX>
 anvil tx edit set-locktime <N> --tx <HEX>
 anvil tx edit set-sequence <IDX> <N> --tx <HEX>
+
+# Replay-mark convenience path: append the zero-value OP_RETURN mark
+anvil tx replay-mark <TX|-> --profile <NAME> \
+    (--default-mark | --payload-hex <HEX> | --message <TEXT>) \
+    [--prevout TXID:VOUT:SATS ...]
 
 # Script laboratory
 anvil script assemble "OP_RETURN 0xdeadbeef" [--mode minimal|non-minimal]
@@ -56,6 +71,18 @@ anvil address encode p2sh <HASH160> | p2sh-script <HEX> | p2wpkh <PUBKEY> \
     | p2sh-p2wpkh <PUBKEY> | p2wsh <SCRIPT-HEX> | p2tr <PUBKEY> --profile mainnet
 anvil key inspect <WIF|PRIVKEY-HEX|XPUB/XPRV> --profile mainnet
 anvil key inspect - --profile mainnet   # secret read from stdin (preferred)
+anvil key derive <XPRV|-> --path <BIP32-PATH>   # child xprv + fingerprints
+    # NOTE: stdout carries the secret child xprv by design (CLI composition);
+    # local-only, never pipe to logs/telemetry.
+
+# Signing: keys ALWAYS enter through stdin (`-` as the LAST argument); there
+# is no argv form for key material -- argv leaks via shell history and
+# /proc cmdline (spec section 18).
+anvil psbt sign <BASE64|HEX|-> --profile mainnet --input <IDX> [--input <IDX>...] \
+    [--path <BIP32-PATH>] -   # key (WIF or xprv) on stdin; signed PSBT on
+                              # stdout, per-input JSON summary on stderr
+anvil sign message <MESSAGE> --profile mainnet -   # key (WIF or xprv) on stdin;
+    # prints the Core-format base64 signature + the signing address
 
 # PSBT workbench (BIP 174): base64 or hex input, `-` reads standard input
 anvil psbt inspect <BASE64|HEX|-> --profile mainnet [--encoding base64|hex]
@@ -66,10 +93,18 @@ anvil psbt extract <BASE64|HEX|-> [--encoding base64|hex]
 anvil psbt edit add-input <TXID> <VOUT> <SEQUENCE> --psbt <BASE64|HEX|->
 anvil psbt edit add-output <ADDRESS-OR-SCRIPT-HEX> <VALUE-SATS> --profile <NAME>
     --psbt <BASE64|HEX|->
+anvil psbt edit add-script-output <SCRIPT-HEX> <VALUE-SATS> --psbt <BASE64|HEX|->
+anvil psbt edit add-multisig-output --required <M> --pubkey <HEX> [...] <VALUE-SATS>
+    --psbt <BASE64|HEX|->
+anvil psbt edit remove-input <IDX> --psbt <BASE64|HEX|->
+anvil psbt edit remove-output <IDX> --psbt <BASE64|HEX|->
 anvil psbt edit set-value <IDX> <SATS> --psbt <BASE64|HEX|->
 anvil psbt edit set-sequence <IDX> <N> --psbt <BASE64|HEX|->
 anvil psbt edit set-locktime <N> --psbt <BASE64|HEX|->
 anvil psbt edit add-op-return <HEX_DATA> [--value SATS] --psbt <BASE64|HEX|->
+anvil psbt edit replay-mark (--default-mark | --payload-hex <HEX> | --message <TEXT>)
+    --psbt <BASE64|HEX|->
+anvil psbt sign <BASE64|HEX|-> --profile mainnet --input 0 -   # key on stdin
 
 # Signature-hash laboratory: what a signature commits to (spec section 12)
 anvil sighash explain <TX-HEX|-> --input <IDX> --sighash-type <NAME>
@@ -99,6 +134,30 @@ None. No environment variables, no config files, no network.
 - `tx edit remove-input` may produce a structurally-parseable but
   consensus-invalid 0-input transaction; `tx validate` reports it. Decode is
   never presented as validation (spec section 7).
+- `tx edit add-script-output <SCRIPT-HEX>` puts the exact hex bytes on the
+  output as its scriptPubKey: no address decoding, arbitrary scripts, the
+  user's size and value.
+- `tx edit add-multisig-output` assembles the bare multisig scriptPubKey
+  `OP_<m> <keys...> OP_<n> OP_CHECKMULTISIG` (minimal encodings). Degenerate
+  shapes are refused explicitly: m in 1..=n, n at most 20 (the
+  CHECKMULTISIG consensus limit; there is no smaller silent cap), every key
+  parsed as a real public key. A key count above the 3-key standardness
+  limit is consensus-valid but non-standard to relay: accepted with the
+  `NonstandardBareMultisigKeys` warning, never refused.
+- `tx edit add-op-return <HEX_DATA>` appends a zero-value OP_RETURN output:
+  the same semantics as the `psbt edit` op (unrecoverable-value warning for
+  `--value`, 80-byte standardness warning, refusal past the 255-byte single
+  push). Both layers share one construction seam, so the encodings and the
+  warnings cannot drift apart.
+- `tx replay-mark` / `psbt edit replay-mark` append the zero-value OP_RETURN
+  mark and require exactly one payload source (`--payload-hex HEX`,
+  `--message TEXT`, or `--default-mark` for the documented 81-byte
+  domain-separation payload); there is no silent default. `tx replay-mark`
+  prints the marked hex on stdout and the JSON report on stderr: payload
+  size, vsize before/after, and the fee view (exact fee plus the floor rate
+  before/after when `--prevout TXID:VOUT:SATS` values cover every input -- a
+  zero-value mark never changes the fee in satoshis, only the rate), or
+  `unknown (N missing)`; never a fabricated number.
 - Profile names parse case-insensitively (`mainnet`, `MAINNET`, ...).
 
 ### PSBT
@@ -131,6 +190,10 @@ None. No environment variables, no config files, no network.
   signature metadata (partial signatures, final fields, taproot signatures)
   or raised a warning, the JSON report goes to stderr -- the same channel
   `tx edit` uses.
+- `psbt edit remove-input` / `remove-output` drop the transaction
+  entry AND its map together and re-validate map alignment; a removal that
+  discards an input carrying signature metadata (its own included) reports
+  the invalidation with index, metadata kind, and reason.
 - `psbt edit add-input` takes no scriptSig: a PSBT's unsigned transaction
   carries no scriptSigs, so the new input's scriptSig is always empty.
 - `psbt edit add-output` requires `--profile <NAME>`: an address target is
@@ -205,11 +268,90 @@ The extracted transaction can also be re-checked with the sighash lab:
 --sig <SIGHEX> --pubkey <KEY>` re-derives the digest and verifies the
 signature against it.
 
+## Signing
+
+- Keys enter through standard input only: the key argument slot accepts `-`
+  and refuses every other value with a usage error (2). There is no argv form
+  for key material at all -- argv leaks via shell history and /proc cmdline
+  (spec section 18). Key encodings: WIF or xprv; the encoding's version bytes
+  are checked against `--profile` (a wrong-network key is a data error, 3).
+- `psbt sign` signs each requested `--input` through anvil-sign (ECDSA,
+  RFC 6979 deterministic nonces) and prints the signed PSBT in the BIP 174
+  interchange format (base64) on stdout; the per-input summary (input type in
+  the inspector's vocabulary, whether a signature was added, warnings) goes
+  to stderr as JSON. The input's pinned sighash type is honored (unpinned
+  inputs sign with SIGHASH ALL). An input that already carries a partial
+  signature for the signing key is skipped with the typed warning
+  `existing_signature_kept`: the existing signer's data is never overwritten
+  (deterministic signing would reproduce it). Unsupported inputs (taproot,
+  P2WSH, multisig, unknown shapes) are typed data errors (3) naming every
+  blocked input and its class, matching the finalizer's refusal vocabulary --
+  taproot script-path inputs are refused this way, never signed.
+- `--path <BIP32-PATH>` derives the signing key from the xprv first (anvil
+  psbt sign only); a WIF carries no path and is refused when one is given.
+- `sign message` signs with Core's legacy `signmessage` format (recoverable
+  ECDSA, base64) and prints the signing address: the P2PKH address of the
+  key's public form in the encoding's compression convention, which Core's
+  `verifymessage` accepts. BIP 322 is not implemented (a separate protocol;
+  the legacy format ships).
+- `key derive` prints the child xprv, its fingerprint, and the parent
+  fingerprint. Its stdout is SECRET BY DESIGN (the command exists to produce
+  key material for CLI composition); local-only, never to logs/telemetry.
+  The child carries the input's network version bytes; derivation is
+  network-agnostic (BIP 32 only, no BIP 39/84 account logic).
+
+## Recipe: preventing BTC/XBT replay with an OP_RETURN mark
+
+The motivating workflow of the chain-profiles doc (spec section 15),
+first-class on this surface. Two chains share the UTXO set and the address
+formats, so a signature valid on one is valid on the other: anyone who sees
+your spend can rebroadcast it to the other chain. If the chains disagree on
+a consensus rule that ONE deliberately crafted transaction violates, that
+can no longer happen: the mark makes the transaction invalid on the
+restrictive chain while it stays consensus-valid on Bitcoin. The motivating
+form is a zero-value OP_RETURN carrying an 81-byte payload (the 84-byte
+minimally pushed script). The full recipe with per-step honesty notes lives
+in docs/CHAIN_PROFILES.md section 4; the shape:
+
+```sh
+# (wallet) export the unsigned spend as a PSBT -- needs the wallet
+anvil psbt inspect <UNSIGNED-BASE64> --profile mainnet          # local
+anvil psbt edit replay-mark --psbt <UNSIGNED-BASE64> \
+    --default-mark > marked.base64                              # local
+#    stderr: JSON report; the 81-byte default warns NonstandardOpReturnPayload
+#    (consensus-valid on Bitcoin, above the 80-byte standard relay limit).
+anvil psbt inspect "$(cat marked.base64)" --profile mainnet     # local
+# (wallet + hardware) import marked.base64, sign with the ordinary device,
+# export the signed PSBT -- the signatures are ordinary ones
+anvil psbt finalize <SIGNED-BASE64> > finalized.base64          # local
+anvil psbt extract "$(cat finalized.base64)" > marked-tx.hex    # local
+anvil tx validate "$(cat marked-tx.hex)" --profile mainnet      # local
+anvil tx decode "$(cat marked-tx.hex)" --profile mainnet        # the OP_RETURN row
+```
+
+- The mark payload is ALWAYS explicit: `--default-mark` (the documented
+  81-byte domain tag + zero padding), `--payload-hex HEX`, or
+  `--message TEXT`; exactly one, no silent default.
+- Raw-tx form: `anvil tx replay-mark <TX|-> --profile NAME [...]` marks a
+  raw transaction the same way and reports the fee/size delta on stderr.
+- Honest limits: whether the 81-byte mark violates the XBT chain's
+  restriction is NOT verified by the CLI (the replay analysis is the Phase 4
+  deliverable against pinned reference nodes); the CLI cannot yet convert a
+  raw unsigned transaction into a PSBT, so the hardware handoff runs through
+  the wallet's own PSBT export.
+
 ## Deferred
 
 - File-based input/output (spec section 18): stdin `-` covers scripting
   today, including every PSBT command; `--in`/`--out` file flags remain
   deferred.
+- A raw-unsigned-transaction -> PSBT construct seam: the recipe's hardware
+  handoff therefore runs through the wallet's PSBT export; the tx-level
+  mark/inspect path needs no PSBT.
+- BIP 322 message signatures and taproot script-path PSBT signing are not
+  deferred, just outside the shipped surface: `psbt sign` refuses taproot
+  (key-path and script-path) inputs with typed errors, and BIP 322 is a
+  separate protocol from the legacy `signmessage` format that ships.
 
 ## Exit codes
 

@@ -37,6 +37,7 @@ dependencies = [
  "anvil-keys",
  "anvil-psbt",
  "anvil-script",
+ "anvil-sign",
  "anyhow",
  "bitcoin",
  "clap",

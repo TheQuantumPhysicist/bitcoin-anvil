@@ -419,13 +419,15 @@ fn profile_names_parse_case_insensitively() {
             }
             crate::cli::TxSubcommand::Validate(_)
             | crate::cli::TxSubcommand::Diff(_)
-            | crate::cli::TxSubcommand::Edit(_) => panic!("wrong subcommand"),
+            | crate::cli::TxSubcommand::Edit(_)
+            | crate::cli::TxSubcommand::ReplayMark(_) => panic!("wrong subcommand"),
         },
         crate::cli::Command::Script(_)
         | crate::cli::Command::Address(_)
         | crate::cli::Command::Key(_)
         | crate::cli::Command::Psbt(_)
-        | crate::cli::Command::Sighash(_) => panic!("wrong command"),
+        | crate::cli::Command::Sighash(_)
+        | crate::cli::Command::Sign(_) => panic!("wrong command"),
     }
 }
 

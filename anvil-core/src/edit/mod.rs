@@ -13,9 +13,15 @@
 //!   transaction must pass the validity layer before any trust decision
 //!   (decode is not validation).
 
+mod op_return;
+
 use bitcoin::absolute::LockTime;
 use bitcoin::blockdata::transaction::Version;
 use bitcoin::{Sequence, Transaction, TxIn, TxOut};
+pub use op_return::{
+    OP_RETURN_PUSH_MAX, OP_RETURN_STANDARD_PAYLOAD_MAX, REPLAY_MARK_DEFAULT_PAYLOAD,
+    add_op_return_with_value, op_return_output, replay_mark,
+};
 use serde::Serialize;
 use thiserror::Error;
 
@@ -38,6 +44,29 @@ pub struct EditOutcome {
 pub struct EditReport {
     /// Tracked inputs whose signatures the edit invalidated.
     pub invalidated_inputs: Vec<InvalidatedInput>,
+    /// Warnings the caller must surface (spec section 9: a nonzero value on
+    /// an unspendable output cannot be recovered; a payload above a
+    /// standardness limit is non-standard to relay). Empty unless the op
+    /// constructs an output whose shape raises one.
+    pub warnings: Vec<EditWarning>,
+}
+
+/// Non-fatal conditions an edit must surface (spec section 9: warn, never
+/// refuse, a knowledgeable user). Shared vocabulary: the PSBT layer reports
+/// the same variants, so callers see one vocabulary across both layers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub enum EditWarning {
+    /// A nonzero value was assigned to an OP_RETURN output. An unspendable
+    /// output's value is forever lost to the miners.
+    NonzeroOpReturnValue,
+    /// An OP_RETURN payload above the 80-byte standardness limit. The
+    /// output is consensus-valid up to the push limit, but standard relay
+    /// policy rejects it, so wallets and nodes may refuse to handle the
+    /// transaction.
+    NonstandardOpReturnPayload,
+    /// A bare multisig output with more than 3 keys: consensus-valid, but
+    /// standard relay policy rejects the output class above 3 keys.
+    NonstandardBareMultisigKeys,
 }
 
 /// One tracked input's invalidated signature and why.
@@ -107,6 +136,14 @@ pub enum EditError {
         index: usize,
         /// Current output count.
         output_count: usize,
+    },
+    /// OP_RETURN data exceeds the largest single-push encoding.
+    #[error("OP_RETURN data of {len} bytes exceeds the {max} byte push limit")]
+    OpReturnDataTooLong {
+        /// Rejected data length.
+        len: usize,
+        /// Largest encodable length.
+        max: usize,
     },
 }
 
@@ -408,7 +445,10 @@ fn report(scope: InvalidationScope, signed: &[usize]) -> EditReport {
             })
             .collect(),
     };
-    EditReport { invalidated_inputs }
+    EditReport {
+        invalidated_inputs,
+        warnings: Vec::new(),
+    }
 }
 
 /// Validate the edited transaction: it must still decode from its own

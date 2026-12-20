@@ -4,6 +4,7 @@
 //! those seams and formats the results.
 
 pub mod edit;
+pub mod sign;
 
 use crate::cli::{Format, PsbtCommand, PsbtEncoding, PsbtInspectArgs, PsbtSubcommand};
 use crate::error::CliError;
@@ -21,6 +22,7 @@ pub fn run(command: PsbtCommand) -> Result<Output, CliError> {
         PsbtSubcommand::Finalize(args) => finalize(args),
         PsbtSubcommand::Extract(args) => extract(args),
         PsbtSubcommand::Edit(args) => edit::run(args),
+        PsbtSubcommand::Sign(args) => sign::run(args),
     }
 }
 

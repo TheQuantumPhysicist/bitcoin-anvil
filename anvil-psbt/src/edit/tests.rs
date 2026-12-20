@@ -2,10 +2,11 @@
 //! invalidation reports, OP_RETURN acceptance, shape validation, purity,
 //! and randomized preservation of unknown fields.
 
+use crate::EditWarning;
 use crate::edit::{
-    EditError, EditWarning, InvalidatedSignature, SignatureMetadata, add_input, add_op_return,
-    add_op_return_with_value, add_output, set_locktime, set_redeem_script, set_script_pubkey,
-    set_sequence, set_value, set_witness_script,
+    EditError, InvalidatedSignature, SignatureMetadata, add_input, add_op_return,
+    add_op_return_with_value, add_output, remove_input, remove_output, set_locktime,
+    set_redeem_script, set_script_pubkey, set_sequence, set_value, set_witness_script,
 };
 use crate::parse::parse_hex;
 use crate::roundtrip::to_hex;
@@ -381,4 +382,142 @@ fn locktime_forms() {
     let height = bitcoin::absolute::Height::from_consensus(750_000).unwrap();
     let outcome = set_locktime(&original, LockTime::from(height)).unwrap();
     assert_eq!(outcome.psbt.unsigned_tx.lock_time, LockTime::from(height));
+}
+
+/// remove_output on a BIP 174 vector: the transaction output and the
+/// output map go together, the surviving output map keeps its UTXO-side
+/// data, and the untouched input map (the fee seam's amounts) survives.
+#[test]
+fn remove_output_from_the_bip174_vector() {
+    let original =
+        crate::parse::parse_base64(crate::fixtures::BIP174_INPUT1_UTXO_STAGE_BASE64).unwrap();
+    let outcome = remove_output(&original, 0).unwrap();
+    assert_eq!(outcome.psbt.unsigned_tx.output.len(), 1);
+    assert_eq!(outcome.psbt.outputs.len(), 1);
+    // The survivor is the vector's second output (the P2SH one).
+    assert_eq!(
+        outcome.psbt.unsigned_tx.output[0].script_pubkey,
+        original.unsigned_tx.output[1].script_pubkey
+    );
+    // The input map is untouched.
+    assert!(outcome.psbt.inputs[0].non_witness_utxo.is_some());
+    // The vector input carries no signature metadata: nothing invalidated.
+    assert!(outcome.report.invalidated.is_empty());
+}
+
+/// remove_input on a BIP 174 vector whose input carries signature
+/// metadata: the removed input's OWN metadata is named in the report
+/// (spec section 8: clearly indicate which signatures are affected).
+#[test]
+fn remove_input_reports_the_destroyed_metadata() {
+    let original = unsigned_psbt_with_sig();
+    let outcome = remove_input(&original, 0).unwrap();
+    assert_eq!(outcome.psbt.unsigned_tx.input.len(), 0);
+    assert_eq!(outcome.psbt.inputs.len(), 0);
+    assert_eq!(
+        outcome.report.invalidated,
+        vec![InvalidatedSignature {
+            index: 0,
+            metadata: SignatureMetadata::PartialSigs,
+            reason: InvalidationReason::InputSetChanged,
+        }]
+    );
+}
+
+/// remove_output invalidates every input's signature metadata (signatures
+/// commit to the output set).
+#[test]
+fn remove_output_reports_output_set_invalidation() {
+    let original = unsigned_psbt_with_sig();
+    let outcome = remove_output(&original, 1).unwrap();
+    assert_eq!(outcome.psbt.unsigned_tx.output.len(), 1);
+    assert_eq!(
+        outcome.report.invalidated,
+        vec![InvalidatedSignature {
+            index: 0,
+            metadata: SignatureMetadata::PartialSigs,
+            reason: InvalidationReason::OutputSetChanged,
+        }]
+    );
+}
+
+/// remove_input preserves the surviving inputs' maps: two inputs, the
+/// first carrying a UTXO, remove the second, the first's map rides along.
+#[test]
+fn remove_input_keeps_survivor_maps() {
+    let original = unsigned_psbt_with_sig();
+    let txin = TxIn {
+        previous_output: OutPoint::new(
+            bitcoin::Txid::from_str(
+                "0102030405060708090a0b0c0d0e0f0102030405060708090a0b0c0d0e0f0102",
+            )
+            .unwrap(),
+            0,
+        ),
+        ..TxIn::default()
+    };
+    let grown = add_input(&original, txin, psbt::Input::default()).unwrap();
+    let outcome = remove_input(&grown.psbt, 1).unwrap();
+    assert_eq!(outcome.psbt.unsigned_tx.input.len(), 1);
+    assert_eq!(outcome.psbt.inputs.len(), 1);
+    assert!(outcome.psbt.inputs[0].non_witness_utxo.is_some());
+}
+
+/// Remove bounds are typed errors, never panics.
+#[test]
+fn remove_index_errors() {
+    let original = unsigned_psbt_with_sig();
+    assert_eq!(
+        remove_input(&original, 1).unwrap_err(),
+        EditError::InputIndex {
+            index: 1,
+            input_count: 1,
+        }
+    );
+    assert_eq!(
+        remove_output(&original, 2).unwrap_err(),
+        EditError::OutputIndex {
+            index: 2,
+            output_count: 2,
+        }
+    );
+}
+
+/// remove_input and remove_output are pure: the input PSBT's serialization
+/// is byte-identical after the call.
+#[test]
+fn remove_ops_are_pure() {
+    let original =
+        crate::parse::parse_base64(crate::fixtures::BIP174_INPUT1_UTXO_STAGE_BASE64).unwrap();
+    let fingerprint = to_hex(&original);
+    let _ = remove_output(&original, 0).unwrap();
+    let _ = remove_input(&original, 0).unwrap();
+    assert_eq!(to_hex(&original), fingerprint);
+}
+
+/// Randomized removals keep the maps aligned and never reorder the
+/// survivors (the removed index's neighbors shift by exactly one).
+#[rstest]
+#[trace]
+fn randomized_removals_stay_aligned(random_seed: u64) {
+    let mut rng = rng_from(random_seed);
+    let original = random_psbt(&mut rng);
+    let output_count = original.unsigned_tx.output.len();
+    let input_count = original.unsigned_tx.input.len();
+
+    let outcome = remove_output(&original, 0).unwrap();
+    assert_eq!(outcome.psbt.unsigned_tx.output.len(), output_count - 1);
+    assert_eq!(outcome.psbt.outputs.len(), output_count - 1);
+    assert_eq!(
+        outcome.psbt.unsigned_tx.output[..],
+        original.unsigned_tx.output[1..]
+    );
+
+    let outcome = remove_input(&outcome.psbt, 0).unwrap();
+    assert_eq!(outcome.psbt.unsigned_tx.input.len(), input_count - 1);
+    assert_eq!(outcome.psbt.inputs.len(), input_count - 1);
+    assert_eq!(
+        outcome.psbt.unsigned_tx.input[..],
+        original.unsigned_tx.input[1..]
+    );
 }
