@@ -31,3 +31,14 @@ AI-BUG-REPORTS
 # Regtest harness run artifacts (demo/regtest/run-regtest.sh): captured per
 # run under artifacts-<runid>/, evidence not source; kept on disk, not tracked.
 demo/regtest/artifacts-*
+
+# E2e harness run artifacts + app-build copies (demo/e2e/): captured per run,
+# evidence not source; kept on disk, not tracked.
+demo/e2e/artifacts/
+demo/e2e/app-build/
+demo/e2e/driver/target
+
+# Flutter tooling caches + generated build output (client/anvil-ui/): regenerable
+# by the toolchain; kept on disk, not tracked.
+client/anvil-ui/.dart_tool/
+client/anvil-ui/build/
