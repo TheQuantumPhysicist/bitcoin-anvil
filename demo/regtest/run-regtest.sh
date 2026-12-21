@@ -300,11 +300,9 @@ assert_jq "$ART_DIR/broadcast-dry.err" '.outcome.outcome' dry_run "dry run sends
 assert_jq "$ART_DIR/broadcast-dry.err" '.fee.exact.fee_sats' 100000 "dry run exact fee"
 assert_jq "$ART_DIR/broadcast-dry.err" '.inputs[0].rbf' true "dry run shows the RBF signal"
 
-# Real send. KNOWN SHIPPED DEFECT (reported, not fixable within this
-# change's ownership): the typed client parses sendrawtransaction's reply
-# as null while Core returns the txid string, so a SUCCESSFUL broadcast
-# exits 3 with a strict-parse refusal after the tx was accepted. The
-# node's mempool truth below is the oracle.
+# Real send. The typed client parses sendrawtransaction's txid reply as
+# the node's acceptance token, so a successful broadcast exits 0 with the
+# echoed txid in the outcome. The node's mempool truth below is the oracle.
 run_step broadcast-yes-txa "$ANVIL_BIN" rpc broadcast "$TX_A_SIGNED" --profile regtest \
     --config "$RPC_CONFIG" --prevout "$CB1:0:5000000000" --yes || true
 

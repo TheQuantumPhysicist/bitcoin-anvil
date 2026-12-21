@@ -92,6 +92,13 @@ fn bip32_vector1_master_tprv_inspects_on_every_testnet_profile() {
 #[test]
 fn mainnet_xprv_is_rejected_on_testnet_profiles() {
     for profile in ChainProfile::iter().filter(|p| *p != ChainProfile::Mainnet) {
+        // XBT keeps Bitcoin's BIP 32 versions by design (paulscode/btcd-blake2b
+        // chaincfg/params.go), so a mainnet xprv is VALID there, exactly like
+        // on Mainnet; the rejection sweep covers the test-version profiles.
+        if profile == ChainProfile::Xbt {
+            assert!(inspect(V1_XPRV, profile).is_ok());
+            continue;
+        }
         assert!(matches!(
             inspect(V1_XPRV, profile),
             Err(ExtendedKeyError::VersionMismatch { .. })
