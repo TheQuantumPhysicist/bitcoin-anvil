@@ -240,8 +240,10 @@ fn run_with(
 /// must be a permutation of `0..count`. The arrangement of original indices
 /// is tracked explicitly, so each move targets the position that currently
 /// holds the wanted element, and the tracked-signature list is remapped
-/// through every move. Reports of the moves are empty by core contract
-/// (reordering is user-committed), so the composed outcome's report is empty.
+/// through every move. Every move invalidates every tracked signature
+/// (signatures commit to the outpoint order), so the composed report is the
+/// last move's, with its indices remapped onto the final arrangement; an
+/// identity permutation changes nothing and reports nothing.
 fn apply_permutation(
     tx: &Transaction,
     order: &[usize],
@@ -280,6 +282,10 @@ fn apply_permutation(
     let mut arrangement: Vec<usize> = (0..count).collect();
     let mut current = tx.clone();
     let mut tracked_now = tracked.to_vec();
+    let mut report = anvil_core::EditReport {
+        invalidated_inputs: Vec::new(),
+        warnings: Vec::new(),
+    };
     for (target, &wanted) in order.iter().enumerate() {
         let from = arrangement
             .iter()
@@ -293,14 +299,19 @@ fn apply_permutation(
             }
             let moved = arrangement.remove(from);
             arrangement.insert(target, moved);
+            // Each move's report names every tracked signature; the last
+            // move's covers them all. Its indices are the pre-move
+            // positions, remapped once so they match the composed
+            // transaction's final arrangement.
+            report = outcome.report;
+            for entry in &mut report.invalidated_inputs {
+                entry.index = index_after_move(entry.index, from, target);
+            }
         }
     }
     Ok(anvil_core::EditOutcome {
         transaction: current,
-        report: anvil_core::EditReport {
-            invalidated_inputs: Vec::new(),
-            warnings: Vec::new(),
-        },
+        report,
     })
 }
 

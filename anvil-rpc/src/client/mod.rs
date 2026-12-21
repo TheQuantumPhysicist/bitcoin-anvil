@@ -167,6 +167,11 @@ pub fn expected_chain_name(profile: ChainProfile) -> &'static str {
         ChainProfile::Testnet4 => "testnet4",
         ChainProfile::Signet => "signet",
         ChainProfile::Regtest => "regtest",
+        // The reference node (Bitcoin Knots tag v29.4.1.knots20260508, a
+        // Bitcoin-chainparams build with the BLAKE2b feature
+        // flag-activated) reports Bitcoin's chain name; the fork keeps
+        // Bitcoin's identity (paulscode/btcd-blake2b chaincfg/params.go).
+        ChainProfile::Xbt => "main",
     }
 }
 

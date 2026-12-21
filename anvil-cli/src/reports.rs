@@ -8,9 +8,10 @@ use bitcoin::hex::DisplayHex as _;
 use std::time::Duration;
 
 /// `anvil tx decode` JSON envelope for the optional views. Without
-/// `--structure`/`--prevout`, JSON is the decode report alone; each view
-/// appears only when requested, so `--structure` alone keeps its historical
-/// `{transaction, structure}` shape.
+/// `--structure`/`--prevout`, JSON is the decode report alone (the shape
+/// the demo harness and regtest scripts consume); with either view the
+/// envelope carries them, plus the user-supplied profile label when one
+/// was given.
 #[derive(Debug, serde::Serialize)]
 pub struct DecodeEnvelope<'a> {
     /// Structured facts of the parsed transaction.
@@ -21,18 +22,27 @@ pub struct DecodeEnvelope<'a> {
     /// Fee view over the supplied prevout values (`--prevout`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fee: Option<FeeReport>,
+    /// The user-supplied profile label (the human channel's `profile:`
+    /// line); decode itself is profile-independent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
 }
 
-/// `anvil tx validate --prevout ...` JSON envelope: the validity report plus
-/// the fee view. Attached only when the transaction parsed -- with no parsed
-/// inputs there is no fee question to answer, and the parse error in the raw
-/// report is the verdict.
+/// `anvil tx validate` JSON envelope: the validity report plus the output
+/// context. The profile is a required flag of the command (the human
+/// channel always prints it), so the JSON always carries it; the fee view
+/// is attached only when the transaction parsed -- with no parsed inputs
+/// there is no fee question to answer, and the parse error in the
+/// validity report is the verdict.
 #[derive(Debug, serde::Serialize)]
 pub struct ValidityEnvelope<'a> {
     /// Layered validity status.
     pub validity: &'a anvil_core::ValidityReport,
+    /// The required profile label (the human channel's `profile:` line).
+    pub profile: String,
     /// Fee view over the supplied prevout values.
-    pub fee: FeeReport,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fee: Option<FeeReport>,
 }
 
 /// Fee display for `tx decode`/`tx validate` when `--prevout` values are
@@ -1076,8 +1086,10 @@ pub enum RpcBroadcastOutcome {
     DryRun,
     /// The node accepted the transaction.
     Sent {
-        /// The txid printed after the send (locally computed; the send
-        /// reply itself is null).
+        /// The node's echoed txid (its acceptance token:
+        /// sendrawtransaction's reply, parsed strictly as a Txid), not a
+        /// locally computed one; the report's summary `txid` field stays
+        /// the locally computed one.
         txid: String,
     },
 }

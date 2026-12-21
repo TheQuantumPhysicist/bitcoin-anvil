@@ -91,6 +91,16 @@ impl ChainProfile {
                 extended_public_key: [0x04, 0x35, 0x87, 0xCF],
                 extended_private_key: [0x04, 0x35, 0x83, 0x94],
             },
+            // The fork's chaincfg keeps BITCOIN's base58 version bytes
+            // unchanged (paulscode/btcd-blake2b `chaincfg/params.go`), so
+            // XBT addresses are byte-format-identical to BTC addresses.
+            ChainProfile::Xbt => VersionBytes {
+                pub_key_hash: 0x00,
+                script_hash: 0x05,
+                wif: 0x80,
+                extended_public_key: [0x04, 0x88, 0xB2, 0x1E],
+                extended_private_key: [0x04, 0x88, 0xAD, 0xE4],
+            },
         }
     }
 }

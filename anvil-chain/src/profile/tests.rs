@@ -21,6 +21,7 @@ fn every_variant_round_trips_through_display_and_parse() {
 #[case::testnet4(ChainProfile::Testnet4, "Testnet4")]
 #[case::signet(ChainProfile::Signet, "Signet")]
 #[case::regtest(ChainProfile::Regtest, "Regtest")]
+#[case::xbt(ChainProfile::Xbt, "Xbt")]
 fn display_name_is_the_variant_name(#[case] profile: ChainProfile, #[case] name: &str) {
     assert_eq!(profile.to_string(), name);
     assert_eq!(ChainProfile::from_str(name), Ok(profile));
@@ -39,6 +40,17 @@ fn profile_and_engine_network_map_onto_each_other(
 ) {
     assert_eq!(Network::from(profile), network);
     assert_eq!(ChainProfile::from(network), profile);
+}
+
+#[test]
+fn xbt_shares_the_mainnet_network_and_is_not_recovered_from_it() {
+    // The fork keeps Bitcoin's identity bytes (paulscode/btcd-blake2b
+    // chaincfg/params.go), so the profile-to-Network map is deliberately
+    // not injective: XBT maps onto the mainnet Network, and the inverse
+    // map names Mainnet because the engine Network cannot distinguish the
+    // two chains. XBT is reachable only as itself.
+    assert_eq!(Network::from(ChainProfile::Xbt), Network::Bitcoin);
+    assert_eq!(ChainProfile::from(Network::Bitcoin), ChainProfile::Mainnet);
 }
 
 #[test]

@@ -70,6 +70,7 @@ pub fn decode(args: TxDecodeArgs) -> Result<Output, CliError> {
                 transaction: &report,
                 structure: structure.as_ref(),
                 fee,
+                profile: args.profile.map(|profile| profile.to_string()),
             })?,
         },
         Format::Human => {
@@ -101,13 +102,11 @@ pub fn validate(args: TxValidateArgs) -> Result<Output, CliError> {
         }
     };
     let stdout = match args.format {
-        Format::Json => match fee {
-            Some(fee) => output::json(&ValidityEnvelope {
-                validity: &report,
-                fee,
-            })?,
-            None => output::json(&report)?,
-        },
+        Format::Json => output::json(&ValidityEnvelope {
+            validity: &report,
+            profile: args.profile.to_string(),
+            fee,
+        })?,
         Format::Human => crate::human::validity(&report, Some(args.profile), fee.as_ref()),
     };
     let exit_code = if has_error_layer(&report) {
@@ -145,11 +144,9 @@ fn structure_is_error(structure: &anvil_core::StructuralStatus) -> bool {
 /// `anvil tx diff`: field-level diff of two transactions. A non-empty diff is
 /// a successful result, not a failure.
 pub fn diff(args: TxDiffArgs) -> Result<Output, CliError> {
-    // Standard input can be read once per process, so at most one operand
-    // may be `-`; both would silently diff empty data.
-    if args.tx_a == "-" && args.tx_b == "-" {
-        return Err(CliError::msg("only one diff operand may be `-`"));
-    }
+    // Standard input can be read once per process: the shared seam refuses
+    // a second `-` operand (both would silently diff empty data).
+    super::single_stdin_operand(&[&args.tx_a, &args.tx_b])?;
     let raw_a = raw_tx(&args.tx_a)?;
     let raw_b = raw_tx(&args.tx_b)?;
     let tx_a = anvil_core::parse_tx(&raw_a).map_err(CliError::data)?;

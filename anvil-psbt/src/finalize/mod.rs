@@ -299,15 +299,31 @@ fn final_surface_complete(input: &psbt::Input, t: InputType) -> Result<(), Vec<B
 
 /// A P2SH redeem script or P2WSH witness script finalizes only as bare
 /// multisig (the shared `classify` seam answers the same shape question
-/// as `anvil-core`'s multisig check). Anything else (a P2PKH-shaped
-/// redeem, a custom script) has no signature-to-push mapping; the
-/// signature ordering would silently skip its non-key pushes and emit a
-/// consensus-invalid script.
+/// as `anvil-core`'s multisig check), and every push must parse as a
+/// public key through the same `key_parse` seam the signature orderer
+/// uses: a multisig-CLASSIFIED script's pushes are exactly its key
+/// slots, so a non-key push has no signature slot, no finalization path,
+/// and would emit a consensus-invalid spend. Anything else (a P2PKH-
+/// shaped redeem, a custom script) is refused the same way.
 fn recognized_multisig_shape(script: &ScriptBuf) -> Result<(), Vec<BlockageReason>> {
-    if classify(script) == ScriptClass::Multisig {
-        return Ok(());
+    if classify(script) != ScriptClass::Multisig {
+        return Err(vec![BlockageReason::UnsupportedScriptShape]);
     }
-    Err(vec![BlockageReason::UnsupportedScriptShape])
+    for item in anvil_script::disassemble(script) {
+        let data = match item.payload {
+            anvil_script::ItemPayload::Push { opcode: _, data } => data,
+            // The classified shape puts opcodes only at m, n, and
+            // CHECKMULTISIG; a truncated push never classifies multisig.
+            anvil_script::ItemPayload::Opcode(_)
+            | anvil_script::ItemPayload::Truncated { opcode: _ } => {
+                continue;
+            }
+        };
+        if key_parse::from_bytes(data).is_err() {
+            return Err(vec![BlockageReason::UnsupportedScriptShape]);
+        }
+    }
+    Ok(())
 }
 
 fn merge_final_fields(

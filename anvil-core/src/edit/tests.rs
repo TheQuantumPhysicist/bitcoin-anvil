@@ -225,8 +225,10 @@ fn reorder_moves_and_shifts() {
 }
 
 /// Signature invalidation table, pinned per spec section 8 semantics:
-/// output edits invalidate all tracked inputs; reorder and add-input
-/// invalidate none.
+/// every signature commits to the input vector's length and outpoint
+/// order (hashPrevouts / txIn serialization) and to the output
+/// serialization, so ANY set change -- add, remove, replace, or reorder
+/// on either side -- invalidates all tracked signatures.
 #[test]
 fn invalidation_table() {
     let tx = three_by_three();
@@ -268,25 +270,41 @@ fn invalidation_table() {
         );
     }
 
-    // Reorder is user-committed: no invalidation.
+    // Add/reorder are no different: the input vector they committed to
+    // (length, outpoint order) or the output serialization moved under
+    // every tracked signature. An identity reorder changes no bytes and
+    // reports nothing.
+    for (outcome, reason) in [
+        (
+            add_input(&tx, dummy_input(9), &signed).unwrap(),
+            InvalidationReason::InputSetChanged,
+        ),
+        (
+            reorder_input(&tx, 0, 2, &signed).unwrap(),
+            InvalidationReason::InputSetChanged,
+        ),
+        (
+            reorder_output(&tx, 0, 2, &signed).unwrap(),
+            InvalidationReason::OutputSetChanged,
+        ),
+    ] {
+        assert_eq!(
+            outcome.report.invalidated_inputs,
+            vec![
+                InvalidatedInput { index: 0, reason },
+                InvalidatedInput { index: 2, reason },
+            ]
+        );
+    }
     assert_eq!(
-        reorder_input(&tx, 0, 2, &signed).unwrap().report,
+        reorder_input(&tx, 1, 1, &signed).unwrap().report,
         EditReport {
             invalidated_inputs: vec![],
             warnings: vec![],
         }
     );
     assert_eq!(
-        reorder_output(&tx, 0, 2, &signed).unwrap().report,
-        EditReport {
-            invalidated_inputs: vec![],
-            warnings: vec![],
-        }
-    );
-
-    // Adding an input invalidates nothing.
-    assert_eq!(
-        add_input(&tx, dummy_input(9), &signed).unwrap().report,
+        reorder_output(&tx, 1, 1, &signed).unwrap().report,
         EditReport {
             invalidated_inputs: vec![],
             warnings: vec![],

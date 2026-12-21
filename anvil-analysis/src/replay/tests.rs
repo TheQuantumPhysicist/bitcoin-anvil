@@ -1,4 +1,7 @@
-use super::{AppendedOutput, MarkCoverage, OutputsRelation, ReplayVerdict, replay_exposure};
+use super::{
+    AppendedOutput, ChainRuleVerdict, MarkCoverage, OutputsRelation, ReplayVerdict,
+    chain_rule_verdict, replay_exposure,
+};
 use crate::test_util::{
     BIP143_P2WPKH_UNSIGNED_HEX, COINBIN_MAINNET_SIGNED_HEX, COINBIN_MAINNET_UNSIGNED_HEX,
     COINBIN_TESTNET_UNSIGNED_HEX, fixture_tx, random_bytes, random_range, random_seed,
@@ -8,8 +11,12 @@ use anvil_chain::ChainProfile;
 use anvil_core::{
     REPLAY_MARK_DEFAULT_PAYLOAD, add_op_return_with_value, remove_output, replay_mark,
 };
-use bitcoin::Amount;
+use bitcoin::absolute::LockTime;
+use bitcoin::blockdata::transaction::Version;
+use bitcoin::hashes::Hash;
+use bitcoin::{Amount, OutPoint, ScriptBuf, Sequence, Transaction, TxIn, TxOut, Txid, Witness};
 use rstest::rstest;
+use strum::IntoEnumIterator;
 
 const FIRST_PROFILE: ChainProfile = ChainProfile::Mainnet;
 const SECOND_PROFILE: ChainProfile = ChainProfile::Testnet3;
@@ -256,5 +263,315 @@ fn randomized_marked_variant_is_always_marked(random_seed: u64) {
             }
             other => panic!("a marked variant must be Marked, got {other:?}"),
         }
+    }
+}
+
+/// The analysis reads outputs only; the input is an all-zeros stand-in.
+fn dummy_outpoint() -> OutPoint {
+    OutPoint {
+        txid: Txid::all_zeros(),
+        vout: 0,
+    }
+}
+
+/// A one-input transaction whose single output carries `script_bytes`.
+fn tx_with_output(script_bytes: &[u8]) -> Transaction {
+    Transaction {
+        version: Version::ONE,
+        lock_time: LockTime::from_consensus(0),
+        input: vec![TxIn {
+            previous_output: dummy_outpoint(),
+            script_sig: ScriptBuf::new(),
+            sequence: Sequence::from_consensus(0),
+            witness: Witness::new(),
+        }],
+        output: vec![TxOut {
+            value: Amount::ZERO,
+            script_pubkey: ScriptBuf::from_bytes(script_bytes.to_vec()),
+        }],
+    }
+}
+
+/// The XBT verdict for a single-output transaction.
+fn xbt_verdict_of(script_bytes: &[u8]) -> ChainRuleVerdict {
+    chain_rule_verdict(&tx_with_output(script_bytes), ChainProfile::Xbt)
+}
+
+/// OP_RETURN + OP_PUSHDATA1 + one length byte + `payload_len` zero bytes:
+/// the replay-mark recipe's minimally pushed form for payloads above 75
+/// bytes, so the FULL script size is 3 + payload_len.
+fn op_return_pushdata1_script(payload_len: usize) -> Vec<u8> {
+    let len_byte = u8::try_from(payload_len).expect("a single-push length");
+    let mut script = vec![0x6a, 0x4c, len_byte];
+    script.resize(3 + payload_len, 0x00);
+    script
+}
+
+/// A script whose SECOND byte is the OP_RETURN value: one direct push
+/// (opcode 0x01) of a payload starting with 0x6a, then padding. The
+/// reference classifies by the FIRST script byte, the opcode byte, so this
+/// is a push script under the 34-byte cap, not an OP_RETURN script.
+fn push_script_framing_op_return_value(total_len: usize) -> Vec<u8> {
+    let mut script = vec![0x01, 0x6a];
+    script.resize(total_len, 0x00);
+    script
+}
+
+#[test]
+fn restriction_boundary_table() {
+    // The 34/83 boundary table of the XBT output-size restriction, pinned
+    // to the Knots reference's CheckOutputSizes (bitcoinknots/bitcoin PR
+    // #359; consensus.h MAX_OUTPUT_SCRIPT_SIZE{34}, MAX_OUTPUT_DATA_SIZE{83}).
+    // Non-OP_RETURN scripts: the FULL scriptPubKey size against 34.
+    assert_eq!(xbt_verdict_of(&[0x51; 34]), ChainRuleVerdict::Satisfied);
+    assert_eq!(
+        xbt_verdict_of(&[0x51; 35]),
+        ChainRuleVerdict::XbtRestrictionViolated {
+            output_index: 0,
+            size: 35,
+            limit: 34
+        }
+    );
+    // OP_RETURN scripts (decided by the FIRST byte): the full size against 83.
+    // 80 payload bytes make the 83-byte script, exactly at the cap.
+    assert_eq!(
+        xbt_verdict_of(&op_return_pushdata1_script(80)),
+        ChainRuleVerdict::Satisfied
+    );
+    // 81 payload bytes make the 84-byte script: the recipe's canonical mark,
+    // one byte over the cap.
+    assert_eq!(
+        xbt_verdict_of(&op_return_pushdata1_script(81)),
+        ChainRuleVerdict::XbtRestrictionViolated {
+            output_index: 0,
+            size: 84,
+            limit: 83
+        }
+    );
+    // An empty script carries no byte to classify and passes.
+    assert_eq!(xbt_verdict_of(&[]), ChainRuleVerdict::Satisfied);
+}
+
+#[test]
+fn op_return_classification_is_the_first_byte_alone() {
+    // The reference compares scriptPubKey[0] against the OP_RETURN opcode:
+    // a push merely FRAMING that byte value is classified by its first
+    // byte (the push opcode), so the 34-byte cap applies to it.
+    assert_eq!(
+        xbt_verdict_of(&push_script_framing_op_return_value(34)),
+        ChainRuleVerdict::Satisfied
+    );
+    assert_eq!(
+        xbt_verdict_of(&push_script_framing_op_return_value(35)),
+        ChainRuleVerdict::XbtRestrictionViolated {
+            output_index: 0,
+            size: 35,
+            limit: 34
+        }
+    );
+    // And the reverse: a first-byte 0x6a script is the OP_RETURN class even
+    // when its tail is not a well-formed push, so the 83-byte cap applies.
+    assert_eq!(xbt_verdict_of(&[0x6a; 83]), ChainRuleVerdict::Satisfied);
+    assert_eq!(
+        xbt_verdict_of(&[0x6a; 84]),
+        ChainRuleVerdict::XbtRestrictionViolated {
+            output_index: 0,
+            size: 84,
+            limit: 83
+        }
+    );
+}
+
+#[test]
+fn the_first_violating_output_names_the_verdict() {
+    // A satisfied output followed by a violating one: the verdict names
+    // the FIRST violating output's index.
+    let mut tx = tx_with_output(&[0x51; 34]);
+    tx.output.push(TxOut {
+        value: Amount::ZERO,
+        script_pubkey: ScriptBuf::from_bytes(vec![0x51; 35]),
+    });
+    assert_eq!(
+        chain_rule_verdict(&tx, ChainProfile::Xbt),
+        ChainRuleVerdict::XbtRestrictionViolated {
+            output_index: 1,
+            size: 35,
+            limit: 34
+        }
+    );
+}
+
+#[test]
+fn only_xbt_enforces_the_restriction() {
+    // The canonical mark's 84-byte script violates ONLY where the
+    // restriction is profile data (XBT); the Bitcoin-family profiles carry
+    // no consensus output-size rule, so their verdict is Satisfied by
+    // definition, over every profile the enum can ever name.
+    let script = op_return_pushdata1_script(81);
+    for profile in ChainProfile::iter() {
+        let verdict = chain_rule_verdict(&tx_with_output(&script), profile);
+        match profile {
+            ChainProfile::Xbt => {
+                assert_eq!(
+                    verdict,
+                    ChainRuleVerdict::XbtRestrictionViolated {
+                        output_index: 0,
+                        size: 84,
+                        limit: 83
+                    }
+                );
+            }
+            ChainProfile::Mainnet
+            | ChainProfile::Testnet3
+            | ChainProfile::Testnet4
+            | ChainProfile::Signet
+            | ChainProfile::Regtest => {
+                assert_eq!(
+                    verdict,
+                    ChainRuleVerdict::Satisfied,
+                    "{profile:?} carries no restriction"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn the_recipes_marked_tx_is_xbt_violated_and_bitcoin_satisfied() {
+    // The motivating workflow in ONE verdict: the Coinbin fixture spend
+    // marked through the replay-mark seam, exposed against (Mainnet, Xbt).
+    // The canonical mark's script is OP_RETURN + OP_PUSHDATA1 + length +
+    // 81 payload bytes = 84 bytes: consensus-invalid on XBT (over the
+    // 83-byte OP_RETURN cap, Knots PR #359) and, on Bitcoin, at most a
+    // standardness question (no consensus output-size rule exists there).
+    let original = fixture_tx(COINBIN_MAINNET_UNSIGNED_HEX);
+    let marked = replay_mark(&original, &REPLAY_MARK_DEFAULT_PAYLOAD, &[])
+        .expect("the mark appends one output")
+        .transaction;
+    let report = replay_exposure(&original, &marked, ChainProfile::Mainnet, ChainProfile::Xbt);
+    assert_eq!(
+        report.verdict,
+        ReplayVerdict::Marked {
+            coverage: MarkCoverage {
+                canonical_marks: 1,
+                other_marks: 0,
+            },
+        }
+    );
+    assert_eq!(
+        report.second_profile_rule_verdict,
+        ChainRuleVerdict::XbtRestrictionViolated {
+            output_index: 1,
+            size: 84,
+            limit: 83
+        }
+    );
+    assert_eq!(
+        report.first_profile_rule_verdict,
+        ChainRuleVerdict::Satisfied
+    );
+}
+
+#[test]
+fn a_small_mark_stays_xbt_satisfied() {
+    // The mechanism's honest edge: only a script BEYOND the caps violates.
+    // A 19-byte payload makes a 21-byte OP_RETURN script, inside XBT's
+    // 83-byte cap, so that mark alone does not break XBT replay.
+    let original = fixture_tx(COINBIN_MAINNET_UNSIGNED_HEX);
+    let marked = replay_mark(&original, b"twenty-byte payload", &[])
+        .expect("the mark appends one output")
+        .transaction;
+    let report = replay_exposure(&original, &marked, ChainProfile::Mainnet, ChainProfile::Xbt);
+    assert_eq!(
+        report.verdict,
+        ReplayVerdict::Marked {
+            coverage: MarkCoverage {
+                canonical_marks: 0,
+                other_marks: 1,
+            },
+        }
+    );
+    assert_eq!(
+        report.second_profile_rule_verdict,
+        ChainRuleVerdict::Satisfied
+    );
+}
+
+/// Random outputs of random sizes 0..=100 bytes; roughly half start with
+/// the OP_RETURN opcode byte, so both limit classes meet random sizes.
+fn random_rule_test_tx(rng: &mut impl randomness::Rng, output_count: usize) -> Transaction {
+    let output = (0..output_count)
+        .map(|_| {
+            let len = random_range(rng, 0..=100usize);
+            let mut script = random_bytes(rng, len);
+            if len > 0 && random_range(rng, 0..=1usize) == 0 {
+                script[0] = 0x6a;
+            }
+            TxOut {
+                value: Amount::ZERO,
+                script_pubkey: ScriptBuf::from_bytes(script),
+            }
+        })
+        .collect();
+    Transaction {
+        version: Version::ONE,
+        lock_time: LockTime::from_consensus(0),
+        input: vec![TxIn {
+            previous_output: dummy_outpoint(),
+            script_sig: ScriptBuf::new(),
+            sequence: Sequence::from_consensus(0),
+            witness: Witness::new(),
+        }],
+        output,
+    }
+}
+
+/// Direct transcription of the C++ for comparison, with the two limits
+/// spelled: every output's scriptPubKey at most `script_max` bytes except
+/// first-byte-0x6a outputs at most `data_max`, empty scripts skipped, full
+/// size compared, first violation returned.
+fn reference_check_output_sizes(
+    tx: &Transaction,
+    script_max: usize,
+    data_max: usize,
+) -> ChainRuleVerdict {
+    for (output_index, output) in tx.output.iter().enumerate() {
+        let bytes = output.script_pubkey.as_bytes();
+        if bytes.is_empty() {
+            continue;
+        }
+        let max_size = if bytes[0] == 0x6a {
+            data_max
+        } else {
+            script_max
+        };
+        if bytes.len() > max_size {
+            return ChainRuleVerdict::XbtRestrictionViolated {
+                output_index,
+                size: bytes.len(),
+                limit: max_size,
+            };
+        }
+    }
+    ChainRuleVerdict::Satisfied
+}
+
+#[rstest]
+#[trace]
+fn randomized_verdicts_match_the_reference_transcription(random_seed: u64) {
+    let mut rng = rng_from(random_seed);
+    for _ in 0..64 {
+        let output_count = random_range(&mut rng, 0..=4usize);
+        let tx = random_rule_test_tx(&mut rng, output_count);
+        assert_eq!(
+            chain_rule_verdict(&tx, ChainProfile::Xbt),
+            reference_check_output_sizes(&tx, 34, 83)
+        );
+        // No Bitcoin-family profile carries a consensus output-size rule,
+        // whatever the bytes.
+        assert_eq!(
+            chain_rule_verdict(&tx, ChainProfile::Mainnet),
+            ChainRuleVerdict::Satisfied
+        );
     }
 }

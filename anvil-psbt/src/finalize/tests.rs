@@ -314,6 +314,52 @@ fn p2sh_p2pkh_redeem_is_unsupported_shape() {
     }
 }
 
+/// A multisig-CLASSIFIED script whose middle push does not parse as a
+/// public key is refused as an unsupported shape, never finalized: the
+/// signature orderer would silently skip the non-key push and emit a
+/// consensus-invalid spend (an m-of-n spend with fewer verifying
+/// signatures than m).
+#[test]
+fn multisig_with_non_key_push_is_unsupported_shape() {
+    let mut psbt = parse_hex(crate::fixtures::BIP174_INPUT1_SIGHASH_ALL_HEX).unwrap();
+    psbt.inputs[0].witness_utxo = Some(bitcoin::TxOut {
+        value: bitcoin::Amount::from_sat(199_999_699),
+        script_pubkey: ScriptBuf::from_hex("a9143545e6e33b832c47050f24d3eeb93c9c03948bc787")
+            .unwrap(),
+    });
+    // 2-of-2 shape: one valid pubkey push, one 33-byte push that is not a
+    // key (0x99 is no pubkey prefix), plus the signature for the valid
+    // key -- exactly the material the silent path would finalize with.
+    let (key, sig) = random_partial_sig(&mut rng_from(31));
+    let garbage = [0x99u8; 33];
+    psbt.inputs[0].redeem_script = Some(
+        bitcoin::ScriptBuf::builder()
+            .push_opcode(bitcoin::opcodes::all::OP_PUSHNUM_2)
+            .push_slice(push_bytes(&key.to_bytes()))
+            .push_slice(push_bytes(&garbage))
+            .push_opcode(bitcoin::opcodes::all::OP_PUSHNUM_2)
+            .push_opcode(bitcoin::opcodes::all::OP_CHECKMULTISIG)
+            .into_script(),
+    );
+    psbt.inputs[0].partial_sigs.insert(key, sig);
+
+    let error = finalize(&psbt).unwrap_err();
+    match error {
+        crate::finalize::FinalizeError::NotFinalizable { blockages } => {
+            assert_eq!(blockages[0].input_type, InputType::P2sh);
+            assert_eq!(blockages[0].reason, BlockageReason::UnsupportedScriptShape);
+        }
+        other => panic!("expected NotFinalizable, got {other:?}"),
+    }
+
+    // The preview reports the blockage too.
+    let report = finalizability(&psbt);
+    assert!(matches!(
+        report.inputs[0].status,
+        FinalizableStatus::Blocked(_)
+    ));
+}
+
 /// A P2SH input whose redeem script IS bare multisig still demands
 /// every script key's signature: zero signatures report the missing
 /// field, never an empty (invalid) scriptSig.

@@ -103,9 +103,9 @@ fn regtest_harness_scenario() {
     assert_eq!(dry["inputs"][0]["rbf"], Value::Bool(true));
 
     // Broadcast accepted: the node's mempool holds TX_A at the exact fee.
-    // (The `--yes` CLI step exits 3 on success: the typed client parses
-    // Core's txid reply as null, a shipped defect reported upstream. The
-    // mempool truth is the oracle here and in the script.)
+    // (The `--yes` CLI step exits 0 on success: the typed client parses
+    // Core's txid reply as the acceptance token. The mempool truth is the
+    // oracle here and in the script.)
     let txa = artifact(&artifacts, "mempool-txa");
     assert!(
         txa["error"].is_null(),

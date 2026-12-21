@@ -33,6 +33,15 @@ pub enum ChainProfile {
     Signet,
     /// Bitcoin regtest, integration testing only.
     Regtest,
+    /// The Bitcoin Knots BLAKE2b PoW hardfork chain ("XBT", the spec
+    /// section 15 investigation profile). Wire and address identity are
+    /// byte-identical to Bitcoin mainnet by design: the fork's chaincfg
+    /// (paulscode/btcd-blake2b `chaincfg/params.go`) keeps Bitcoin's network
+    /// magic, base58 version bytes, and bech32 HRP unchanged, so an XBT
+    /// address is byte-format-identical to a BTC address. The
+    /// chain-specific consensus data (the BLAKE2b hardfork, the output-size
+    /// restriction) lives in `consensus_rules`.
+    Xbt,
 }
 
 /// Error decoding a chain profile from text.
@@ -55,14 +64,20 @@ fn profile_parse_error(input: &str) -> ProfileParseError {
 impl From<ChainProfile> for Network {
     /// Map to the engine's network type.
     ///
-    /// bitcoin 0.32's `Network` carries all five variants and `Network::Testnet`
-    /// is testnet3, so the map is 1:1. Upstream plans to fold the testnet
-    /// variants into one versioned variant; that change stops this exhaustive
-    /// match from compiling and forces a re-review instead of a silent wrong
-    /// mapping.
+    /// bitcoin 0.32's `Network` carries the Bitcoin-family variants and
+    /// `Network::Testnet` is testnet3, so the Bitcoin-family map is 1:1.
+    /// Upstream plans to fold the testnet variants into one versioned
+    /// variant; that change stops this exhaustive match from compiling and
+    /// forces a re-review instead of a silent wrong mapping.
+    ///
+    /// The map is deliberately NOT injective: XBT keeps Bitcoin mainnet's
+    /// identity bytes (paulscode/btcd-blake2b `chaincfg/params.go`), so it
+    /// maps onto `Network::Bitcoin` too. The engine `Network` drives byte
+    /// formats only; chain identity is the profile, never recovered from a
+    /// `Network`.
     fn from(profile: ChainProfile) -> Self {
         match profile {
-            ChainProfile::Mainnet => Network::Bitcoin,
+            ChainProfile::Mainnet | ChainProfile::Xbt => Network::Bitcoin,
             ChainProfile::Testnet3 => Network::Testnet,
             ChainProfile::Testnet4 => Network::Testnet4,
             ChainProfile::Signet => Network::Signet,
@@ -72,8 +87,11 @@ impl From<ChainProfile> for Network {
 }
 
 impl From<Network> for ChainProfile {
-    /// Inverse of the profile-to-engine map; bitcoin 0.32's `Network` covers
-    /// every profile, so the conversion is total and lossless.
+    /// Map from the engine's network type to the Bitcoin-family profile
+    /// with those identity bytes. Total over bitcoin 0.32's `Network`, and
+    /// the inverse of the profile-to-engine map except for XBT: XBT shares
+    /// Bitcoin mainnet's identity bytes by design, so `Network::Bitcoin`
+    /// names [`ChainProfile::Mainnet`] and XBT is reachable only as itself.
     fn from(network: Network) -> Self {
         match network {
             Network::Bitcoin => ChainProfile::Mainnet,

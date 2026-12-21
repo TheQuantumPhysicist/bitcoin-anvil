@@ -8,6 +8,6 @@ mod profile;
 mod versions;
 
 pub use params::Params;
-pub use policy::{ConsensusRules, PolicyLimits};
+pub use policy::{Blake2bHardfork, ConsensusRules, OutputSizeLimit, PolicyLimits};
 pub use profile::{ChainProfile, ProfileParseError};
 pub use versions::{VersionBytes, VersionClass, VersionValue};

@@ -38,6 +38,11 @@ impl ChainProfile {
     /// - HRP: BIP 173 and BIP 350 ("bc" / "tb" / "bcrt"); Bitcoin Core uses
     ///   "tb" for testnet3, testnet4, and signet alike.
     /// - RPC ports: Bitcoin Core `src/chainparamsbase.cpp`.
+    /// - XBT: the fork keeps Bitcoin mainnet's identity bytes unchanged
+    ///   (paulscode/btcd-blake2b `chaincfg/params.go`: same magic, base58
+    ///   versions, and HRP), and the reference node is Bitcoin Knots at tag
+    ///   `v29.4.1.knots20260508`, a Bitcoin-chainparams build, so the same
+    ///   mainnet port applies.
     ///
     /// The version bytes come from the profile's table (`versions` module),
     /// the single home of those constants; only magic, HRP, and port are
@@ -94,6 +99,19 @@ impl ChainProfile {
                 extended_private_key_version: versions.extended_private_key,
                 bech32_hrp: "bcrt",
                 default_rpc_port: 18443,
+            },
+            // The fork's chaincfg keeps BITCOIN's magic and HRP unchanged
+            // (paulscode/btcd-blake2b `chaincfg/params.go`), so XBT is
+            // wire-identical to the Mainnet arm above.
+            ChainProfile::Xbt => Params {
+                network_magic: Magic::BITCOIN,
+                p2pkh_address_version: versions.pub_key_hash,
+                p2sh_address_version: versions.script_hash,
+                wif_version: versions.wif,
+                extended_public_key_version: versions.extended_public_key,
+                extended_private_key_version: versions.extended_private_key,
+                bech32_hrp: "bc",
+                default_rpc_port: 8332,
             },
         }
     }

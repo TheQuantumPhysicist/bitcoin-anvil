@@ -25,10 +25,11 @@ pub enum CliError {
     /// typed cause.
     #[error("{0}")]
     ProbeTransport(#[source] anvil_node::ProbeError),
-    /// The RPC transport failed mid-call: the socket died, the deadline
-    /// expired, or the HTTP framing was violated (the phase is named by
-    /// the error's own Display); exit code 4, same reasoning as
-    /// `ProbeTransport`.
+    /// The RPC transport failed mid-call: the socket died or the call ran
+    /// past its deadline (the phase is named by the error's own Display);
+    /// exit code 4, same reasoning as `ProbeTransport`. HTTP framing
+    /// violations and unparseable node responses are NOT this class:
+    /// hostile peer bytes are data, never logic, so they exit 3.
     #[error("{0}")]
     RpcTransport(#[source] anvil_rpc::TransportError),
 }

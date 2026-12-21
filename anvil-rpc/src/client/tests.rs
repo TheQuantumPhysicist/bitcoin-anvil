@@ -220,4 +220,7 @@ fn chain_name_table_is_pinned() {
     assert_eq!(expected_chain_name(ChainProfile::Testnet4), "testnet4");
     assert_eq!(expected_chain_name(ChainProfile::Signet), "signet");
     assert_eq!(expected_chain_name(ChainProfile::Regtest), "regtest");
+    // XBT rides a Bitcoin-chainparams reference node, so it reports
+    // Bitcoin's chain name like Mainnet does.
+    assert_eq!(expected_chain_name(ChainProfile::Xbt), "main");
 }

@@ -15,6 +15,12 @@ use strum::IntoEnumIterator;
 /// - HRP: BIP 173 ("bc", "tb", "bcrt"); Bitcoin Core sets "tb" for testnet3,
 ///   testnet4, and signet alike, and BIP 350 keeps "tb" for taproot.
 /// - RPC ports: Bitcoin Core `src/chainparamsbase.cpp`.
+/// - XBT: the fork's chaincfg keeps Bitcoin mainnet's identity bytes
+///   unchanged (paulscode/btcd-blake2b `chaincfg/params.go`: same magic,
+///   base58 versions, HRP), and the reference node (Bitcoin Knots tag
+///   `v29.4.1.knots20260508`, a Bitcoin-chainparams build) keeps the
+///   mainnet RPC port, so the XBT table equals the mainnet table by
+///   design, not by accident.
 #[rstest]
 #[trace]
 #[case::mainnet(
@@ -82,6 +88,22 @@ use strum::IntoEnumIterator;
         default_rpc_port: 18443,
     },
 )]
+#[case::xbt(
+    ChainProfile::Xbt,
+    // The fork's chaincfg keeps Bitcoin mainnet's identity bytes
+    // unchanged (paulscode/btcd-blake2b `chaincfg/params.go`), so the
+    // expected table IS the mainnet table.
+    Params {
+        network_magic: Magic::from_bytes([0xF9, 0xBE, 0xB4, 0xD9]),
+        p2pkh_address_version: 0x00,
+        p2sh_address_version: 0x05,
+        wif_version: 0x80,
+        extended_public_key_version: [0x04, 0x88, 0xB2, 0x1E],
+        extended_private_key_version: [0x04, 0x88, 0xAD, 0xE4],
+        bech32_hrp: "bc",
+        default_rpc_port: 8332,
+    },
+)]
 fn params_match_known_good_constants(#[case] profile: ChainProfile, #[case] expected: Params) {
     assert_eq!(profile.params(), expected);
 }
@@ -134,14 +156,33 @@ fn params_are_const_constructible() {
 }
 
 #[test]
+fn xbt_identity_is_bitcoin_mainnets_by_design() {
+    // THE fork's defining fact: paulscode/btcd-blake2b chaincfg/params.go
+    // keeps Bitcoin's network magic, base58 version bytes, and bech32 HRP
+    // unchanged, so an XBT address is byte-format-identical to a BTC
+    // address. Pinned here so a future params edit cannot silently break
+    // address-portable wallet workflows across the two chains.
+    assert_eq!(ChainProfile::Xbt.params(), ChainProfile::Mainnet.params());
+}
+
+#[test]
 fn every_profile_has_pairwise_distinct_params() {
     for (index, a) in ChainProfile::iter().enumerate() {
         for b in ChainProfile::iter().skip(index + 1) {
-            assert_ne!(
-                a.params(),
-                b.params(),
-                "{a:?} and {b:?} share full identity"
-            );
+            // XBT is byte-identical to mainnet BY DESIGN (the fork keeps
+            // Bitcoin's identity bytes; pinned in the table above and in
+            // xbt_identity_is_bitcoin_mainnets_by_design), so exactly that
+            // one pair sits outside the distinctness invariant.
+            let same_by_design = a == ChainProfile::Mainnet && b == ChainProfile::Xbt;
+            if same_by_design {
+                assert_eq!(a.params(), b.params());
+            } else {
+                assert_ne!(
+                    a.params(),
+                    b.params(),
+                    "{a:?} and {b:?} share full identity"
+                );
+            }
         }
     }
 }

@@ -653,6 +653,11 @@ pub fn psbt_inspect(report: &anvil_psbt::InspectReport, fee: &FeeReport) -> Stri
         ));
         for warning in &input.warnings {
             match warning {
+                // - Unreachable through this CLI today: the psbt inspect
+                //   fee seam refuses the substituted non-witness UTXO
+                //   (exit 3) before any rendering.
+                // - The arm stays exhaustive over the report type, so a
+                //   future renderer caller stays covered.
                 anvil_psbt::InputWarning::NonWitnessUtxoTxidMismatch {
                     outpoint_txid,
                     utxo_txid,

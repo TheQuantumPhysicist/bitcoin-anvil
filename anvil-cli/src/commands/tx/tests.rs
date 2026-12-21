@@ -87,11 +87,30 @@ fn decode_human_profile_context_line() {
     })
     .expect("fixture decodes");
     assert!(output.stdout.starts_with("profile: Mainnet\n"));
-    // JSON stays the raw report struct: no profile envelope.
+    // JSON stays the raw report struct when no view is requested: the
+    // demo harness and regtest scripts consume this exact shape.
     let json = decode(decode_args(BIP143_P2WPKH_UNSIGNED_HEX, Format::Json, false))
         .expect("fixture decodes");
     let parsed: Value = serde_json::from_str(&json.stdout).expect("valid JSON");
     assert!(parsed.get("profile").is_none());
+}
+
+/// The envelope (structure or fee view present) carries the user-supplied
+/// profile label, matching the human channel's `profile:` line.
+#[test]
+fn decode_envelope_carries_the_profile_label() {
+    let json = decode(TxDecodeArgs {
+        tx: BIP143_P2WPKH_UNSIGNED_HEX.to_owned(),
+        profile: Some(anvil_chain::ChainProfile::Mainnet),
+        structure: true,
+        format: Format::Json,
+        prevout: Vec::new(),
+    })
+    .expect("fixture decodes");
+    let parsed: Value = serde_json::from_str(&json.stdout).expect("valid JSON");
+    assert_eq!(parsed["profile"], "Mainnet");
+    assert!(parsed["transaction"]["txid"].is_string());
+    assert!(parsed["structure"].is_object());
 }
 
 #[test]
@@ -277,9 +296,12 @@ fn validate_unparseable_tx_with_prevout_omits_fee() {
     .expect("validate completes on parseable-but-broken input");
     assert_eq!(output.exit_code, 3);
     let parsed: Value = serde_json::from_str(&output.stdout).expect("valid JSON");
-    assert_eq!(parsed["parse"], serde_json::json!({"Error": "Truncated"}));
+    assert_eq!(
+        parsed["validity"]["parse"],
+        serde_json::json!({"Error": "Truncated"})
+    );
     assert!(parsed.get("fee").is_none());
-    assert!(parsed.get("validity").is_none());
+    assert_eq!(parsed["profile"], "Mainnet");
 }
 
 #[test]
@@ -309,9 +331,15 @@ fn validate_error_layer_yields_exit_code_three() {
     .expect("validate completes on parseable-but-broken input");
     assert_eq!(output.exit_code, 3);
     let parsed: Value = serde_json::from_str(&output.stdout).expect("valid JSON");
-    assert_eq!(parsed["parse"], serde_json::json!({"Error": "Truncated"}));
-    assert_eq!(parsed["structure"], "NotReached");
-    assert_eq!(parsed["signatures"], "NotReached");
+    // The envelope always carries the required profile label; the fee view
+    // is absent because no input parsed to cover.
+    assert_eq!(
+        parsed["validity"]["parse"],
+        serde_json::json!({"Error": "Truncated"})
+    );
+    assert_eq!(parsed["validity"]["structure"], "NotReached");
+    assert_eq!(parsed["validity"]["signatures"], "NotReached");
+    assert_eq!(parsed["profile"], "Mainnet");
 }
 
 #[test]

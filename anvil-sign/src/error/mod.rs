@@ -32,8 +32,8 @@ pub enum SignError {
         #[from]
         source: SighashError,
     },
-    /// An input index named an input the PSBT does not have.
-    #[error("input index {index} is out of range for {inputs} PSBT input(s)")]
+    /// An input index named an input the transaction or PSBT does not have.
+    #[error("input index {index} is out of range for {inputs} input(s)")]
     InputIndex {
         /// The rejected index.
         index: usize,
@@ -126,6 +126,54 @@ pub enum SignError {
     /// end), so it can never execute as written.
     #[error("leaf script is not parseable (a push runs past the script end)")]
     TaprootLeafScriptMalformed,
+    /// The hash-type byte does not set the unified opt-in bit, so no
+    /// unified message exists for it (BKIP-0001 section 7.1: the verifier
+    /// uses the script type's existing message instead).
+    #[error("hash type {hash_type:#04x} does not opt into the unified signature hash")]
+    UnifiedNotOptedIn {
+        /// The rejected hash-type byte.
+        hash_type: u8,
+    },
+    /// For taproot and tapscript the byte is outside {ALL, NONE, SINGLE} x
+    /// ANYONECANPAY x UNIFIED; BIP 341's strictness is kept at consensus
+    /// (BKIP-0001 section 7.1), so the unified message is undefined.
+    #[error("hash type {hash_type:#04x} is not a defined taproot unified hash type")]
+    UnifiedTaprootHashtype {
+        /// The rejected hash-type byte.
+        hash_type: u8,
+    },
+    /// The signature is the 64-byte SIGHASH_DEFAULT taproot form, which
+    /// appends no hash-type byte and so cannot opt in; its verification
+    /// belongs on the BIP 341 path, not the unified one.
+    #[error(
+        "SIGHASH_DEFAULT carries no hash-type byte, so a taproot signature cannot opt into the unified message"
+    )]
+    UnifiedSignatureHasNoHashType,
+    /// SIGHASH_SINGLE commits to the output at the input's index and the
+    /// transaction has none (BKIP-0001 section 7.2: the message fails,
+    /// never guesses -- the legacy sentinel-1 behavior, the SIGHASH_SINGLE
+    /// bug, is not carried over).
+    #[error(
+        "SIGHASH_SINGLE input {index} has no corresponding output (transaction has {outputs} output(s))"
+    )]
+    UnifiedSingleOutputMissing {
+        /// The input whose named output is absent.
+        index: usize,
+        /// How many outputs the transaction has.
+        outputs: usize,
+    },
+    /// The message commits to every input's spent amount and scriptPubKey
+    /// (BKIP-0001 section 7.3), so the spent outputs must be supplied one
+    /// per input, in input order; a partial list cannot be computed over.
+    #[error(
+        "unified signature hash needs one spent output per input: {supplied} supplied for {inputs} input(s)"
+    )]
+    UnifiedSpentOutputsMismatch {
+        /// How many inputs the transaction has.
+        inputs: usize,
+        /// How many spent outputs were supplied.
+        supplied: usize,
+    },
     /// Deriving `requested` more steps would push the BIP 32 depth byte
     /// past its 255 maximum (depth is one byte).
     #[error(

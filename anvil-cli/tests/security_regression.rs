@@ -320,9 +320,11 @@ fn tx_edits_without_an_output_operation_never_touch_outputs() {
 
     // (label, argv, reports_invalidation). The txid is a syntactically
     // valid outpoint; the empty scriptSig string means an empty scriptSig.
-    // add-input and the reorders never invalidate by core contract; the
-    // field/output/input-set ops report the tracked input (the vector's
-    // scriptSig push material is tracked conservatively).
+    // Every signature commits to the input vector's length + outpoint
+    // order and to the output serialization, so add-input and any real
+    // (non-identity) reorder report the tracked input (the vector's
+    // scriptSig push material is tracked conservatively); a single-element
+    // identity reorder changes no byte and reports nothing.
     let ops: Vec<(&str, Vec<&str>, bool)> = vec![
         (
             "add-input",
@@ -337,7 +339,7 @@ fn tx_edits_without_an_output_operation_never_touch_outputs() {
                 "",
                 "4294967294",
             ],
-            false,
+            true,
         ),
         (
             "remove-input",

@@ -64,7 +64,8 @@ pub enum AsmError {
         /// The offending token.
         token: String,
     },
-    /// Hex token is malformed (bad character, odd length, or empty).
+    /// Hex token is malformed (bad character or odd length). An empty token is
+    /// valid: it assembles to `OP_0` (pinned by the asm test).
     #[error("invalid hex data token: {token}")]
     BadHex {
         /// The offending token.

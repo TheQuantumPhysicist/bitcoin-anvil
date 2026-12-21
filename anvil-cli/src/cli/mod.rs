@@ -1151,8 +1151,9 @@ pub struct RpcBroadcastArgs {
     /// Chain profile for the address rendering and the report context.
     #[arg(long, value_parser = parse_profile)]
     pub profile: ChainProfile,
-    /// RPC connection config (JSON file). Read (and validated) for every
-    /// invocation; dialed ONLY with `--yes`.
+    /// RPC connection config (JSON file). Read (and validated) only when
+    /// the command performs a network action (the `--yes` send); a dry
+    /// run dials nothing and never reads the file.
     #[arg(long = "config", value_name = "FILE")]
     pub config: String,
     /// Prevout values per outpoint as TXID:VOUT:SATS (repeatable); when

@@ -161,6 +161,8 @@ dependencies = [
  "randomness",
  "rstest",
  "secp256k1",
+ "serde",
+ "serde_json",
  "strum",
  "thiserror",
 ]

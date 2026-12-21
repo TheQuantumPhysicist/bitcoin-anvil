@@ -4,8 +4,10 @@
 //!   an invalidation report; nothing mutates in place and no operation
 //!   reorders anything implicitly.
 //! - Reordering happens only through the explicit reorder operations, and a
-//!   reorder is a user-committed statement of the new canonical order: its
-//!   report is empty. The tool never reorders on its own.
+//!   reorder is a user-committed statement of the new canonical order: the
+//!   tool never reorders on its own. That rule governs the operation, not
+//!   the report: the report still names every signature the move
+//!   invalidated, so the user accepts the invalidations knowingly.
 //! - Invalid operations (bad indices, out of range) are typed errors, never
 //!   panics and never silent corrections.
 //! - The invalidation report is a triage aid over caller-supplied
@@ -87,12 +89,14 @@ pub struct InvalidatedInput {
 /// SIGHASH_ALL-like coverage.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub enum InvalidationReason {
-    /// The output set changed. Every signature commits to the output set
-    /// (except narrow ANYONECANPAY combinations); all tracked inputs are
-    /// reported.
+    /// The output set changed. Every signature commits to the output
+    /// set's values and serialization (except narrow ANYONECANPAY
+    /// combinations); all tracked inputs are reported.
     OutputSetChanged,
-    /// The input set changed. Signatures commit to the input vector through
-    /// the outpoint list; surviving tracked inputs are reported.
+    /// The input set changed. Every signature commits to the input
+    /// vector's length and outpoint order (hashPrevouts / the txIn
+    /// serialization), so any add, remove, replace, or reorder invalidates
+    /// all tracked signatures.
     InputSetChanged,
     /// A committed transaction field was edited.
     FieldEdited(EditedField),
@@ -147,8 +151,11 @@ pub enum EditError {
     },
 }
 
-/// Add an input. Never invalidates tracked signatures: the new input carries
-/// no signature, and existing inputs' own data is untouched.
+/// Add an input. Invalidates all tracked signatures: every signature
+/// commits to the input vector's length and outpoint order (the sighash
+/// preimage hashes the full txIn list), so appending an input moves
+/// committed bytes under every tracked signature even though the existing
+/// inputs' own fields are untouched.
 ///
 /// Pure function. The added input must later be signed.
 pub fn add_input(
@@ -161,7 +168,7 @@ pub fn add_input(
     validate_edited(&edited);
     Ok(EditOutcome {
         transaction: edited,
-        report: report(InvalidationScope::None, signed),
+        report: report(InvalidationScope::InputSet, signed),
     })
 }
 
@@ -219,8 +226,12 @@ pub fn replace_input(
 /// Move the input at `from` to position `to`, shifting the others.
 ///
 /// An explicit reorder is user-committed (spec section 8: never reorder
-/// automatically), so the report names no invalidations. Pure function;
-/// other inputs keep their relative order.
+/// automatically); that governs the operation, not the report. Every
+/// signature commits to the outpoint order (hashPrevouts / the txIn
+/// serialization), so the move invalidates all tracked signatures and the
+/// report names them; the user may accept them knowingly. A same-index
+/// reorder changes no byte and reports nothing. Pure function; other
+/// inputs keep their relative order.
 pub fn reorder_input(
     tx: &Transaction,
     from: usize,
@@ -238,9 +249,14 @@ pub fn reorder_input(
     let moved = edited.input.remove(from);
     edited.input.insert(to, moved);
     validate_edited(&edited);
+    let scope = if from == to {
+        InvalidationScope::None
+    } else {
+        InvalidationScope::InputSet
+    };
     Ok(EditOutcome {
         transaction: edited,
-        report: report(InvalidationScope::None, signed),
+        report: report(scope, signed),
     })
 }
 
@@ -314,9 +330,11 @@ pub fn replace_output(
 
 /// Move the output at `from` to position `to`, shifting the others.
 ///
-/// An explicit, user-committed reorder (see `reorder_input`); the report
-/// names no invalidations. Pure function; other outputs keep their relative
-/// order.
+/// An explicit, user-committed reorder (see `reorder_input`); that governs
+/// the operation, not the report. Every signature commits to the output
+/// serialization, so the move invalidates all tracked signatures and the
+/// report names them. A same-index reorder changes no byte and reports
+/// nothing. Pure function; other outputs keep their relative order.
 pub fn reorder_output(
     tx: &Transaction,
     from: usize,
@@ -334,9 +352,14 @@ pub fn reorder_output(
     let moved = edited.output.remove(from);
     edited.output.insert(to, moved);
     validate_edited(&edited);
+    let scope = if from == to {
+        InvalidationScope::None
+    } else {
+        InvalidationScope::OutputSet
+    };
     Ok(EditOutcome {
         transaction: edited,
-        report: report(InvalidationScope::None, signed),
+        report: report(scope, signed),
     })
 }
 

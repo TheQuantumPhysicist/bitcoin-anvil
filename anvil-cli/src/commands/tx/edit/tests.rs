@@ -152,6 +152,44 @@ fn remove_output_reports_tracked_invalidation_on_stderr() {
     assert_eq!(edited.output.len(), 0);
 }
 
+/// Reordering invalidates every tracked signature (signatures commit to
+/// the outpoint order), so the composed reorder reports them on stderr
+/// with final-arrangement indices: the user accepts them knowingly; the
+/// tool never reorders on its own.
+#[test]
+fn reorder_reports_tracked_invalidation_on_stderr() {
+    // The Coinbin fixture has one signed input; adding a second (unsigned)
+    // input makes tracked = [0], then the swap moves the signed input to
+    // position 1.
+    let added = run(with_tx(
+        |tx_source| EditOp::AddInput {
+            tx_source,
+            txid: "f2b3eb2deb76566e7324307cd47c35eeb88413f971d88519859b1834307ecfec".to_owned(),
+            vout: 2,
+            script_sig_hex: String::new(),
+            sequence: 0xffff_ffff,
+        },
+        COINBIN_MAINNET_SIGNED_HEX,
+    ))
+    .expect("add-input succeeds");
+    let output = run(with_tx(
+        |tx_source| EditOp::ReorderInputs {
+            tx_source,
+            order: vec![1, 0],
+        },
+        added.stdout.trim(),
+    ))
+    .expect("swap succeeds");
+    let report: serde_json::Value =
+        serde_json::from_str(&output.stderr).expect("report is valid JSON");
+    assert_eq!(report["invalidated_inputs"][0]["index"], 1);
+    assert_eq!(report["invalidated_inputs"][0]["reason"], "InputSetChanged");
+    assert_eq!(
+        report["invalidated_inputs"].as_array().map(Vec::len),
+        Some(1)
+    );
+}
+
 #[test]
 fn remove_input_out_of_range_is_data_error() {
     let error = run(with_tx(

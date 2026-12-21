@@ -8,14 +8,21 @@
 //!   seam) is the structural change that can break that relationship. Its
 //!   presence is detected through the OP_RETURN seam's own construction,
 //!   never re-implemented here.
-//! - Verdicts are STRUCTURAL facts only. Whether the mark actually
-//!   invalidates a transaction on the restrictive chain is a chain-rule
-//!   question this offline analysis does not answer: the report names the
-//!   profile pair, and no replay-protection claim is made until the
-//!   chain-restriction rules are verified against pinned reference node
-//!   implementations (docs/CHAIN_PROFILES.md, spec section 15).
+//! - The chain-restriction verdict implements the XBT profile's verified
+//!   output-size restriction (Bitcoin Knots PR #359, `CheckOutputSizes`)
+//!   exactly as the reference source does: the mark's 84-byte script
+//!   exceeds XBT's 83-byte OP_RETURN consensus cap, so a marked
+//!   transaction is consensus-invalid on XBT while on Bitcoin the same
+//!   size is at most a standardness question. That is the evidence-backed
+//!   restrictive-side half of the recipe.
+//! - One limit of the analysis stays: whether a transaction's INPUTS exist
+//!   on a chain is not decodable locally (it needs the chain's UTXO/tx
+//!   data), so "the coin exists on both chains" is the caller's evidence,
+//!   never this analysis's output. The report also stays silent on relay
+//!   policy: a verdict of no consensus violation is not a claim that any
+//!   node will relay or mine the transaction.
 
-use anvil_chain::ChainProfile;
+use anvil_chain::{ChainProfile, OutputSizeLimit};
 use anvil_core::{REPLAY_MARK_DEFAULT_PAYLOAD, ScriptClass, classify, op_return_output};
 use bitcoin::{Amount, OutPoint, Transaction, TxOut};
 use std::collections::BTreeSet;
@@ -33,9 +40,10 @@ pub enum ReplayVerdict {
     /// mark: a signature valid on one chain replays on the other.
     ReplayablePair,
     /// Shared outpoints and the candidate carries at least one zero-value
-    /// OP_RETURN mark. STRUCTURAL ONLY: this names the mark's presence; the
-    /// chain-restriction effect that makes the pair unreplayable is a
-    /// separate, unverified claim (see the module docs).
+    /// OP_RETURN mark. STRUCTURAL: this names the mark's presence; the
+    /// mark's restrictive-side effect is the report's per-profile
+    /// chain-rule verdicts (for an XBT counterpart, the 84-byte canonical
+    /// mark is consensus-invalid there).
     Marked {
         /// Which marks the candidate carries.
         coverage: MarkCoverage,
@@ -80,9 +88,35 @@ pub enum AppendedOutput {
     Other,
 }
 
+/// A transaction's verdict under a profile's chain-specific consensus
+/// restrictions (spec section 15: whether a transaction violates
+/// chain-specific consensus rules). Exhaustive, so a new restriction on a
+/// profile must decide at every consumer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChainRuleVerdict {
+    /// The transaction violates the XBT profile's output-size restriction
+    /// (the Knots reference's `CheckOutputSizes`, bitcoinknots/bitcoin PR
+    /// #359): consensus-invalid on XBT, so it cannot confirm there. Today
+    /// exactly one verified chain restriction exists (XBT's), and the
+    /// variant names it; a second restricted profile adds its own variant.
+    XbtRestrictionViolated {
+        /// Index of the first violating output.
+        output_index: usize,
+        /// The violating scriptPubKey's full size in bytes, opcode and
+        /// push framing included.
+        size: usize,
+        /// The limit it exceeds: 34 bytes, or 83 for OP_RETURN outputs.
+        limit: usize,
+    },
+    /// No chain-specific consensus restriction rejects the transaction.
+    /// Not a relay-policy claim: standardness is never consensus.
+    Satisfied,
+}
+
 /// The replay exposure report: what the pair shares, how their outputs
-/// differ, and the structural verdict. The CLI renders this; the profiles
-/// name the compared chains and carry no verified rule data yet.
+/// differ, the structural verdict, and each side's chain-restriction
+/// verdict. The CLI renders this; the profiles name the compared chains
+/// and carry the profile data the chain-rule verdicts read.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReplayExposure {
     /// The profile the first transaction belongs to.
@@ -95,6 +129,15 @@ pub struct ReplayExposure {
     pub outputs_relation: OutputsRelation,
     /// The structural verdict.
     pub verdict: ReplayVerdict,
+    /// The first transaction's verdict under the first profile's
+    /// chain-specific consensus restrictions; `Satisfied` on the
+    /// Bitcoin-family profiles, which carry no such restriction.
+    pub first_profile_rule_verdict: ChainRuleVerdict,
+    /// The second (candidate) transaction's verdict under the second
+    /// profile's chain-specific consensus restrictions; for a marked
+    /// candidate against XBT this names the consensus violation that
+    /// keeps the mark off that chain.
+    pub second_profile_rule_verdict: ChainRuleVerdict,
 }
 
 /// The replay exposure of `second` (the candidate) against `first`, as seen
@@ -103,7 +146,9 @@ pub struct ReplayExposure {
 /// Verdict precedence: txid equality (`SameTx`) first, since identical
 /// bytes are one transaction on both chains; then shared outpoints
 /// (`Distinct` when none); then the candidate's mark presence (`Marked`)
-/// against the no-mark fallback (`ReplayablePair`).
+/// against the no-mark fallback (`ReplayablePair`). The per-profile
+/// chain-restriction verdicts ride every report: they are per-transaction
+/// facts, independent of the pair verdict.
 ///
 /// Pure function.
 pub fn replay_exposure(
@@ -113,6 +158,8 @@ pub fn replay_exposure(
     second_profile: ChainProfile,
 ) -> ReplayExposure {
     let shared_outpoints = shared_outpoints(first, second);
+    let first_profile_rule_verdict = chain_rule_verdict(first, first_profile);
+    let second_profile_rule_verdict = chain_rule_verdict(second, second_profile);
     if first.compute_txid() == second.compute_txid() {
         // Same txid proves the output lists identical (the txid commits to
         // them), so the relation is a fact, not a computation.
@@ -122,6 +169,8 @@ pub fn replay_exposure(
             shared_outpoints,
             outputs_relation: OutputsRelation::Identical,
             verdict: ReplayVerdict::SameTx,
+            first_profile_rule_verdict,
+            second_profile_rule_verdict,
         };
     }
     if shared_outpoints.is_empty() {
@@ -132,6 +181,8 @@ pub fn replay_exposure(
             shared_outpoints,
             outputs_relation: outputs_relation(first, second),
             verdict: ReplayVerdict::Distinct,
+            first_profile_rule_verdict,
+            second_profile_rule_verdict,
         };
     }
     let outputs_relation = outputs_relation(first, second);
@@ -145,7 +196,56 @@ pub fn replay_exposure(
         shared_outpoints,
         outputs_relation,
         verdict,
+        first_profile_rule_verdict,
+        second_profile_rule_verdict,
     }
+}
+
+/// The transaction's verdict under `profile`'s chain-specific consensus
+/// restrictions. Profiles without such a restriction are `Satisfied` by
+/// definition, not by check.
+///
+/// Pure function.
+pub fn chain_rule_verdict(tx: &Transaction, profile: ChainProfile) -> ChainRuleVerdict {
+    match profile.consensus_rules().output_size_limit {
+        Some(limit) => check_output_sizes(tx, limit),
+        None => ChainRuleVerdict::Satisfied,
+    }
+}
+
+/// The OP_RETURN opcode byte, the classifier byte of the restriction.
+const OP_RETURN_OPCODE: u8 = bitcoin::opcodes::all::OP_RETURN.to_u8();
+
+/// Transcription of the Knots reference's `CheckOutputSizes`
+/// (bitcoinknots/bitcoin PR #359, tx_verify.cpp, over consensus.h's
+/// `MAX_OUTPUT_SCRIPT_SIZE`/`MAX_OUTPUT_DATA_SIZE`): every output's
+/// scriptPubKey is at most `max_output_script_size` bytes except OP_RETURN
+/// outputs at most `max_output_data_size`; an empty script carries no byte
+/// to classify and passes; OP_RETURN is decided by the FIRST script byte
+/// alone (the opcode byte, so a push merely FRAMING the OP_RETURN value is
+/// not an OP_RETURN script); the compared size is the FULL scriptPubKey
+/// length. The first violating output names the verdict, mirroring the
+/// reference's `bad-txns-vout-script-toolarge` refusal.
+fn check_output_sizes(tx: &Transaction, limit: OutputSizeLimit) -> ChainRuleVerdict {
+    for (output_index, output) in tx.output.iter().enumerate() {
+        let script = output.script_pubkey.as_bytes();
+        let Some(&first_byte) = script.first() else {
+            continue;
+        };
+        let max_size = if first_byte == OP_RETURN_OPCODE {
+            limit.max_output_data_size
+        } else {
+            limit.max_output_script_size
+        };
+        if script.len() > max_size {
+            return ChainRuleVerdict::XbtRestrictionViolated {
+                output_index,
+                size: script.len(),
+                limit: max_size,
+            };
+        }
+    }
+    ChainRuleVerdict::Satisfied
 }
 
 /// The outpoints both transactions spend, sorted and deduplicated.
