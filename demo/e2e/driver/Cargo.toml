@@ -1,0 +1,21 @@
+[workspace]
+# Empty on purpose: the driver is a dev-only e2e harness and lives in its
+# own workspace (the two-binary rule; like fuzz/).
+
+[package]
+name = "anvil-e2e-driver"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[dependencies]
+anyhow = "1"
+chromiumoxide = "0.7"
+futures = "0.3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }
+
+[profile.dev]
+panic = "abort"

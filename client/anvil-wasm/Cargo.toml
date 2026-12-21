@@ -1,0 +1,30 @@
+[package]
+name = "anvil-wasm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "wasm-bindgen export layer over the offline engine crates; the wasm UI's only engine seam"
+
+[lib]
+crate-type = ["rlib"]
+
+[dependencies]
+anvil-analysis = { workspace = true }
+anvil-chain = { workspace = true }
+anvil-core = { workspace = true }
+anvil-keys = { workspace = true }
+anvil-psbt = { workspace = true }
+anvil-script = { workspace = true }
+anvil-sign = { workspace = true }
+bitcoin = { workspace = true }
+serde = { workspace = true }
+strum = { workspace = true }
+wasm-bindgen = { workspace = true }
+serde-wasm-bindgen = { workspace = true }
+
+[dev-dependencies]
+anvil-chain = { workspace = true }
+serde_json = { workspace = true }
+bitcoin = { workspace = true }
+rstest = { workspace = true }
+randomness = { workspace = true }

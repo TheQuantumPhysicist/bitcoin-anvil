@@ -1,0 +1,39 @@
+[package]
+name = "anvil-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Bitcoin Anvil's static+wasm UI: DOM wiring in Rust over the anvil-wasm export layer (no Flutter, no Dart)"
+
+[lib]
+crate-type = ["rlib"]
+
+[[bin]]
+name = "anvil-ui"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+anvil-chain = { workspace = true }
+bitcoin = { workspace = true }
+anvil-wasm = { path = "../anvil-wasm" }
+wasm-bindgen = { workspace = true }
+console_error_panic_hook = { workspace = true }
+
+web-sys = { workspace = true, features = [
+    "Event",
+    "EventTarget",
+    "Window",
+    "Document",
+    "Element",
+    "HtmlElement",
+    "HtmlInputElement",
+    "HtmlSelectElement",
+    "HtmlTextAreaElement",
+    "HtmlButtonElement",
+    "NodeList",
+] }
+
+[dev-dependencies]
+rstest = { workspace = true }

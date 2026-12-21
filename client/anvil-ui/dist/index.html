@@ -1,0 +1,338 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>Bitcoin Anvil</title>
+<link rel="stylesheet" href="/style-f4334369aeb8a23c.css" integrity="sha384-39Qi2HWtveKianW/UArI8K4rBt9KX+7WwHTH0I1hLHUBe6pvVpSvHYqfDKbgEy64"/>
+
+<script type="module">
+import init, * as bindings from '/anvil-ui-a8c1a3f90dcb4688.js';
+
+const wasm = await init({ module_or_path: '/anvil-ui-4b94243cfd1b6122_bg.wasm' });
+
+
+window.wasmBindings = bindings;
+
+
+dispatchEvent(new CustomEvent("TrunkApplicationStarted", {detail: {wasm}}));
+
+</script>
+<link rel="modulepreload" href="/anvil-ui-a8c1a3f90dcb4688.js" crossorigin="anonymous" integrity="sha384-lC49dpc6ebblT3q8rnfS9wBVEOPyEXQ5Rf4p9nNiqi802q+3rHHkkkxLWjD73bTF"><link rel="preload" href="/anvil-ui-4b94243cfd1b6122_bg.wasm" crossorigin="anonymous" integrity="sha384-aRWlfB95OAsQUbZhbAn3caw1tAXcfmaHuzrwxPA9jnajv3VAbNPRU6HErGGYtXyH" as="fetch" type="application/wasm"></head>
+<body>
+<header class="topbar">
+  <div class="brand"><span>BITCOIN ANVIL</span></div>
+  <label class="chain-picker">Chain profile
+    <select id="chain-profile" aria-label="Chain profile"></select>
+    <span class="hint">Choose the chain whose address formats and transaction rules apply. Changing it invalidates every page's results: re-verify before use.</span>
+  </label>
+  <span id="profile-note" class="profile-note" hidden></span>
+</header>
+<nav id="nav" aria-label="Capabilities">
+  <button type="button" data-page="open-wallet" id="nav-open-wallet" class="navlink">Open Wallet</button>
+  <button type="button" data-page="new-address" id="nav-new-address" class="navlink">New Address</button>
+  <button type="button" data-page="multisig" id="nav-multisig" class="navlink">MultiSig Address</button>
+  <button type="button" data-page="create-tx" id="nav-create-tx" class="navlink">Create Transaction</button>
+  <button type="button" data-page="verify" id="nav-verify" class="navlink">Verify</button>
+  <button type="button" data-page="sign" id="nav-sign" class="navlink">Sign</button>
+  <button type="button" data-page="broadcast" id="nav-broadcast" class="navlink">Broadcast</button>
+  <button type="button" data-page="analysis" id="nav-analysis" class="navlink">Analysis</button>
+  <button type="button" data-page="trace" id="nav-trace" class="navlink">Script Trace</button>
+  <button type="button" data-page="psbt" id="nav-psbt" class="navlink">PSBT Workbench</button>
+</nav>
+<main>
+
+<!-- 1. Open Wallet -->
+<section class="page" id="page-open-wallet">
+  <h2>Open Wallet</h2>
+  <p class="empty">Open an existing key to inspect its addresses. Anvil does not keep your keys.</p>
+  <form id="open-wallet-form" novalidate>
+    <label class="field"><span class="field-name">Private key (WIF)</span>
+      <input type="password" id="open-wif" autocomplete="off" spellcheck="false">
+      <span class="hint">Enter the WIF key belonging to the wallet you wish to open.</span>
+      <span class="honesty">Processed locally. Not saved by Anvil. Your browser, extensions or device may still expose this secret. Keep your own backup.</span>
+    </label>
+    <button type="submit" class="primary" id="open-wallet-action">Open wallet</button>
+  </form>
+  <section class="result" id="open-wallet-result" hidden aria-live="polite"></section>
+</section>
+
+<!-- 2. New Address -->
+<section class="page" id="page-new-address">
+  <h2>New Address</h2>
+  <p class="empty">Derive addresses from an existing public key. Anvil does not generate keys, in the browser or anywhere else.</p>
+  <form id="new-address-form" novalidate>
+    <label class="field"><span class="field-name">Public key (hex)</span>
+      <input type="text" id="new-pubkey" autocomplete="off" spellcheck="false" class="mono">
+      <span class="hint">Enter the hexadecimal public key to derive the addresses from.</span>
+    </label>
+    <button type="submit" class="primary" id="new-address-action">Derive addresses</button>
+    <input type="hidden" id="new-address-derived">
+  </form>
+  <section class="result" id="new-address-result" hidden aria-live="polite"></section>
+</section>
+
+<!-- 3. MultiSig Address -->
+<section class="page" id="page-multisig">
+  <h2>MultiSig Address</h2>
+  <p class="empty">Combine participants' public keys and decide how many must sign.</p>
+  <form id="multisig-form" novalidate>
+    <label class="field"><span class="field-name">Participant public keys</span>
+      <textarea id="multisig-keys" rows="4" spellcheck="false" class="mono"></textarea>
+      <span class="hint">Enter one participant's hexadecimal public key per row.</span>
+    </label>
+    <label class="field"><span class="field-name">Required signatures</span>
+      <input type="number" id="multisig-threshold" min="1" value="2">
+      <span class="hint">Enter how many participants must authorize a spend.</span>
+    </label>
+    <label class="field"><span class="field-name">Key order</span>
+      <select id="multisig-order">
+        <option>Keep entered order</option>
+        <option>Sort keys lexicographically</option>
+      </select>
+      <span class="hint">The order decides the address: the same keys in a different order form a different script and address. Keep entered order or sort keys lexicographically.</span>
+    </label>
+    <label class="field"><span class="field-name">Script type</span>
+      <select id="multisig-script-type">
+        <option>P2SH</option>
+        <option>P2WSH</option>
+      </select>
+      <span class="hint">Choose the supported multisig payment format.</span>
+    </label>
+    <button type="submit" class="primary" id="multisig-action">Create multisig address</button>
+    <input type="hidden" id="multisig-script-result">
+  </form>
+  <section class="result" id="multisig-result" hidden aria-live="polite"></section>
+</section>
+
+<!-- 4. Create Transaction -->
+<section class="page" id="page-create-tx">
+  <h2>Create Transaction</h2>
+  <p class="empty">Select previous outputs to spend, then specify every payment and change output.</p>
+  <form id="create-tx-form" novalidate>
+    <fieldset id="tx-inputs">
+      <legend>Inputs</legend>
+      <div id="tx-input-rows"></div>
+      <button type="button" class="chip" id="tx-add-input">Add input row</button>
+    </fieldset>
+    <fieldset id="tx-outputs">
+      <legend>Outputs</legend>
+      <div id="tx-output-rows"></div>
+      <button type="button" class="chip" id="tx-add-output">Add output row</button>
+    </fieldset>
+    <label class="field"><span class="field-name">Version</span>
+      <select id="tx-version">
+        <option value="1">1</option>
+        <option value="2" selected>2</option>
+        <option value="3">3</option>
+      </select>
+      <span class="hint">Choose the transaction version.</span>
+    </label>
+    <label class="field"><span class="field-name">Lock time</span>
+      <input type="number" id="tx-locktime" min="0" value="0">
+      <span class="hint">Enter a block height, timestamp or zero.</span>
+    </label>
+    <button type="submit" class="primary" id="create-tx-action">Create transaction</button>
+    <input type="hidden" id="create-tx-result-hex">
+  </form>
+  <section class="result" id="create-tx-result" hidden aria-live="polite"></section>
+</section>
+
+<!-- 5. Verify -->
+<section class="page" id="page-verify">
+  <h2>Verify</h2>
+  <p class="empty">Decode an artifact before trusting, signing or broadcasting it.</p>
+  <form id="verify-form" novalidate>
+    <label class="field"><span class="field-name">Artifact type</span>
+      <select id="verify-kind">
+        <option>Transaction</option>
+        <option>Address</option>
+        <option>Redeem script</option>
+        <option>Public key</option>
+        <option>WIF</option>
+      </select>
+      <span class="hint">Choose transaction, address, redeem script, public key or WIF.</span>
+    </label>
+    <label class="field"><span class="field-name">Data</span>
+      <textarea id="verify-data" rows="6" spellcheck="false" class="mono"></textarea>
+      <input type="password" id="verify-data-secret" autocomplete="off" spellcheck="false" hidden>
+      <span class="hint">Enter the selected artifact to inspect its contents.</span>
+      <span class="honesty" id="verify-secret-panel" hidden>Processed locally. Not saved by Anvil. Your browser, extensions or device may still expose this secret. Keep your own backup.</span>
+    </label>
+    <button type="submit" class="primary" id="verify-action">Verify</button>
+    <input type="hidden" id="verify-result-artifact">
+  </form>
+  <section class="result" id="verify-result" hidden aria-live="polite"></section>
+</section>
+
+<!-- 6. Sign -->
+<section class="page" id="page-sign">
+  <h2>Sign</h2>
+  <p class="empty">Verify the recipients, amounts and fee before authorizing a spend.</p>
+  <form id="sign-form" novalidate>
+    <label class="field"><span class="field-name">Transaction or PSBT</span>
+      <textarea id="sign-artifact" rows="6" spellcheck="false" class="mono"></textarea>
+      <span class="hint">Enter the verified transaction or partially signed transaction.</span>
+    </label>
+    <label class="field"><span class="field-name">Input index</span>
+      <input type="number" id="sign-input-index" min="0" value="0">
+      <span class="hint">Choose the input you intend to sign.</span>
+    </label>
+    <fieldset>
+      <legend>Previous output details</legend>
+      <label class="field"><span class="field-name">Amount (sats)</span>
+        <input type="number" id="sign-prevout-sats" min="0">
+        <span class="hint">Enter the exact previous output value.</span>
+      </label>
+      <label class="field"><span class="field-name">Locking script (hex)</span>
+        <input type="text" id="sign-prevout-script" spellcheck="false" class="mono">
+        <span class="hint">Enter the previous output's locking script in hex.</span>
+      </label>
+    </fieldset>
+    <label class="field"><span class="field-name">Signing path</span>
+      <select id="sign-path">
+        <option>Key path</option>
+        <option>Script path</option>
+      </select>
+      <span class="hint">Choose key path or script path where supported.</span>
+    </label>
+    <label class="field"><span class="field-name">Tapleaf script</span>
+      <input type="text" id="sign-leaf-script" spellcheck="false" class="mono">
+      <span class="hint">Enter the Taproot leaf script in hex.</span>
+    </label>
+    <label class="field"><span class="field-name">Control block</span>
+      <input type="text" id="sign-control-block" spellcheck="false" class="mono">
+      <span class="hint">Enter the leaf script's Taproot inclusion proof in hex.</span>
+    </label>
+    <label class="field"><span class="field-name">Sighash type</span>
+      <select id="sign-sighash">
+        <option>All</option>
+        <option>Default</option>
+        <option>None</option>
+        <option>Single</option>
+        <option>AllAnyoneCanPay</option>
+        <option>NoneAnyoneCanPay</option>
+        <option>SingleAnyoneCanPay</option>
+      </select>
+      <span class="hint">Choose which transaction fields your signature commits to.</span>
+    </label>
+    <label class="field"><span class="field-name">Private key (WIF)</span>
+      <input type="password" id="sign-wif" autocomplete="off" spellcheck="false">
+      <span class="hint">Enter the key authorized to spend this input.</span>
+      <span class="honesty">Processed locally. Not saved by Anvil. Your browser, extensions or device may still expose this secret. Keep your own backup.</span>
+    </label>
+    <button type="submit" class="primary" id="sign-action">Review authorization</button>
+    <input type="hidden" id="sign-result-artifact">
+  </form>
+  <section class="result" id="sign-result" hidden aria-live="polite"></section>
+</section>
+
+<!-- 7. Broadcast -->
+<section class="page" id="page-broadcast">
+  <h2>Broadcast</h2>
+  <p class="empty">Prepare the request that would broadcast your signed transaction to a node. Nothing is submitted from this page, and the node's acceptance is not known until the request is run against a node, with `anvil rpc broadcast` or a wallet.</p>
+  <form id="broadcast-form" novalidate>
+    <label class="field"><span class="field-name">Signed transaction</span>
+      <textarea id="broadcast-tx" rows="6" spellcheck="false" class="mono"></textarea>
+      <span class="hint">Enter the complete signed transaction in hex.</span>
+    </label>
+    <label class="field"><span class="field-name">Node</span>
+      <input type="text" id="broadcast-node" spellcheck="false">
+      <span class="hint">Name the node the request would be sent to.</span>
+    </label>
+    <button type="submit" class="primary" id="broadcast-action">Prepare broadcast request</button>
+  </form>
+  <section class="result" id="broadcast-result" hidden aria-live="polite"></section>
+</section>
+
+<!-- 8. Analysis -->
+<section class="page" id="page-analysis">
+  <h2>Analysis</h2>
+  <p class="empty">Check transaction costs, replacement options and chain-specific rules.</p>
+  <form id="analysis-form" novalidate>
+    <label class="field"><span class="field-name">Analysis</span>
+      <select id="analysis-kind">
+        <option>Fee</option>
+        <option>Dust</option>
+        <option>RBF</option>
+        <option>CPFP</option>
+        <option>Replay</option>
+      </select>
+      <span class="hint">Choose Fee, Dust, RBF, CPFP or Replay.</span>
+    </label>
+    <label class="field"><span class="field-name">Transaction</span>
+      <textarea id="analysis-tx" rows="6" spellcheck="false" class="mono"></textarea>
+      <span class="hint">Enter the transaction to examine.</span>
+    </label>
+    <label class="field"><span class="field-name">Comparison transaction</span>
+      <textarea id="analysis-tx-b" rows="6" spellcheck="false" class="mono"></textarea>
+      <span class="hint">Enter the replacement or child transaction in hex. Required for Replay and CPFP; RBF uses it as the replaced transaction when supplied.</span>
+    </label>
+    <label class="field"><span class="field-name">Previous output values (sats)</span>
+      <textarea id="analysis-prevouts" rows="3" spellcheck="false" class="mono"></textarea>
+      <span class="hint">Supply each spent output's exact value, one per line, in input order.</span>
+    </label>
+    <label class="field"><span class="field-name">Target rate (sat/vB)</span>
+      <input type="number" id="analysis-target" min="1" value="1">
+      <span class="hint">Enter the desired fee rate.</span>
+    </label>
+    <button type="submit" class="primary" id="analysis-action">Analyze</button>
+  </form>
+  <section class="result" id="analysis-result" hidden aria-live="polite"></section>
+</section>
+
+<!-- 9. Script Trace -->
+<section class="page" id="page-trace">
+  <h2>Script Trace</h2>
+  <p class="empty">Trace a script's complete execution: every instruction, the stack after each step, and where it stops.</p>
+  <form id="trace-form" novalidate>
+    <label class="field"><span class="field-name">Script hex</span>
+      <textarea id="trace-script" rows="3" spellcheck="false" class="mono"></textarea>
+      <span class="hint">Enter the script to execute.</span>
+    </label>
+    <label class="field"><span class="field-name">Initial stack</span>
+      <textarea id="trace-stack" rows="3" spellcheck="false" class="mono"></textarea>
+      <span class="hint">Enter one hexadecimal stack item per row, bottom first.</span>
+    </label>
+    <button type="submit" class="primary" id="trace-action">Start trace</button>
+  </form>
+  <section class="result" id="trace-result" hidden aria-live="polite"></section>
+</section>
+
+<!-- 10. PSBT Workbench -->
+<section class="page" id="page-psbt">
+  <h2>PSBT Workbench</h2>
+  <p class="empty">Inspect and exchange transaction details and signatures without sharing private keys.</p>
+  <form id="psbt-form" novalidate>
+    <label class="field"><span class="field-name">PSBT</span>
+      <textarea id="psbt-artifact" rows="6" spellcheck="false" class="mono"></textarea>
+      <span class="hint">Enter a Base64-encoded PSBT.</span>
+    </label>
+    <label class="field"><span class="field-name">Operation</span>
+      <select id="psbt-operation">
+        <option>Inspect</option>
+        <option>Edit</option>
+        <option>Combine</option>
+        <option>Sign</option>
+        <option>Finalize</option>
+        <option>Extract</option>
+      </select>
+      <span class="hint">Choose Inspect, Edit, Combine, Sign, Finalize or Extract.</span>
+    </label>
+    <label class="field"><span class="field-name">Second PSBT</span>
+      <textarea id="psbt-second" rows="6" spellcheck="false" class="mono"></textarea>
+      <span class="hint">Enter another PSBT for the same unsigned transaction.</span>
+    </label>
+    <button type="submit" class="primary" id="psbt-action">Inspect PSBT</button>
+    <input type="hidden" id="psbt-result-artifact">
+  </form>
+  <section class="result" id="psbt-result" hidden aria-live="polite"></section>
+</section>
+
+</main>
+<footer>
+  <p class="hint">Offline workbench: everything computes locally in the wasm engine. Nothing is sent anywhere by this page.</p>
+</footer>
+</body>
+</html>

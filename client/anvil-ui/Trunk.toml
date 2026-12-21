@@ -1,0 +1,5 @@
+# Trunk builds the static dist/ from this directory's index.html; run
+# `trunk build --release` from client/anvil-ui (DESIGN.md D-1-1).
+[build]
+target = "index.html"
+dist = "dist"

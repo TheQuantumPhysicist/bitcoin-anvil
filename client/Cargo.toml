@@ -1,9 +1,9 @@
 [workspace]
 # The client tree is its own workspace, separate from the engine's root
-# workspace above it: the Flutter bridge pulls the flutter_rust_bridge
-# stack (tokio among them), which must never enter the engine's root
-# lock. New client crates join `members` here.
-members = ["anvil-ui-bridge"]
+# workspace above it: the wasm UI stack must not enter the engine's root
+# lock. Both crates build natively for tests and for wasm32-unknown-unknown
+# (Trunk builds the anvil-ui bin; DESIGN.md D-1-1).
+members = ["anvil-wasm", "anvil-ui"]
 resolver = "2"
 
 [workspace.package]
@@ -12,33 +12,32 @@ edition = "2024"
 license = "MIT"
 
 [workspace.dependencies]
-# Engine crates, by path; the bridge is a thin adaptor over them.
+# Engine crates, by path; the wasm layer is a thin adaptor over them.
+anvil-analysis = { path = "../anvil-analysis" }
 anvil-chain = { path = "../anvil-chain" }
 anvil-core = { path = "../anvil-core" }
 anvil-keys = { path = "../anvil-keys" }
-anvil-node = { path = "../anvil-node" }
 anvil-psbt = { path = "../anvil-psbt" }
 anvil-script = { path = "../anvil-script" }
+anvil-sign = { path = "../anvil-sign" }
 # Engine's bitcoin pin (mirrors the root workspace's spec; the two
 # locks resolve the same version so the engine's types line up).
 bitcoin = { version = "0.32", features = ["serde", "base64"] }
-# Flutter bridge runtime. Exact pin because the runtime and the
-# flutter_rust_bridge_codegen binary speak a versioned protocol; the
-# codegen binary version is recorded in client/README.md and must match.
-flutter_rust_bridge = "=2.13.0"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1"
 strum = { version = "0.28", features = ["derive"] }
-thiserror = "2.0"
 randomness = { path = "../randomness" }
 rstest = "0.29"
+# The approved wasm surface (pivot order): wasm-bindgen, web-sys,
+# wasm-bindgen-futures, console_error_panic_hook, plus serde-wasm-bindgen
+# as the serialization door named in the same order.
+wasm-bindgen = "0.2"
+serde-wasm-bindgen = "0.6"
+console_error_panic_hook = "0.1"
+web-sys = { version = "0.3", features = [] }
 
 [profile.dev]
 panic = "abort"
 
 [profile.release]
 panic = "abort"
-
-# The Flutter bridge pins its codegen protocol: the generated Dart and
-# Rust sides must come from the same flutter_rust_bridge version, so the
-# runtime crate stays exactly on the codegen pin (see anvil-ui-bridge/README.md).
-[workspace.metadata.samlinter.expect.patch_version]
-flutter_rust_bridge = "the frb runtime and the codegen binary must match; a patch bump regenerates the bindings and changes both sides at once"
