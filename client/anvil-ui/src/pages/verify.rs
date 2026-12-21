@@ -24,13 +24,13 @@ pub fn wire(doc: &Document) {
     });
     on_submit_and_click(doc, "verify", move |doc| {
         match state_of(doc, "verify").as_str() {
-            "unsigned" => {
+            "unsigned" | "incomplete" => {
                 let artifact = text_of(doc, "verify-result-artifact");
-                super::carry_to(doc, "sign", "sign-artifact", &artifact);
+                super::carry_typed(doc, "sign", "sign-artifact", &artifact, None);
             }
             "signed" => {
                 let artifact = text_of(doc, "verify-result-artifact");
-                super::carry_to(doc, "broadcast", "broadcast-tx", &artifact);
+                super::carry_typed(doc, "broadcast", "broadcast-tx", &artifact, None);
             }
             _ => verify(doc),
         }
@@ -64,10 +64,8 @@ fn verify(doc: &Document) {
                 // The artifact travels to Sign or Broadcast through the
                 // hidden carry field.
                 set_carry(_doc, &data);
-                match (&validity.signatures, is_unsigned(&validity)) {
-                    (_, true) => next_state(_doc, "verify", "unsigned", "Sign transaction"),
-                    _ => next_state(_doc, "verify", "signed", "Review broadcast"),
-                }
+                let (state, label) = signature_action(&validity.signatures);
+                next_state(_doc, "verify", state, label);
                 Ok((
                     anvil_wasm::tx::tx_decode_report(&decoded),
                     anvil_wasm::tx::tx_validity_report(&validity),
@@ -128,19 +126,24 @@ fn set_carry(doc: &Document, artifact: &str) {
     }
 }
 
-/// Unsigned = every input's signature status is Unsigned (or the
-/// signature layer never ran). The validity type is the engine's own
-/// serde type, re-exported by anvil-wasm.
-fn is_unsigned(validity: &anvil_wasm::ValidityReport) -> bool {
-    match &validity.signatures {
-        anvil_wasm::SignatureLayer::NotReached => true,
-        anvil_wasm::SignatureLayer::PerInput(statuses) => statuses.iter().all(|status| {
-            match status {
-                anvil_wasm::SignatureStatus::Unsigned => true,
-                // Any other status means some signing material ran.
-                anvil_wasm::SignatureStatus::Signed { evidence: _ }
-                | anvil_wasm::SignatureStatus::Unknown { reason: _ } => false,
-            }
-        }),
+fn signature_action(layer: &anvil_wasm::SignatureLayer) -> (&'static str, &'static str) {
+    use anvil_wasm::SignatureStatus;
+    let unknown = ("unknown", "Recheck transaction");
+    let anvil_wasm::SignatureLayer::PerInput(inputs) = layer else {
+        return unknown;
+    };
+    let mut signed = 0;
+    for input in inputs {
+        match input {
+            SignatureStatus::Unknown { reason: _ } => return unknown,
+            SignatureStatus::Signed { evidence: _ } => signed += 1,
+            SignatureStatus::Unsigned => {}
+        }
+    }
+    match (signed, inputs.len()) {
+        (_, 0) => unknown,
+        (0, _) => ("unsigned", "Sign transaction"),
+        (count, total) if count == total => ("signed", "Review broadcast"),
+        _ => ("incomplete", "Sign remaining inputs"),
     }
 }

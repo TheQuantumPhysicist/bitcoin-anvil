@@ -55,10 +55,15 @@ pub fn sighash_explain_typed(
 
 /// Verifies one signature against the recomputed digest. A malformed
 /// signature is a not-verifiable verdict, not a crash.
-pub fn sighash_verify_typed(args: &SighashVerifyArgs) -> Result<SignatureValidity, WasmError> {
+pub fn sighash_verify_typed(
+    args: &SighashVerifyArgs,
+) -> Result<(SignatureValidity, SighashAlgorithm), WasmError> {
     let tx = parse_tx_hex(&args.tx_hex)?;
     let prevouts = engine_prevouts(&args.prevouts)?;
     let pubkey = crate::support::hex_bytes(&args.pubkey_hex)?;
+    let algorithm = explain(&tx, narrow(args.input_index)?, args.sighash_type, &prevouts)
+        .map_err(WasmError::rejected)?
+        .algorithm;
     verify(
         &tx,
         narrow(args.input_index)?,
@@ -67,10 +72,21 @@ pub fn sighash_verify_typed(args: &SighashVerifyArgs) -> Result<SignatureValidit
         &pubkey,
         &prevouts,
     )
+    .map(|validity| (validity, algorithm))
     .map_err(WasmError::rejected)
 }
 
 // --- report formation ------------------------------------------------------
+
+fn scope(field: anvil_core::FieldCoverage) -> String {
+    use anvil_core::FieldCoverage;
+    match field {
+        FieldCoverage::All => "All".into(),
+        FieldCoverage::None => "None — can change after signing".into(),
+        FieldCoverage::Range { start, end } if end == start + 1 => format!("Only index {start}"),
+        FieldCoverage::Range { start, end } => format!("Indices {start} up to but excluding {end}"),
+    }
+}
 
 /// The explanation as an inspection report: what the signature
 /// commits to, coverage named field by field (D-2-5's evidence).
@@ -104,24 +120,30 @@ pub fn sighash_explain_report(
             Row::hex("Signature hash (digest)", explanation.digest_hex.clone()),
             Row::text("Algorithm", explanation.algorithm.to_string()),
             Row::text("Sighash type", explanation.sighash_type.to_string()),
+            Row::text("Committed inputs", scope(explanation.coverage.inputs)),
+            Row::text("Committed outputs", scope(explanation.coverage.outputs)),
+            Row::text("Committed sequences", scope(explanation.coverage.sequences)),
         ],
         evidence,
         verdict: Verdict {
-            conclusion: "The digest is recomputed locally over exactly the fields listed.".into(),
+            conclusion: "The digest was computed locally. Check which inputs and payments it covers.".into(),
             reason: "The digest's coverage follows the sighash type; the committed fields are named above.".into(),
             evidence: vec![format!("algorithm {}", explanation.algorithm)],
-            next_action: "Verify the signature under this digest, then sign the input.".into(),
+            next_action: "Check the payments, fee and sighash coverage. Sign only if they match your intent.".into(),
         },
     }
 }
 
 /// The verification as an inspection report.
-pub fn sighash_verify_report(validity: &SignatureValidity, input_index: u64) -> InspectionReport {
+pub fn sighash_verify_report(
+    (validity, algorithm): &(SignatureValidity, SighashAlgorithm),
+    input_index: u64,
+) -> InspectionReport {
     let (badge, conclusion, reason, next_action): (Badge, String, String, String) = match validity {
         SignatureValidity::Valid => (
             Badge::new(BadgeKind::Verified, "Signature valid"),
             "The signature verifies against the recomputed digest.".into(),
-            "The same digest, signed by the same key, reproduces the signature exactly.".into(),
+            "The supplied signature passed verification against the public key and the locally recomputed digest.".into(),
             "The input's authorization holds; continue to the next input or finalize.".into(),
         ),
         SignatureValidity::Invalid { reason } => (
@@ -137,6 +159,10 @@ pub fn sighash_verify_report(validity: &SignatureValidity, input_index: u64) -> 
             "Fix the named encoding problem and verify again.".into(),
         ),
     };
+    let outcome = format!(
+        "Input {input_index}, algorithm {algorithm}: {}.",
+        badge.label
+    );
     InspectionReport {
         heading: format!("Signature verification (input {input_index})"),
         badge,
@@ -145,7 +171,7 @@ pub fn sighash_verify_report(validity: &SignatureValidity, input_index: u64) -> 
         verdict: Verdict {
             conclusion,
             reason,
-            evidence: vec![],
+            evidence: vec![outcome],
             next_action,
         },
     }

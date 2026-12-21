@@ -118,7 +118,14 @@ pub fn rpc_broadcast_report(request: &BroadcastRequest) -> Result<InspectionRepo
     let txid = tx.compute_txid().to_string();
     let mut rows = vec![
         Row::text("Chain profile", request.profile_id.clone()),
-        Row::text("Node", request.node_label.clone()),
+        Row::text(
+            "Node",
+            if request.node_label.trim().is_empty() {
+                "Not specified"
+            } else {
+                &request.node_label
+            },
+        ),
         Row::text("TXID (computed locally)", txid.clone()),
         Row::number("Recipients", crate::support::widen(tx.output.len())),
     ];
@@ -126,7 +133,7 @@ pub fn rpc_broadcast_report(request: &BroadcastRequest) -> Result<InspectionRepo
     for output in &tx.output {
         total_out_sat = total_out_sat.saturating_add(output.value.to_sat());
     }
-    rows.push(Row::sats("Total out (before fee)", total_out_sat));
+    rows.push(Row::sats("Total outputs (sats)", total_out_sat));
     Ok(InspectionReport {
         heading: "Prepared broadcast request".into(),
         badge: Badge::new(BadgeKind::Unknown, "Not sent"),

@@ -13,7 +13,7 @@
   <div class="brand"><span>BITCOIN ANVIL</span></div>
   <label class="chain-picker">Chain profile
     <select id="chain-profile" aria-label="Chain profile"></select>
-    <span class="hint">Choose the chain whose address formats and transaction rules apply. Changing it invalidates every page's results: re-verify before use.</span>
+    <span class="hint">Choose the chain whose address formats and transaction rules apply.</span>
   </label>
   <span id="profile-note" class="profile-note" hidden></span>
 </header>
@@ -21,7 +21,7 @@
   <button type="button" data-page="open-wallet" id="nav-open-wallet" class="navlink">Open Wallet</button>
   <button type="button" data-page="new-address" id="nav-new-address" class="navlink">New Address</button>
   <button type="button" data-page="multisig" id="nav-multisig" class="navlink">MultiSig Address</button>
-  <button type="button" data-page="create-tx" id="nav-create-tx" class="navlink">Create Transaction</button>
+  <button type="button" data-page="create-tx" id="nav-create-tx" class="navlink">Create/Edit Transaction</button>
   <button type="button" data-page="verify" id="nav-verify" class="navlink">Verify</button>
   <button type="button" data-page="sign" id="nav-sign" class="navlink">Sign</button>
   <button type="button" data-page="broadcast" id="nav-broadcast" class="navlink">Broadcast</button>
@@ -49,6 +49,7 @@
 <!-- 2. New Address -->
 <section class="page" id="page-new-address">
   <h2>New Address</h2>
+  <p class="hint">Extended-key inspection and xprv derivation are CLI-only. Use <code>anvil key derive</code> for derivation. Enter only a public key here.</p>
   <p class="empty">Derive addresses from an existing public key. Anvil does not generate keys, in the browser or anywhere else.</p>
   <form id="new-address-form" novalidate>
     <label class="field"><span class="field-name">Public key (hex)</span>
@@ -66,10 +67,12 @@
   <h2>MultiSig Address</h2>
   <p class="empty">Combine participants' public keys and decide how many must sign.</p>
   <form id="multisig-form" novalidate>
-    <label class="field"><span class="field-name">Participant public keys</span>
-      <textarea id="multisig-keys" rows="4" spellcheck="false" class="mono"></textarea>
-      <span class="hint">Enter one participant's hexadecimal public key per row.</span>
-    </label>
+    <fieldset id="multisig-keys-group" class="row-group">
+      <legend>Participant public keys</legend>
+      <span class="hint">Enter one participant's hexadecimal public key per row, in the order that should sign.</span>
+      <div id="multisig-key-rows" class="row-rows"></div>
+      <button type="button" class="row-add" id="multisig-add-key">Add key</button>
+    </fieldset>
     <label class="field"><span class="field-name">Required signatures</span>
       <input type="number" id="multisig-threshold" min="1" value="2">
       <span class="hint">Enter how many participants must authorize a spend.</span>
@@ -79,7 +82,7 @@
         <option>Keep entered order</option>
         <option>Sort keys lexicographically</option>
       </select>
-      <span class="hint">The order decides the address: the same keys in a different order form a different script and address. Keep entered order or sort keys lexicographically.</span>
+      <span class="hint">Agree on key order: it determines the script and address.</span>
     </label>
     <label class="field"><span class="field-name">Script type</span>
       <select id="multisig-script-type">
@@ -94,20 +97,30 @@
   <section class="result" id="multisig-result" hidden aria-live="polite"></section>
 </section>
 
-<!-- 4. Create Transaction -->
+<!-- 4. Create/Edit Transaction -->
 <section class="page" id="page-create-tx">
-  <h2>Create Transaction</h2>
-  <p class="empty">Select previous outputs to spend, then specify every payment and change output.</p>
+  <h2>Create/Edit Transaction</h2>
+  <p class="empty">Build a transaction from scratch, or start from a serialized transaction below.</p>
   <form id="create-tx-form" novalidate>
-    <fieldset id="tx-inputs">
+    <details id="tx-load-box" class="load-box">
+      <summary id="tx-load-summary">Start from a serialized transaction</summary>
+      <label class="field"><span class="field-name">Serialized transaction (hex)</span>
+        <textarea id="tx-load-hex" rows="4" spellcheck="false" class="mono"></textarea>
+        <span class="hint">Paste the raw transaction whose structure the rows should start from.</span>
+        <span class="honesty" id="tx-load-honesty">Loads the transaction's structure; signatures are not carried. This draft may persist locally. Never paste private material here.</span>
+      </label>
+      <button type="button" class="secondary" id="tx-load-button">Load from transaction</button>
+    </details>
+    <p class="load-note" id="tx-load-note" role="status" hidden></p>
+    <fieldset id="tx-inputs" class="row-group">
       <legend>Inputs</legend>
-      <div id="tx-input-rows"></div>
-      <button type="button" class="chip" id="tx-add-input">Add input row</button>
+      <div id="tx-input-rows" class="row-rows"></div>
+      <button type="button" class="row-add" id="tx-add-input">Add input</button>
     </fieldset>
-    <fieldset id="tx-outputs">
+    <fieldset id="tx-outputs" class="row-group">
       <legend>Outputs</legend>
-      <div id="tx-output-rows"></div>
-      <button type="button" class="chip" id="tx-add-output">Add output row</button>
+      <div id="tx-output-rows" class="row-rows"></div>
+      <button type="button" class="row-add" id="tx-add-output">Add output</button>
     </fieldset>
     <label class="field"><span class="field-name">Version</span>
       <select id="tx-version">
@@ -121,7 +134,7 @@
       <input type="number" id="tx-locktime" min="0" value="0">
       <span class="hint">Enter a block height, timestamp or zero.</span>
     </label>
-    <button type="submit" class="primary" id="create-tx-action">Create transaction</button>
+    <button type="submit" class="primary" id="create-tx-action">Build transaction</button>
     <input type="hidden" id="create-tx-result-hex">
   </form>
   <section class="result" id="create-tx-result" hidden aria-live="polite"></section>
@@ -160,14 +173,14 @@
   <p class="empty">Verify the recipients, amounts and fee before authorizing a spend.</p>
   <form id="sign-form" novalidate>
     <label class="field"><span class="field-name">Transaction or PSBT</span>
-      <textarea id="sign-artifact" rows="6" spellcheck="false" class="mono"></textarea>
-      <span class="hint">Enter the verified transaction or partially signed transaction.</span>
+      <textarea id="sign-artifact" rows="2" spellcheck="false" class="mono"></textarea>
+      <span class="hint">Enter transaction hex or a Base64 PSBT.</span>
     </label>
     <label class="field"><span class="field-name">Input index</span>
       <input type="number" id="sign-input-index" min="0" value="0">
       <span class="hint">Choose the input you intend to sign.</span>
     </label>
-    <fieldset>
+    <fieldset id="sign-prevouts">
       <legend>Previous output details</legend>
       <label class="field"><span class="field-name">Amount (sats)</span>
         <input type="number" id="sign-prevout-sats" min="0">
@@ -175,7 +188,7 @@
       </label>
       <label class="field"><span class="field-name">Locking script (hex)</span>
         <input type="text" id="sign-prevout-script" spellcheck="false" class="mono">
-        <span class="hint">Enter the previous output's locking script in hex.</span>
+        <span class="hint">Enter the selected input’s script in hex. Multi-input Taproot without ANYONECANPAY needs all prevouts; use the CLI.</span>
       </label>
     </fieldset>
     <label class="field"><span class="field-name">Signing path</span>
@@ -210,24 +223,24 @@
       <span class="hint">Enter the key authorized to spend this input.</span>
       <span class="honesty">Processed locally. Not saved by Anvil. Your browser, extensions or device may still expose this secret. Keep your own backup.</span>
     </label>
+    <section class="result" id="sign-result" hidden aria-live="polite"></section>
     <button type="submit" class="primary" id="sign-action">Review authorization</button>
     <input type="hidden" id="sign-result-artifact">
   </form>
-  <section class="result" id="sign-result" hidden aria-live="polite"></section>
 </section>
 
 <!-- 7. Broadcast -->
 <section class="page" id="page-broadcast">
   <h2>Broadcast</h2>
-  <p class="empty">Prepare the request that would broadcast your signed transaction to a node. Nothing is submitted from this page, and the node's acceptance is not known until the request is run against a node, with `anvil rpc broadcast` or a wallet.</p>
+  <p class="empty">Broadcasting sends your signed transaction to a node. It cannot be recalled. <strong>Nothing is sent</strong> from this page: run <code>anvil rpc broadcast --yes</code> against your own node.</p>
   <form id="broadcast-form" novalidate>
     <label class="field"><span class="field-name">Signed transaction</span>
       <textarea id="broadcast-tx" rows="6" spellcheck="false" class="mono"></textarea>
       <span class="hint">Enter the complete signed transaction in hex.</span>
     </label>
-    <label class="field"><span class="field-name">Node</span>
+    <label class="field"><span class="field-name">Node (optional)</span>
       <input type="text" id="broadcast-node" spellcheck="false">
-      <span class="hint">Name the node the request would be sent to.</span>
+      <span class="hint">Name the intended node or leave this blank.</span>
     </label>
     <button type="submit" class="primary" id="broadcast-action">Prepare broadcast request</button>
   </form>
@@ -239,7 +252,7 @@
   <h2>Analysis</h2>
   <p class="empty">Check transaction costs, replacement options and chain-specific rules.</p>
   <form id="analysis-form" novalidate>
-    <label class="field"><span class="field-name">Analysis</span>
+    <label class="field"><span class="field-name">Calculation</span>
       <select id="analysis-kind">
         <option>Fee</option>
         <option>Dust</option>
@@ -249,17 +262,21 @@
       </select>
       <span class="hint">Choose Fee, Dust, RBF, CPFP or Replay.</span>
     </label>
-    <label class="field"><span class="field-name">Transaction</span>
+    <label class="field"><span class="field-name" id="analysis-label">Transaction</span>
       <textarea id="analysis-tx" rows="6" spellcheck="false" class="mono"></textarea>
       <span class="hint">Enter the transaction to examine.</span>
     </label>
-    <label class="field"><span class="field-name">Comparison transaction</span>
+    <label class="field"><span class="field-name" id="analysis-label-b">Comparison transaction</span>
       <textarea id="analysis-tx-b" rows="6" spellcheck="false" class="mono"></textarea>
-      <span class="hint">Enter the replacement or child transaction in hex. Required for Replay and CPFP; RBF uses it as the replaced transaction when supplied.</span>
+      <span class="hint">Enter the second transaction in hex.</span>
     </label>
-    <label class="field"><span class="field-name">Previous output values (sats)</span>
+    <label class="field"><span class="field-name" id="values-label">Previous output values (sats)</span>
       <textarea id="analysis-prevouts" rows="3" spellcheck="false" class="mono"></textarea>
       <span class="hint">Supply each spent output's exact value, one per line, in input order.</span>
+    </label>
+    <label class="field"><span class="field-name" id="values-label-b">Second transaction previous output values (sats)</span>
+      <textarea id="analysis-prevouts-b" rows="3" spellcheck="false" class="mono"></textarea>
+      <span class="hint">Supply each spent output's exact value, one per line, in the second transaction's input order.</span>
     </label>
     <label class="field"><span class="field-name">Target rate (sat/vB)</span>
       <input type="number" id="analysis-target" min="1" value="1">
@@ -273,16 +290,18 @@
 <!-- 9. Script Trace -->
 <section class="page" id="page-trace">
   <h2>Script Trace</h2>
-  <p class="empty">Trace a script's complete execution: every instruction, the stack after each step, and where it stops.</p>
+  <p class="empty">Follow the standalone interpreter by byte offset. Each recorded instruction shows stack and altstack depths before execution, not their contents. Transaction context is unavailable.</p>
   <form id="trace-form" novalidate>
     <label class="field"><span class="field-name">Script hex</span>
       <textarea id="trace-script" rows="3" spellcheck="false" class="mono"></textarea>
       <span class="hint">Enter the script to execute.</span>
     </label>
-    <label class="field"><span class="field-name">Initial stack</span>
-      <textarea id="trace-stack" rows="3" spellcheck="false" class="mono"></textarea>
-      <span class="hint">Enter one hexadecimal stack item per row, bottom first.</span>
-    </label>
+    <fieldset id="trace-stack-group" class="row-group">
+      <legend>Initial stack</legend>
+      <span class="hint">Enter one hexadecimal stack item per row, bottom first. A blank row adds an empty vector (zero bytes). Remove the row to omit it.</span>
+      <div id="trace-stack-rows" class="row-rows"></div>
+      <button type="button" class="row-add" id="trace-add-stack-item">Add stack item</button>
+    </fieldset>
     <button type="submit" class="primary" id="trace-action">Start trace</button>
   </form>
   <section class="result" id="trace-result" hidden aria-live="polite"></section>
@@ -295,22 +314,22 @@
   <form id="psbt-form" novalidate>
     <label class="field"><span class="field-name">PSBT</span>
       <textarea id="psbt-artifact" rows="6" spellcheck="false" class="mono"></textarea>
-      <span class="hint">Enter a Base64-encoded PSBT.</span>
+      <span class="hint">Enter a Base64-encoded PSBT v0 (BIP 174).</span>
     </label>
     <label class="field"><span class="field-name">Operation</span>
       <select id="psbt-operation">
         <option>Inspect</option>
-        <option>Edit</option>
+        <option value="Edit">Edit unsigned transaction</option>
         <option>Combine</option>
         <option>Sign</option>
         <option>Finalize</option>
         <option>Extract</option>
       </select>
-      <span class="hint">Choose Inspect, Edit, Combine, Sign, Finalize or Extract.</span>
+      <span class="hint">Choose an operation. Edit unsigned transaction copies only the unsigned transaction to the builder. Embedded UTXOs, signatures and derivations stay in the PSBT.</span>
     </label>
     <label class="field"><span class="field-name">Second PSBT</span>
       <textarea id="psbt-second" rows="6" spellcheck="false" class="mono"></textarea>
-      <span class="hint">Enter another PSBT for the same unsigned transaction.</span>
+      <span class="hint">Enter another Base64-encoded PSBT v0 (BIP 174) for the same unsigned transaction.</span>
     </label>
     <button type="submit" class="primary" id="psbt-action">Inspect PSBT</button>
     <input type="hidden" id="psbt-result-artifact">
@@ -321,6 +340,7 @@
 </main>
 <footer>
   <p class="hint">Offline workbench: everything computes locally in the wasm engine. Nothing is sent anywhere by this page.</p>
+  <p class="hint">Drafts persist in this browser’s local storage, including public keys and pasted text. Anvil excludes designated secret fields. Never paste private material elsewhere. Changing chain profile clears drafts.</p>
 </footer>
 </body>
 </html>

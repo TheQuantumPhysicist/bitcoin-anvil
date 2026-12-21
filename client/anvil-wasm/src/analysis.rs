@@ -9,7 +9,7 @@ use crate::report::{Badge, BadgeKind, EvidenceGroup, InspectionReport, Row, Verd
 use crate::support::parse_tx_hex;
 use crate::tx::money_text;
 use anvil_analysis::{
-    LiftRequirement, Package, PackageTx, RbfRuleFailure, RbfTransaction, RbfVerdict, ReplayVerdict,
+    LiftRequirement, Package, PackageTx, RbfRuleFailure, RbfTransaction, RbfVerdict,
     check_replacement, effective_fee_rate, lift_requirement, replay_exposure,
 };
 use anvil_chain::ChainProfile;
@@ -25,17 +25,30 @@ pub struct RbfTxSpec {
     pub tx_hex: String,
 }
 
+pub fn unique_inputs(
+    tx: &bitcoin::Transaction,
+) -> Result<std::collections::BTreeSet<bitcoin::OutPoint>, WasmError> {
+    let mut spent = std::collections::BTreeSet::new();
+    for input in &tx.input {
+        let point = input.previous_output;
+        if !spent.insert(point) {
+            return Err(WasmError::msg(format!(
+                "Duplicate input {point}. Each outpoint can be spent only once."
+            )));
+        }
+    }
+    Ok(spent)
+}
+
 fn rbf_transaction(
-    spec: &RbfTxSpec,
+    tx: &bitcoin::Transaction,
     prevout_values_sats: &[Option<u64>],
 ) -> Result<RbfTransaction, WasmError> {
-    let tx = parse_tx_hex(&spec.tx_hex)?;
     let prevouts: Vec<Option<Amount>> = prevout_values_sats
         .iter()
         .map(|value| value.map(Amount::from_sat))
         .collect();
-    let estimate = anvil_core::fee(&tx, &prevouts).map_err(WasmError::rejected)?;
-    let decode = anvil_core::decode_hex(&spec.tx_hex).map_err(WasmError::rejected)?;
+    let estimate = anvil_core::fee(tx, &prevouts).map_err(WasmError::rejected)?;
     let fee_sat = match &estimate {
         anvil_core::FeeEstimate::Exact(amount) => amount.to_sat(),
         // The RBF fee rules are UNDECIDABLE without full fee
@@ -47,7 +60,7 @@ fn rbf_transaction(
             )));
         }
     };
-    let vsize = crate::support::widen(decode.vsize);
+    let vsize = crate::support::widen(tx.vsize());
     Ok(RbfTransaction {
         txid: tx.compute_txid(),
         inputs: tx
@@ -91,25 +104,109 @@ fn parse_outpoint(text: &str) -> Result<bitcoin::OutPoint, WasmError> {
 
 /// The BIP 125 replacement verdict for a candidate over named
 /// transactions.
-pub fn analysis_rbf_typed(args: &RbfCheckArgs) -> Result<RbfVerdict, WasmError> {
-    let candidate = rbf_transaction(&args.candidate, &args.candidate_prevout_values_sats)?;
-    let replaced: Result<Vec<RbfTransaction>, WasmError> = args
+pub struct RbfView {
+    verdict: RbfVerdict,
+    facts: Vec<String>,
+}
+
+#[derive(Debug)]
+pub enum PairError {
+    OriginalTx(WasmError),
+    OriginalValues(WasmError),
+    ComparisonValues(WasmError),
+    ComparisonTx(WasmError),
+}
+
+impl PairError {
+    pub fn into_error(self) -> WasmError {
+        match self {
+            Self::OriginalTx(e)
+            | Self::OriginalValues(e)
+            | Self::ComparisonValues(e)
+            | Self::ComparisonTx(e) => e,
+        }
+    }
+}
+
+pub fn analysis_rbf_typed(args: &RbfCheckArgs) -> Result<RbfView, PairError> {
+    use PairError::{ComparisonTx, ComparisonValues, OriginalValues};
+    if args.replaced.len() != args.replaced_prevout_values_sats.len() {
+        return Err(OriginalValues(WasmError::msg(
+            "Supply one amount list per original transaction.",
+        )));
+    }
+    let checked = |spec: &RbfTxSpec| {
+        let tx = parse_tx_hex(&spec.tx_hex)?;
+        unique_inputs(&tx)?;
+        Ok(tx)
+    };
+    let candidate = checked(&args.candidate).map_err(ComparisonTx)?;
+    let originals = args
         .replaced
+        .iter()
+        .map(checked)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(PairError::OriginalTx)?;
+    let candidate = rbf_transaction(&candidate, &args.candidate_prevout_values_sats)
+        .map_err(ComparisonValues)?;
+    let replaced: Vec<RbfTransaction> = originals
         .iter()
         .zip(&args.replaced_prevout_values_sats)
         .map(|(spec, values)| rbf_transaction(spec, values))
-        .collect();
+        .collect::<Result<_, _>>()
+        .map_err(OriginalValues)?;
+    let mut amounts = std::collections::BTreeMap::new();
+    let mut facts = Vec::new();
+    for (tx, values) in replaced.iter().zip(&args.replaced_prevout_values_sats) {
+        for (input, value) in tx.inputs.iter().zip(values) {
+            let point = input.previous_output;
+            if let Some(previous) = amounts.insert(point, value)
+                && previous != value
+            {
+                return Err(OriginalValues(WasmError::msg(format!(
+                    "Conflicting amounts for {point} in originals."
+                ))));
+            }
+        }
+        facts.push(format!(
+            "Original: {} sats over {} vB.",
+            tx.fee.to_sat(),
+            tx.vsize
+        ));
+    }
+    for (input, value) in candidate
+        .inputs
+        .iter()
+        .zip(&args.candidate_prevout_values_sats)
+    {
+        let point = input.previous_output;
+        if amounts
+            .get(&point)
+            .is_some_and(|previous| *previous != value)
+        {
+            return Err(ComparisonValues(WasmError::msg(format!(
+                "Conflicting amounts for {point}. Use the same previous output value in both transactions."
+            ))));
+        }
+    }
+    facts.push(format!(
+        "Replacement: {} sats over {} vB. Incremental relay fee: {} sat/vB.",
+        candidate.fee.to_sat(),
+        candidate.vsize,
+        args.incremental_relay_fee_sat_per_vbyte
+    ));
     let confirmed: Result<std::collections::BTreeSet<bitcoin::OutPoint>, WasmError> = args
         .confirmed_outpoints
         .iter()
         .map(|text| parse_outpoint(text))
         .collect();
-    Ok(check_replacement(
+    let verdict = check_replacement(
         &candidate,
-        &replaced?,
-        &confirmed?,
+        &replaced,
+        &confirmed.map_err(ComparisonTx)?,
         args.incremental_relay_fee_sat_per_vbyte,
-    ))
+    );
+    Ok(RbfView { verdict, facts })
 }
 
 /// A CPFP package member: a transaction plus its fee (computed from
@@ -120,15 +217,13 @@ pub struct PackageTxSpec {
     pub prevout_values_sats: Vec<Option<u64>>,
 }
 
-fn package_tx(spec: &PackageTxSpec) -> Result<PackageTx, WasmError> {
-    let tx = parse_tx_hex(&spec.tx_hex)?;
+fn package_tx(spec: &PackageTxSpec, tx: &bitcoin::Transaction) -> Result<PackageTx, WasmError> {
     let prevouts: Vec<Option<Amount>> = spec
         .prevout_values_sats
         .iter()
         .map(|value| value.map(Amount::from_sat))
         .collect();
-    let estimate = anvil_core::fee(&tx, &prevouts).map_err(WasmError::rejected)?;
-    let decode = anvil_core::decode_hex(&spec.tx_hex).map_err(WasmError::rejected)?;
+    let estimate = anvil_core::fee(tx, &prevouts).map_err(WasmError::rejected)?;
     let fee_sat = match &estimate {
         anvil_core::FeeEstimate::Exact(amount) => amount.to_sat(),
         anvil_core::FeeEstimate::Unknown { missing_count } => {
@@ -137,7 +232,7 @@ fn package_tx(spec: &PackageTxSpec) -> Result<PackageTx, WasmError> {
             )));
         }
     };
-    let vsize = crate::support::widen(decode.vsize);
+    let vsize = crate::support::widen(tx.vsize());
     Ok(PackageTx {
         fee: Amount::from_sat(fee_sat),
         vsize: std::num::NonZeroU64::new(vsize)
@@ -149,6 +244,7 @@ fn package_tx(spec: &PackageTxSpec) -> Result<PackageTx, WasmError> {
 /// side's exact lift requirement for the target rate.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct CpfpView {
+    pub member_fees: Vec<String>,
     pub effective_fee_sat: u64,
     pub effective_vsize: u64,
     pub effective_rate_sat_per_vbyte: u64,
@@ -165,22 +261,35 @@ pub enum LiftView {
 
 /// The replay exposure view: structural facts plus both chains' rule
 /// verdicts.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ReplayView {
-    pub shared_outpoints: Vec<String>,
-    pub verdict: String,
+    exposure: anvil_analysis::ReplayExposure,
+    identity: &'static str,
+    facts: Vec<String>,
+    rules: Vec<Row>,
 }
 
-fn chain_rule_sentence(verdict: &anvil_analysis::ChainRuleVerdict) -> String {
+fn chain_rule_sentence(
+    verdict: &anvil_analysis::ChainRuleVerdict,
+    tx: &bitcoin::Transaction,
+) -> String {
     match verdict {
-        anvil_analysis::ChainRuleVerdict::Satisfied => "no chain-rule restriction violated".into(),
+        anvil_analysis::ChainRuleVerdict::Satisfied => {
+            "No modeled output-size restriction violated".into()
+        }
         anvil_analysis::ChainRuleVerdict::XbtRestrictionViolated {
             output_index,
             size,
             limit,
-        } => format!(
-            "output {output_index} ({size} bytes) exceeds this chain's OP_RETURN limit ({limit} bytes)"
-        ),
+        } => {
+            let kind = if tx.output[*output_index].script_pubkey.is_op_return() {
+                "OP_RETURN"
+            } else {
+                "ordinary scriptPubKey"
+            };
+            format!(
+                "Output {output_index} ({size} bytes) exceeds the XBT {kind} limit ({limit} bytes)"
+            )
+        }
     }
 }
 
@@ -218,7 +327,7 @@ fn failure_sentence(failure: &RbfRuleFailure) -> String {
             )
         }
         RbfRuleFailure::NewUnconfirmedInputs { outpoints } => format!(
-            "the candidate spends unconfirmed inputs no replaced transaction spends: {} (BIP 125 rule 5)",
+            "the model treats these new inputs as unconfirmed: {} (BIP 125 rule 5)",
             outpoints
                 .iter()
                 .map(ToString::to_string)
@@ -235,9 +344,67 @@ pub fn analysis_cpfp_typed(
     child: &PackageTxSpec,
     parents: &[PackageTxSpec],
     target_sat_per_vbyte: u64,
+) -> Result<CpfpView, PairError> {
+    use PairError::{ComparisonTx, ComparisonValues, OriginalValues};
+    let spending = parse_tx_hex(&child.tx_hex).map_err(ComparisonTx)?;
+    let mut spent = unique_inputs(&spending).map_err(ComparisonTx)?;
+    let mut seen = std::collections::BTreeSet::new();
+    let mut parent_txs = Vec::with_capacity(parents.len());
+    for parent in parents {
+        let funding = parse_tx_hex(&parent.tx_hex).map_err(PairError::OriginalTx)?;
+        let id = funding.compute_txid();
+        if !seen.insert(id) {
+            return Err(ComparisonTx(WasmError::msg(format!(
+                "Duplicate parent {id}."
+            ))));
+        }
+        for point in unique_inputs(&funding).map_err(PairError::OriginalTx)? {
+            if !spent.insert(point) {
+                return Err(ComparisonTx(WasmError::msg(format!(
+                    "Conflicting package spend: multiple transactions spend {point}."
+                ))));
+            }
+        }
+        let mut linked = false;
+        for (index, input) in spending.input.iter().enumerate() {
+            let point = input.previous_output;
+            if point.txid != id {
+                continue;
+            }
+            linked = true;
+            let output = funding.output.get(point.vout as usize).ok_or_else(|| {
+                ComparisonTx(WasmError::msg(format!(
+                    "Child input {index} references nonexistent parent output {point}."
+                )))
+            })?;
+            let expected = output.value.to_sat();
+            if child.prevout_values_sats.get(index) != Some(&Some(expected)) {
+                return Err(ComparisonValues(WasmError::msg(format!(
+                    "Child input {index} must match parent output {point}: {expected} sats."
+                ))));
+            }
+        }
+        if !linked {
+            return Err(ComparisonTx(WasmError::msg(format!(
+                "The child does not spend parent {id}."
+            ))));
+        }
+        parent_txs.push(funding);
+    }
+    let parent_txs = parents
+        .iter()
+        .zip(&parent_txs)
+        .map(|(spec, tx)| package_tx(spec, tx).map_err(OriginalValues))
+        .collect::<Result<_, _>>()?;
+    let child_tx = package_tx(child, &spending).map_err(ComparisonValues)?;
+    package_view(child_tx, parent_txs, target_sat_per_vbyte).map_err(ComparisonTx)
+}
+
+fn package_view(
+    child_tx: PackageTx,
+    parent_txs: Vec<PackageTx>,
+    target_sat_per_vbyte: u64,
 ) -> Result<CpfpView, WasmError> {
-    let child_tx = package_tx(child)?;
-    let parent_txs: Vec<PackageTx> = parents.iter().map(package_tx).collect::<Result<_, _>>()?;
     // The report's totals rows: the same member fees the engine is
     // about to validate and sum, summed here for display (the engine's
     // totals() is private; this is the display copy of the same addends,
@@ -260,7 +427,20 @@ pub fn analysis_cpfp_typed(
         .map_err(|_| WasmError::msg("package fee exceeds u64; reject rather than truncate"))?;
     let vsize = u64::try_from(vsize)
         .map_err(|_| WasmError::msg("package vsize exceeds u64; reject rather than truncate"))?;
+    let member_fees = members
+        .iter()
+        .enumerate()
+        .map(|(i, member)| {
+            let role = if i == 0 { "Child" } else { "Parent" };
+            format!(
+                "{role}: {} sats over {} vB.",
+                member.fee.to_sat(),
+                member.vsize
+            )
+        })
+        .collect();
     Ok(CpfpView {
+        member_fees,
         effective_fee_sat: fee_sat,
         effective_vsize: vsize,
         effective_rate_sat_per_vbyte: rate.sat_per_vbyte_floor(),
@@ -279,28 +459,91 @@ pub fn analysis_replay_typed(
     profile_a: ChainProfile,
     tx_hex_b: &str,
     profile_b: ChainProfile,
-) -> Result<anvil_analysis::ReplayExposure, WasmError> {
+) -> Result<ReplayView, WasmError> {
+    let names = match (profile_a, profile_b) {
+        (ChainProfile::Mainnet, ChainProfile::Xbt) => ["BTC mainnet", "XBT"],
+        (ChainProfile::Xbt, ChainProfile::Mainnet) => ["XBT", "BTC mainnet"],
+        _ => {
+            return Err(WasmError::msg(
+                "Replay comparison requires BTC mainnet and XBT.",
+            ));
+        }
+    };
     let a = parse_tx_hex(tx_hex_a)?;
     let b = parse_tx_hex(tx_hex_b)?;
-    Ok(replay_exposure(&a, &b, profile_a, profile_b))
+    let identity = if a == b {
+        "Identical transactions including witnesses"
+    } else if a.compute_txid() == b.compute_txid() {
+        "Same TXID, different witnesses"
+    } else {
+        "Different TXIDs"
+    };
+    let (canonical, _) =
+        anvil_core::op_return_output(&anvil_core::REPLAY_MARK_DEFAULT_PAYLOAD, Amount::ZERO)
+            .map_err(WasmError::rejected)?;
+    let mut facts = Vec::new();
+    let mut rules = Vec::new();
+    if let Some(limits) = ChainProfile::Xbt.consensus_rules().output_size_limit {
+        rules.push(Row::text(
+            "XBT limits",
+            format!(
+                "Full script size: ordinary scriptPubKey {} bytes; OP_RETURN {} bytes.",
+                limits.max_output_script_size, limits.max_output_data_size
+            ),
+        ));
+    }
+    for (label, tx, intended) in [("A", &a, names[0]), ("B", &b, names[1])] {
+        let marks = tx
+            .output
+            .iter()
+            .filter(|o| o.value == Amount::ZERO && o.script_pubkey.is_op_return())
+            .count();
+        let exact = tx.output.iter().filter(|o| **o == canonical).count();
+        facts.push(format!("Transaction {label} ({intended}): {marks} zero-value OP_RETURN outputs, {exact} canonical marks."));
+        for (profile, name) in [
+            (ChainProfile::Mainnet, "BTC mainnet"),
+            (ChainProfile::Xbt, "XBT"),
+        ] {
+            let rule = anvil_analysis::chain_rule_verdict(tx, profile);
+            rules.push(Row::text(
+                format!("Transaction {label} under {name} rules"),
+                chain_rule_sentence(&rule, tx),
+            ));
+            match rule {
+                anvil_analysis::ChainRuleVerdict::Satisfied => {}
+                anvil_analysis::ChainRuleVerdict::XbtRestrictionViolated { output_index: _, size: _, limit: _ } => facts.push(if intended == "XBT" {
+                    format!("Transaction {label} violates its intended XBT rules.")
+                } else {
+                    format!("Transaction {label}: BTC mainnet → XBT replay blocked by the XBT output limit.")
+                }),
+            }
+        }
+    }
+    Ok(ReplayView {
+        exposure: replay_exposure(&a, &b, profile_a, profile_b),
+        identity,
+        facts,
+        rules,
+    })
 }
 
 // --- report formation ------------------------------------------------------
 
 /// The RBF verdict as an inspection report: per-rule failures named,
 /// undecided fee knowledge distinguished from rejection.
-pub fn rbf_report(verdict: &RbfVerdict) -> InspectionReport {
+pub fn rbf_report(view: &RbfView) -> InspectionReport {
+    let verdict = &view.verdict;
     let (badge, conclusion, reason, next_action) = match verdict {
         RbfVerdict::Allowed => (
-            Badge::new(BadgeKind::Verified, "Replacement valid"),
+            Badge::new(BadgeKind::Verified, "Offline model passes"),
             "The candidate satisfies every BIP 125 rule against the named transactions.".into(),
-            "Signaling, conflict count, fee increments, and no-new-unconfirmed-inputs all check out.".into(),
-            "Verify the replacement transaction, then broadcast it.".into(),
+            "The supplied transactions pass the offline comparison.",
+            "Verify the replacement and check acceptance with your node.".into(),
         ),
         RbfVerdict::Rejected { failures: _ } => (
-            Badge::new(BadgeKind::Rejected, "Replacement invalid"),
-            "The candidate violates at least one BIP 125 rule.".into(),
-            "Every violated rule is named in the rows; a node would refuse the replacement.".into(),
+            Badge::new(BadgeKind::Rejected, "Offline model fails"),
+            "The candidate fails at least one modeled BIP 125 rule.".into(),
+            "The failed rules are listed above. This is not an observed node rejection.",
             "Fix the named rules (fee, signaling, or new inputs) and re-check.".into(),
         ),
     };
@@ -318,8 +561,10 @@ pub fn rbf_report(verdict: &RbfVerdict) -> InspectionReport {
         evidence: vec![],
         verdict: Verdict {
             conclusion,
-            reason,
-            evidence: vec![],
+            reason: format!(
+                "{reason} Live confirmation information is unavailable. The model conservatively treats new inputs as unconfirmed unless explicitly supplied as confirmed."
+            ),
+            evidence: view.facts.clone(),
             next_action,
         },
     }
@@ -354,66 +599,37 @@ pub fn cpfp_report(view: &CpfpView, target_sat_per_vbyte: u64) -> InspectionRepo
         verdict: Verdict {
             conclusion: "The package's effective fee rate is computed from exact member fees.".into(),
             reason: "Fees are inputs-minus-outputs per member, summed; the rate is the fee over the combined vsize.".into(),
-            evidence: vec![lift_text],
+            evidence: view.member_fees.iter().cloned().chain([lift_text]).collect(),
             next_action,
         },
     }
 }
 
 /// The replay exposure as an inspection report.
-pub fn replay_report(exposure: &anvil_analysis::ReplayExposure) -> InspectionReport {
-    let shared = exposure
-        .shared_outpoints
-        .iter()
-        .map(|outpoint| outpoint.to_string())
-        .collect::<Vec<_>>();
-    let verdict_text = match &exposure.verdict {
-        ReplayVerdict::SameTx => "identical transaction".to_string(),
-        ReplayVerdict::Distinct => "distinct transactions".to_string(),
-        ReplayVerdict::ReplayablePair => "replayable pair: shared spendable inputs".to_string(),
-        ReplayVerdict::Marked { coverage } => format!("marked ({coverage:?})").to_string(),
-    };
-    let (badge, conclusion, next_action) = match &exposure.verdict {
-        ReplayVerdict::SameTx => (
-            Badge::new(BadgeKind::Rejected, "Same transaction"),
-            "The two hexes are the SAME transaction: replaying one replays both.".into(),
-            "There is nothing to separate: it is one transaction on one chain.".into(),
-        ),
-        ReplayVerdict::ReplayablePair => (
-            Badge::new(BadgeKind::Rejected, "Replayable"),
-            "The transactions share inputs spendable on both chains: one can replay on the other's chain.".into(),
-            "Apply the replay mark (an OP_RETURN recipe) to chain-restrict the transaction before signing.".into(),
-        ),
-        ReplayVerdict::Marked { coverage: _ } => (
-            Badge::new(BadgeKind::Verified, "Marked"),
-            "The mark is present and the exposure is assessed.".into(),
-            "Verify the mark's coverage in the evidence, then sign.".into(),
-        ),
-        ReplayVerdict::Distinct => (
-            Badge::new(BadgeKind::Verified, "Distinct"),
-            "The transactions share no spendable inputs, so neither can replay the other.".into(),
-            "No replay protection is needed between these two.".into(),
-        ),
-    };
+pub fn replay_report(view: &ReplayView) -> InspectionReport {
+    let shared = &view.exposure.shared_outpoints;
+    let mut evidence = view.facts.clone();
+    evidence.extend(
+        shared
+            .iter()
+            .map(|point| format!("Shared outpoint: {point}")),
+    );
     InspectionReport {
         heading: "Replay exposure".into(),
-        badge,
+        badge: Badge::new(BadgeKind::Unknown, "Replayability unknown"),
         rows: vec![
-            Row::text("Verdict class", verdict_text),
+            Row::text("Structure", view.identity),
             Row::number("Shared outpoints", crate::support::widen(shared.len())),
         ],
         evidence: vec![EvidenceGroup::new(
             "Chain-rule verdicts",
-            vec![
-                Row::text("First chain", chain_rule_sentence(&exposure.first_profile_rule_verdict)),
-                Row::text("Second chain", chain_rule_sentence(&exposure.second_profile_rule_verdict)),
-            ],
+            view.rules.clone(),
         )],
         verdict: Verdict {
-            conclusion,
-            reason: "Replay risk exists only when the same UTXOs are spendable on both chains; the structural facts and each chain's restriction rules decide.".into(),
-            evidence: shared,
-            next_action,
+            conclusion: "Overall replayability is unknown.".into(),
+            reason: "Overlap and mark presence do not prove protection or spendability. Only the modeled output restriction was checked, not UTXO availability or signatures. BTC → XBT blocking does not establish reverse protection or BTC relay acceptance.".into(),
+            evidence,
+            next_action: "Check each transaction’s intended chain, UTXOs, signatures and rules on both chains before proceeding.".into(),
         },
     }
 }

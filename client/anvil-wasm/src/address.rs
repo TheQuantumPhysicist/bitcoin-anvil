@@ -27,6 +27,7 @@ pub enum AddressCompareVerdict {
 /// The address forms of one public key (the "all forms" view).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct PublicKeyAddresses {
+    pub profile: String,
     pub pubkey_hex: String,
     pub hash160_hex: String,
     pub p2pkh: String,
@@ -81,6 +82,7 @@ pub fn address_from_pubkey_typed(
     let hash = pubkey_tools::hash160(&pk);
     let compressed = pk.to_bytes().len() == 33;
     Ok(PublicKeyAddresses {
+        profile: profile.to_string(),
         pubkey_hex: pk.to_string(),
         hash160_hex: hash[..].as_hex().to_string(),
         p2pkh: pubkey_tools::p2pkh_address(&pk, profile).to_string(),
@@ -200,6 +202,7 @@ pub fn address_compare_report(verdict: &AddressCompareVerdict) -> InspectionRepo
             "Compare their decoded payloads if you expected them to match.".into(),
         ),
     };
+    let evidence = vec![format!("Decoded address comparison: {}.", badge.label)];
     InspectionReport {
         heading: "Address comparison".into(),
         badge,
@@ -208,7 +211,7 @@ pub fn address_compare_report(verdict: &AddressCompareVerdict) -> InspectionRepo
         verdict: Verdict {
             conclusion,
             reason,
-            evidence: vec![],
+            evidence,
             next_action,
         },
     }
@@ -264,7 +267,11 @@ pub fn address_from_pubkey_report(addresses: &PublicKeyAddresses) -> InspectionR
             } else {
                 "SegWit address derivation requires the 33-byte compressed form; an uncompressed key has none.".into()
             },
-            evidence: vec![],
+            evidence: vec![format!(
+                "Profile: {}. Public key encoding: {} bytes.",
+                addresses.profile,
+                addresses.pubkey_hex.len() / 2
+            )],
             next_action: if all_forms {
                 "Pick the form matching your wallet's type when receiving.".into()
             } else {

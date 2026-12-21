@@ -23,16 +23,19 @@ console_error_panic_hook = { workspace = true }
 
 web-sys = { workspace = true, features = [
     "Event",
+    "EventInit",
     "EventTarget",
     "Window",
     "Document",
     "Element",
     "HtmlElement",
+    "HtmlFormElement",
     "HtmlInputElement",
     "HtmlSelectElement",
     "HtmlTextAreaElement",
     "HtmlButtonElement",
     "NodeList",
+    "Storage",
 ] }
 
 [dev-dependencies]

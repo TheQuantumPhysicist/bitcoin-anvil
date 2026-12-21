@@ -857,7 +857,7 @@ pub fn key_derive_xprv(arguments: JsValue) -> Result<JsValue, JsValue> {
 #[wasm_bindgen]
 pub fn analysis_rbf(arguments: JsValue) -> Result<JsValue, JsValue> {
     let t: crate::analysis::RbfCheckArgs = args(&arguments)?;
-    let verdict = crate::analysis::analysis_rbf_typed(&t).map_err(reject)?;
+    let verdict = crate::analysis::analysis_rbf_typed(&t).map_err(|e| reject(e.into_error()))?;
     out(&crate::analysis::rbf_report(&verdict))
 }
 
@@ -881,7 +881,7 @@ pub struct ReplayArgs {
 pub fn analysis_cpfp(arguments: JsValue) -> Result<JsValue, JsValue> {
     let t: CpfpArgs = args(&arguments)?;
     let view = crate::analysis::analysis_cpfp_typed(&t.child, &t.parents, t.target_sat_per_vbyte)
-        .map_err(reject)?;
+        .map_err(|e| reject(e.into_error()))?;
     out(&crate::analysis::cpfp_report(&view, t.target_sat_per_vbyte))
 }
 

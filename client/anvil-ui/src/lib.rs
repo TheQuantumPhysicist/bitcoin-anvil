@@ -5,15 +5,20 @@
 pub mod dom;
 pub mod nav;
 pub mod pages;
+pub mod persist;
 pub mod report_view;
+pub mod rows;
 
-/// Boot: install the panic hook, then wire every page. Called once
+/// Boot: install the panic hook, then wire every page, then restore
+/// the persisted form state (D-2-9: last, so every page's listeners
+/// exist when a restored select dispatches its change). Called once
 /// when the wasm module instantiates.
 pub fn run() {
     console_error_panic_hook::set_once();
     let doc = dom::document();
     nav::wire(&doc);
     pages::wire_all(&doc);
+    persist::init(&doc);
 }
 
 #[cfg(target_arch = "wasm32")]

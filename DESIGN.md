@@ -77,3 +77,19 @@ the wasm/JS boundary, money and secret rendering, and the UI's texture.
 - Rule: each page state exposes exactly one primary action, labeled by its
   consequence ("Broadcast transaction" appears only after an acceptance check).
   The verify → sign → broadcast progression is cross-linked and visible.
+
+### D-2-8 - Pages start empty
+- Rule: a form page renders zero rows until the user adds them. No pre-seeded
+  example row on load.
+
+### D-2-9 - Form state survives a refresh; secrets never do
+- Rule: each page's non-secret form state persists across reloads (localStorage
+  or equivalent), restored on load and invalidated by a chain-profile change.
+  Secret inputs are NEVER persisted — D-1-6's honesty panel promises it; the
+  persistence layer must exclude them structurally, not by convention.
+
+### D-2-10 - One shared row pattern
+- Rule: repeatable row groups (inputs, outputs, keys, stack items) use ONE
+  shared component: identical button styling, identical placement (the remove
+  control at the row's end, one add control under the group), identical
+  behavior. A row pattern that differs between two groups is a defect.

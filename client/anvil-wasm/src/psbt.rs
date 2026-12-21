@@ -9,9 +9,11 @@ use crate::support::{narrow, tx_to_hex, widen};
 use anvil_chain::ChainProfile;
 use anvil_core::InvalidationReason;
 pub use anvil_psbt::{FinalizableStatus, PsbtEditOutcome};
-use anvil_psbt::{
-    combine, finalizability, finalize, inspect, parse_base64, parse_hex, to_base64, to_hex,
-};
+use anvil_psbt::{combine, finalizability, finalize, inspect, parse_base64, parse_hex, to_hex};
+// The workbench keeps stage products as typed PSBTs and needs their
+// canonical interchange encoding at the next stage's door.
+pub use anvil_psbt::FinalizeOutcome;
+pub use anvil_psbt::to_base64;
 use bitcoin::absolute::LockTime;
 use bitcoin::{Amount, ScriptBuf, Sequence, TxOut};
 use serde::{Deserialize, Serialize};
@@ -36,12 +38,15 @@ fn parse_text(text: &str, encoding: PsbtEncoding) -> Result<bitcoin::psbt::Psbt,
 /// capability hands the caller the canonical forms it can round-trip.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct PsbtView {
+    #[serde(skip)]
+    pub readiness: Readiness,
     pub canonical_base64: String,
     pub hex: String,
 }
 
 fn psbt_view(psbt: &bitcoin::psbt::Psbt) -> Result<PsbtView, WasmError> {
     Ok(PsbtView {
+        readiness: readiness(&finalizability(psbt)),
         canonical_base64: to_base64(psbt),
         hex: to_hex(psbt),
     })
@@ -196,6 +201,14 @@ pub fn psbt_extract_typed(psbt_base64: &str) -> Result<String, WasmError> {
     Ok(tx_to_hex(&outcome.transaction))
 }
 
+/// The unsigned transaction's hex: the PSBT's editable core, the
+/// transaction builder's starting point (the workbench's Edit
+/// operation loads it into the builder's rows).
+pub fn psbt_unsigned_tx_typed(psbt_base64: &str) -> Result<String, WasmError> {
+    let parsed = parse_base64(psbt_base64).map_err(WasmError::rejected)?;
+    Ok(tx_to_hex(&parsed.unsigned_tx))
+}
+
 fn parse_locked(psbt_base64: &str) -> Result<bitcoin::psbt::Psbt, WasmError> {
     parse_base64(psbt_base64).map_err(WasmError::rejected)
 }
@@ -297,15 +310,120 @@ pub fn psbt_edit_add_op_return_typed(
 
 // --- report formation ------------------------------------------------------
 
-/// The inspect report as an inspection report. The engine's
-/// `InspectReport` is the fact source; the per-input
-/// missing-for-finalization list is the readiness verdict (D-2-5:
-/// unknown means information missing, never a fake pass).
+/// Only signature-only blockages on the engine's ECDSA key spends are actionable here.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Readiness {
+    Finalize,
+    Sign(Vec<usize>),
+    Blocked(String),
+}
+
+impl Readiness {
+    pub fn action(&self) -> String {
+        match self {
+            Self::Finalize => "Finalize the PSBT, then verify the extracted transaction.".into(),
+            Self::Sign(indices) => format!(
+                "Review and sign input {} with its authorized key.",
+                indices[0]
+            ),
+            Self::Blocked(reason) => reason.clone(),
+        }
+    }
+}
+
+pub fn readiness(report: &anvil_psbt::FinalizabilityReport) -> Readiness {
+    use anvil_psbt::{BlockageReason, InputType, MissingField};
+    let mut indices = Vec::new();
+    let mut blocked = Vec::new();
+    for input in &report.inputs {
+        if let FinalizableStatus::Blocked(reasons) = &input.status {
+            let kind = input.input_type;
+            let supported = match kind {
+                InputType::P2pkh | InputType::P2wpkh | InputType::P2shP2wpkh => true,
+                InputType::P2sh
+                | InputType::P2wsh
+                | InputType::P2shP2wsh
+                | InputType::P2trKeyPath
+                | InputType::P2trScriptPath
+                | InputType::Unknown => false,
+            };
+            if supported
+                && reasons.as_slice()
+                    == [BlockageReason::MissingField(MissingField::PartialSignature)]
+            {
+                indices.push(input.index);
+            } else {
+                let details = reasons
+                    .iter()
+                    .map(blockage_sentence)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                blocked.push(format!("Input {} ({kind}): {details}. Supply the missing UTXO or script data, resolve conflicting signatures, or use a compatible signer for unsupported spends.",input.index));
+            }
+        }
+    }
+    if !indices.is_empty() {
+        Readiness::Sign(indices)
+    } else if blocked.is_empty() {
+        Readiness::Finalize
+    } else {
+        Readiness::Blocked(blocked.join(" "))
+    }
+}
+
+/// Only a decoded BIP 370 document earns the unsupported-workflow verdict.
+/// Malformed input still goes through the normal v0 error path.
+pub fn unsupported_v2_report(text: &str) -> Option<InspectionReport> {
+    let document = anvil_psbt::parse_base64_v2(text).ok()?;
+    Some(InspectionReport {
+        heading: "PSBT Workbench".into(),
+        badge: Badge::new(BadgeKind::Decoded, "Unsupported workflow"),
+        rows: vec![Row::text("Version", "PSBT v2 (BIP 370)")],
+        evidence: vec![EvidenceGroup::new(
+            "Decoded maps",
+            vec![
+                Row::number("Inputs", widen(document.inputs.len())),
+                Row::number("Outputs", widen(document.outputs.len())),
+            ],
+        )],
+        verdict: Verdict {
+            conclusion: "This workbench cannot process PSBT v2.".into(),
+            reason: "The workbench supports PSBT v0 (BIP 174) only.".into(),
+            evidence: vec!["The BIP 370 parser decoded a version 2 document.".into()],
+            next_action: "Request a PSBT v0 from the creator or use a PSBT v2-compatible tool."
+                .into(),
+        },
+    })
+}
+
+/// Render inspection evidence with the same decision used for routing.
 pub fn psbt_inspect_report(
     report: &anvil_psbt::InspectReport,
     psbt: &PsbtView,
 ) -> InspectionReport {
+    let opaque = report.global.unknown.len()
+        + report.global.proprietary.len()
+        + report
+            .inputs
+            .iter()
+            .map(|input| input.unknown.len() + input.proprietary.len())
+            .sum::<usize>()
+        + report
+            .outputs
+            .iter()
+            .map(|output| output.unknown.len() + output.proprietary.len())
+            .sum::<usize>();
     let rows = vec![
+        Row::text(
+            "Version",
+            format!("PSBT v{} (BIP 174)", report.global.psbt_version),
+        ),
+        Row::text(
+            "Unknown or proprietary fields",
+            format!(
+                "{opaque} preserved in the canonical PSBT; their contents were not interpreted or validated."
+            ),
+        ),
         Row::text("PSBT (base64, canonical)", psbt.canonical_base64.clone()),
         Row::number("Inputs", widen(report.inputs.len())),
         Row::number("Outputs", widen(report.outputs.len())),
@@ -337,20 +455,17 @@ pub fn psbt_inspect_report(
         }
         evidence.push(EvidenceGroup::new(format!("Output {index}"), rows));
     }
-    let (badge, conclusion, reason, next_action) = if missing_facts.is_empty() {
+    let (badge, conclusion, reason) = if psbt.readiness == Readiness::Finalize {
         (
             Badge::new(BadgeKind::Verified, "Complete"),
             "Every input carries the fields its type needs for finalization.".into(),
-            "The per-input missing-field report is empty, so finalization has everything it needs."
-                .into(),
-            "Finalize the PSBT, then verify the extracted transaction.".into(),
+            "The engine reports every input ready to finalize.".into(),
         )
     } else {
         (
             Badge::new(BadgeKind::Unknown, "Incomplete"),
-            format!("{} required field(s) are missing across the inputs.", missing_facts.len()),
-            "A PSBT finalizes only when every input's type-specific fields are present; the missing ones are named per input.".into(),
-            "Collect the named signatures and UTXO fields, or sign the PSBT with the signing key.".into(),
+            "This PSBT cannot be finalized yet.".into(),
+            "At least one input lacks required material or uses an unsupported spend.".into(),
         )
     };
     InspectionReport {
@@ -361,10 +476,42 @@ pub fn psbt_inspect_report(
         verdict: Verdict {
             conclusion,
             reason,
-            evidence: missing_facts.clone(),
-            next_action,
+            evidence: missing_facts,
+            next_action: psbt.readiness.action(),
         },
     }
+}
+
+/// Resolve embedded outputs against the unsigned transaction, rejecting contradictory sources.
+pub fn authorization_rows(
+    text: &str,
+    index: u64,
+    profile: ChainProfile,
+) -> Result<Vec<Row>, WasmError> {
+    use bitcoin::hex::DisplayHex as _;
+    let psbt = parse_base64(text).map_err(WasmError::rejected)?;
+    let mut prevouts = Vec::new();
+    for (input, map) in psbt.unsigned_tx.input.iter().zip(&psbt.inputs) {
+        let point = input.previous_output;
+        let mut output = map.witness_utxo.as_ref();
+        if let Some(parent) = &map.non_witness_utxo {
+            let spent = parent
+                .output
+                .get(narrow(u64::from(point.vout))?)
+                .ok_or_else(|| WasmError::msg("Previous output index out of range."))?;
+            if parent.compute_txid() != point.txid || output.is_some_and(|other| other != spent) {
+                return Err(WasmError::msg(
+                    "Embedded previous outputs disagree with the transaction.",
+                ));
+            }
+            output = Some(spent);
+        }
+        prevouts.push(output.map(|out| crate::tx::TxOutSpec {
+            value_sats: out.value.to_sat(),
+            script_pubkey_hex: out.script_pubkey.as_bytes().as_hex().to_string(),
+        }));
+    }
+    crate::tx::authorization_rows(&tx_to_hex(&psbt.unsigned_tx), index, &prevouts, profile)
 }
 
 /// The finalizability report as an inspection report.
@@ -375,6 +522,7 @@ pub fn psbt_finalizability_report(report: &anvil_psbt::FinalizabilityReport) -> 
     for input in &report.inputs {
         match &input.status {
             FinalizableStatus::Ready => {
+                facts.push(format!("Input {} is ready to finalize.", input.index));
                 rows.push(Row::text(
                     format!("Input {}", input.index),
                     "ready to finalize",
@@ -397,7 +545,7 @@ pub fn psbt_finalizability_report(report: &anvil_psbt::FinalizabilityReport) -> 
         }
     }
     InspectionReport {
-        heading: "Finalizability".into(),
+        heading: "Finalization readiness".into(),
         badge: Badge::new(
             if blocked {
                 BadgeKind::Unknown
@@ -420,11 +568,7 @@ pub fn psbt_finalizability_report(report: &anvil_psbt::FinalizabilityReport) -> 
                 "Finalization refuses nothing: every input reported ready.".into()
             },
             evidence: facts,
-            next_action: if blocked {
-                "Supply the named fields, or sign the inputs that lack signatures.".into()
-            } else {
-                "Finalize the PSBT and verify the extracted transaction.".into()
-            },
+            next_action: readiness(report).action(),
         },
     }
 }
@@ -486,9 +630,9 @@ pub fn psbt_combine_report(combined: &bitcoin::psbt::Psbt) -> Result<InspectionR
         evidence: vec![],
         verdict: Verdict {
             conclusion: "The two PSBTs merged: no field conflicted, so nothing was picked or dropped.".into(),
-            reason: "BIP 174 combining refuses conflicting data instead of choosing a side; the merge completed, so there were none.".into(),
-            evidence: vec![format!("{} inputs, {} outputs", combined.inputs.len(), combined.outputs.len())],
-            next_action: "Check finalizability to see what is still missing.".into(),
+            reason: "Anvil refuses conflicting fields rather than choosing between them. No conflicts were found.".into(),
+            evidence: vec![crate::tx::counts(combined.inputs.len(), combined.outputs.len())],
+            next_action: "Use the readiness report below to supply missing fields or finalize the combined PSBT.".into(),
         },
     })
 }

@@ -134,6 +134,45 @@ pub fn sign_input_ecdsa_typed(
     .map_err(WasmError::rejected)
 }
 
+/// Assemble only single-key templates whose locking script matches this key.
+/// Never overwrite unlocking data already supplied by another signer.
+pub fn assemble_ecdsa(
+    args: &crate::sighash::SighashVerifyArgs,
+) -> Result<Option<String>, WasmError> {
+    let mut tx = parse_tx_hex(&args.tx_hex)?;
+    let index = narrow(args.input_index)?;
+    let input = tx
+        .input
+        .get_mut(index)
+        .ok_or_else(|| WasmError::msg("Input index out of range."))?;
+    let outputs = engine_prevouts(&args.prevouts)?;
+    let Some(Some(output)) = outputs.get(index) else {
+        return Ok(None);
+    };
+    if !input.script_sig.is_empty() || !input.witness.is_empty() {
+        return Ok(None);
+    }
+    let key = bitcoin::PublicKey::from_slice(&crate::support::hex_bytes(&args.pubkey_hex)?)
+        .map_err(WasmError::rejected)?;
+    let signature = crate::support::hex_bytes(&args.signature_hex)?;
+    if output.script_pubkey == bitcoin::ScriptBuf::new_p2pkh(&key.pubkey_hash()) {
+        let push =
+            bitcoin::script::PushBytesBuf::try_from(signature).map_err(WasmError::rejected)?;
+        input.script_sig = bitcoin::script::Builder::new()
+            .push_slice(push)
+            .push_key(&key)
+            .into_script();
+    } else if output.script_pubkey
+        == bitcoin::ScriptBuf::new_p2wpkh(&key.wpubkey_hash().map_err(WasmError::rejected)?)
+    {
+        input.witness.push(signature);
+        input.witness.push(key.to_bytes());
+    } else {
+        return Ok(None);
+    }
+    Ok(Some(crate::support::tx_to_hex(&tx)))
+}
+
 /// Signs one taproot key-path input (BIP 340).
 pub fn sign_input_schnorr_typed(
     tx_hex: &str,
@@ -165,6 +204,39 @@ pub struct ScriptPathSpec {
     pub control_block_hex: String,
 }
 
+impl ScriptPathSpec {
+    fn decode(&self) -> Result<(bitcoin::ScriptBuf, ControlBlock), WasmError> {
+        let script =
+            bitcoin::ScriptBuf::from_hex(&self.leaf_script_hex).map_err(WasmError::rejected)?;
+        let control = ControlBlock::decode(&crate::support::hex_bytes(&self.control_block_hex)?)
+            .map_err(WasmError::rejected)?;
+        Ok((script, control))
+    }
+}
+
+/// The engine infers the script path from the last two witness elements.
+pub fn explain_script_path(
+    args: &crate::sighash::SighashExplainArgs,
+    spec: &ScriptPathSpec,
+) -> Result<anvil_core::SighashExplanation, WasmError> {
+    let mut tx = parse_tx_hex(&args.tx_hex)?;
+    let index = narrow(args.input_index)?;
+    let prevouts = engine_prevouts(&args.prevouts)?;
+    let spent = prevouts
+        .get(index)
+        .and_then(Option::as_ref)
+        .ok_or_else(|| WasmError::msg("Supply the Taproot previous output."))?;
+    let (script, control) = spec.decode()?;
+    anvil_sign::validate_control_block(index, spent, &script, &control)
+        .map_err(WasmError::rejected)?;
+    let input = tx
+        .input
+        .get_mut(index)
+        .ok_or_else(|| WasmError::msg("Input index out of range."))?;
+    input.witness = bitcoin::Witness::from_slice(&[script.as_bytes(), &control.serialize()]);
+    anvil_core::explain(&tx, index, args.sighash_type, &prevouts).map_err(WasmError::rejected)
+}
+
 /// Signs one taproot script-path input (BIP 341/342).
 pub fn sign_input_script_path_typed(
     tx_hex: &str,
@@ -177,10 +249,7 @@ pub fn sign_input_script_path_typed(
 ) -> Result<ScriptPathSignature, WasmError> {
     let tx = parse_tx_hex(tx_hex)?;
     let prevout_txouts = engine_prevouts(prevouts)?;
-    let leaf_script =
-        bitcoin::ScriptBuf::from_hex(&spec.leaf_script_hex).map_err(WasmError::rejected)?;
-    let control_bytes = crate::support::hex_bytes(&spec.control_block_hex)?;
-    let control = ControlBlock::decode(&control_bytes).map_err(WasmError::rejected)?;
+    let (leaf_script, control) = spec.decode()?;
     let secret = parse_key(key, profile)?;
     anvil_sign::sign_script_path_input(
         &tx,
@@ -270,10 +339,10 @@ pub fn signature_report(
         ],
         evidence: vec![],
         verdict: Verdict {
-            conclusion: "The input is signed; the encoded signature goes into its witness or scriptSig.".into(),
+            conclusion: "Standalone signature only. No transaction was assembled or verified.".into(),
             reason: "The nonce is deterministic (RFC 6979/BIP 340), so re-signing reproduces it; nothing random leaked into the signature.".into(),
             evidence: vec![format!("digest {sighash_hex}")],
-            next_action: "Verify the signature with the sighash tool, then finalize or broadcast.".into(),
+            next_action: "Check the script and key, assemble the unlocking data and validate the spend separately.".into(),
         },
     }
 }
@@ -291,7 +360,7 @@ pub fn message_signature_report(message: &str, signature_base64: &str) -> Inspec
         verdict: Verdict {
             conclusion: "The message is signed in Bitcoin Core's signmessage format.".into(),
             reason: "The digest is the engine's message hash over the legacy prefix; the nonce is deterministic.".into(),
-            evidence: vec![],
+            evidence: vec![format!("Core-format signature: {} Base64 characters.", signature_base64.len())],
             next_action: "Share the message and signature; verify them with `anvil verify message` first.".into(),
         },
     }

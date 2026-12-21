@@ -9,6 +9,7 @@ use crate::report::{Badge, BadgeKind, EvidenceGroup, InspectionReport, Row, Verd
 use crate::support::{tx_to_hex, widen};
 use crate::tx::money_text;
 use anvil_chain::ChainProfile;
+use bitcoin::Amount;
 use bitcoin::ScriptBuf;
 use bitcoin::Transaction;
 use bitcoin::hex::DisplayHex;
@@ -320,6 +321,197 @@ pub fn build_report(view: &BuildView) -> InspectionReport {
     }
 }
 
+/// One loaded input row: only the facts a serialized transaction
+/// carries. A serialized transaction contains neither the previous
+/// outputs' amounts nor their scriptPubKeys, so those two builder
+/// fields are absent here by construction -- the UI leaves them empty
+/// with their hints intact and the fee math names what is missing
+/// (D-2-5). Witness data and scriptSigs are not carried either: the
+/// builder assembles unsigned transactions.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct LoadInputRow {
+    pub previous_txid: String,
+    pub previous_vout: u32,
+    pub sequence: u32,
+}
+
+/// One loaded output row, already in the builder row's own forms: the
+/// "Output type" select value and the "Destination" field value.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct LoadOutputRow {
+    pub value_sats: u64,
+    /// One of the builder's select values: "Address", "Raw script",
+    /// "Multisig" or "OP_RETURN".
+    pub kind: &'static str,
+    /// The destination exactly as the builder's field expects it.
+    pub destination: String,
+}
+
+/// A serialized transaction mapped into the builder's fields: the
+/// load view behind the Create/Edit Transaction page's "Load from
+/// transaction" control. From load on, those fields are the source of
+/// truth (editable, rebuildable).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct TxLoadView {
+    pub txid: String,
+    pub version: i32,
+    pub locktime: u32,
+    pub inputs: Vec<LoadInputRow>,
+    pub outputs: Vec<LoadOutputRow>,
+}
+
+/// The typed door behind "Load from transaction": decode through the
+/// SAME engine seam the Verify page drives (`tx::tx_decode_typed`,
+/// D-1-4), then map the decoded facts into builder rows. A typed
+/// destination form ("Multisig", "OP_RETURN") is chosen only where
+/// it rebuilds the output's exact scriptPubKey bytes; every other
+/// output lands as a raw script, which is always exact.
+pub fn tx_load_view_typed(tx_hex: &str) -> Result<TxLoadView, WasmError> {
+    let report = crate::tx::tx_decode_typed(tx_hex)?;
+    Ok(TxLoadView {
+        txid: report.txid.to_string(),
+        version: report.version.0,
+        locktime: report.locktime.to_consensus_u32(),
+        inputs: report
+            .inputs
+            .iter()
+            .map(|input| LoadInputRow {
+                previous_txid: input.previous_txid.to_string(),
+                previous_vout: input.previous_vout,
+                sequence: input.sequence,
+            })
+            .collect(),
+        outputs: report
+            .outputs
+            .iter()
+            .map(|output| {
+                let (kind, destination) =
+                    load_destination(&output.script_pubkey_hex, output.script_class);
+                LoadOutputRow {
+                    value_sats: output.value.to_sat(),
+                    kind,
+                    destination,
+                }
+            })
+            .collect(),
+    })
+}
+
+/// The builder's typed form for one decoded output: the typed kinds
+/// only where a rebuild reproduces the script byte for byte, the raw
+/// script otherwise.
+fn load_destination(
+    script_pubkey_hex: &str,
+    class: anvil_core::ScriptClass,
+) -> (&'static str, String) {
+    match class {
+        anvil_core::ScriptClass::OpReturn => typed_op_return(script_pubkey_hex),
+        anvil_core::ScriptClass::Multisig => typed_multisig(script_pubkey_hex),
+        _ => ("Raw script", script_pubkey_hex.to_string()),
+    }
+}
+
+/// The OP_RETURN form when the script is exactly the builder's
+/// OP_RETURN <data push> construction; the raw script otherwise.
+fn typed_op_return(script_pubkey_hex: &str) -> (&'static str, String) {
+    let fallback = ("Raw script", script_pubkey_hex.to_string());
+    let Ok(script) = ScriptBuf::from_hex(script_pubkey_hex) else {
+        return fallback;
+    };
+    let Ok(items) = script.instructions().collect::<Result<Vec<_>, _>>() else {
+        return fallback;
+    };
+    let [
+        bitcoin::script::Instruction::Op(op),
+        bitcoin::script::Instruction::PushBytes(data),
+    ] = items.as_slice()
+    else {
+        return fallback;
+    };
+    if op.to_u8() != bitcoin::opcodes::all::OP_RETURN.to_u8() {
+        return fallback;
+    }
+    let data = data.as_bytes();
+    let Ok((rebuilt, _)) = anvil_core::op_return_output(data, Amount::ZERO) else {
+        return fallback;
+    };
+    if rebuilt.script_pubkey.as_bytes() == script.as_bytes() {
+        ("OP_RETURN", data.as_hex().to_string())
+    } else {
+        fallback
+    }
+}
+
+/// The bare multisig form ("m k1 k2") when the script is exactly the
+/// builder's OP_<m> <keys> OP_<n> OP_CHECKMULTISIG construction; the
+/// raw script otherwise.
+fn typed_multisig(script_pubkey_hex: &str) -> (&'static str, String) {
+    let fallback = ("Raw script", script_pubkey_hex.to_string());
+    let Ok(script) = ScriptBuf::from_hex(script_pubkey_hex) else {
+        return fallback;
+    };
+    let Ok(items) = script.instructions().collect::<Result<Vec<_>, _>>() else {
+        return fallback;
+    };
+    // Shape: OP_<m>, the key pushes, OP_<n>, OP_CHECKMULTISIG.
+    if items.len() < 4 {
+        return fallback;
+    }
+    let Some(m) = items.first().and_then(op_small_int) else {
+        return fallback;
+    };
+    let Some(n) = items.get(items.len() - 2).and_then(op_small_int) else {
+        return fallback;
+    };
+    let checks_multisig = match items.last() {
+        Some(bitcoin::script::Instruction::Op(op)) => {
+            op.to_u8() == bitcoin::opcodes::all::OP_CHECKMULTISIG.to_u8()
+        }
+        Some(_) | None => false,
+    };
+    if !checks_multisig {
+        return fallback;
+    }
+    let keys: Option<Vec<String>> = items[1..items.len() - 2]
+        .iter()
+        .map(|item| match item {
+            bitcoin::script::Instruction::PushBytes(data) => {
+                Some(data.as_bytes().as_hex().to_string())
+            }
+            _ => None,
+        })
+        .collect();
+    let Some(keys) = keys else { return fallback };
+    if keys.is_empty() || n != keys.len() as u64 {
+        return fallback;
+    }
+    // The rebuild through the builder's own constructor IS the
+    // round-trip proof: only a byte-exact reproduction earns the
+    // typed form, so rebuilding from the loaded fields reproduces
+    // the loaded transaction's output exactly.
+    let Ok(built) = multisig_script(m, &keys) else {
+        return fallback;
+    };
+    if built.script.as_bytes() == script.as_bytes() {
+        ("Multisig", format!("{m} {}", keys.join(" ")))
+    } else {
+        fallback
+    }
+}
+
+/// The opcode's small-integer form: OP_0 and OP_1..=OP_16, the only
+/// opcodes a builder-assembled multisig uses for m and n.
+fn op_small_int(item: &bitcoin::script::Instruction) -> Option<u64> {
+    let bitcoin::script::Instruction::Op(op) = item else {
+        return None;
+    };
+    match op.to_u8() {
+        0x00 => Some(0),
+        0x51..=0x60 => Some(u64::from(op.to_u8() - 0x50)),
+        _ => None,
+    }
+}
+
 /// The multisig as an inspection report (Card 3's result panel).
 pub fn multisig_report(view: &MultisigView) -> InspectionReport {
     let mut key_rows: Vec<Row> = view
@@ -349,5 +541,140 @@ pub fn multisig_report(view: &MultisigView) -> InspectionReport {
             evidence: vec![format!("{} of {} with {}", view.threshold, view.key_count, view.script_kind)],
             next_action: "Back up the script and every participant's key, then verify the address before paying it.".into(),
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bitcoin::absolute::LockTime;
+    use bitcoin::hashes::Hash as _;
+    use bitcoin::opcodes::all::{OP_CHECKSIG, OP_DUP, OP_EQUALVERIFY, OP_HASH160, OP_PUSHBYTES_5};
+    use bitcoin::{OutPoint, ScriptBuf, Sequence, Transaction, TxIn, TxOut, Witness};
+    use std::str::FromStr as _;
+
+    /// The committed fixture's compressed pubkey (a public captured
+    /// vector, no key of any wallet): a 1-of-1 bare multisig output.
+    const KEY_1: &str = "023a7bc4718f411952d74a2a212892cd76328d9028aa3b1beaab76fcf02bcdd820";
+
+    /// A load view of a transaction the builder itself could have
+    /// built: version and locktime round-trip, every input carries
+    /// exactly the three facts a serialization holds (no amount, no
+    /// prevout script), and each output lands in the builder's most
+    /// precise exact form: P2PKH as a raw script, the OP_RETURN and
+    /// the bare multisig in their typed forms.
+    #[test]
+    fn load_view_maps_the_builder_round_trip() {
+        let p2pkh = ScriptBuf::builder()
+            .push_opcode(OP_DUP)
+            .push_opcode(OP_HASH160)
+            .push_slice(
+                bitcoin::hashes::hash160::Hash::from_str(
+                    "11223344556677889900aabbccddeeff00112233",
+                )
+                .expect("a 20-byte hash")
+                .to_byte_array(),
+            )
+            .push_opcode(OP_EQUALVERIFY)
+            .push_opcode(OP_CHECKSIG)
+            .into_script();
+        let multisig = multisig_script(1, &[KEY_1.into()])
+            .expect("a valid pubkey")
+            .script;
+        let tx = Transaction {
+            version: bitcoin::transaction::Version::TWO,
+            lock_time: LockTime::from_height(900_000).expect("a valid height"),
+            input: vec![
+                TxIn {
+                    previous_output: OutPoint::new(
+                        bitcoin::Txid::from_str(
+                            "1111111111111111111111111111111111111111111111111111111111111111",
+                        )
+                        .expect("a txid"),
+                        3,
+                    ),
+                    script_sig: ScriptBuf::new(),
+                    sequence: Sequence(0xff_ff_ff_fd),
+                    witness: Witness::new(),
+                },
+                TxIn {
+                    previous_output: OutPoint::new(
+                        bitcoin::Txid::from_str(
+                            "2222222222222222222222222222222222222222222222222222222222222222",
+                        )
+                        .expect("a txid"),
+                        0,
+                    ),
+                    script_sig: ScriptBuf::new(),
+                    sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
+                    witness: Witness::new(),
+                },
+            ],
+            output: vec![
+                TxOut {
+                    value: Amount::from_sat(12_345),
+                    script_pubkey: p2pkh,
+                },
+                TxOut {
+                    value: Amount::from_sat(5_000),
+                    script_pubkey: anvil_core::op_return_output(b"anvil", Amount::ZERO)
+                        .expect("data under the limit")
+                        .0
+                        .script_pubkey,
+                },
+                TxOut {
+                    value: Amount::from_sat(0),
+                    script_pubkey: multisig,
+                },
+            ],
+        };
+        let view = tx_load_view_typed(&tx_to_hex(&tx)).expect("a well-formed tx loads");
+        assert_eq!(view.version, 2);
+        assert_eq!(view.locktime, 900_000);
+        assert_eq!(view.inputs.len(), 2);
+        assert_eq!(view.inputs[0].previous_vout, 3);
+        assert_eq!(view.inputs[0].sequence, 0xff_ff_ff_fd);
+        assert_eq!(
+            view.inputs[0].previous_txid,
+            "1111111111111111111111111111111111111111111111111111111111111111"
+        );
+        assert_eq!(view.outputs.len(), 3);
+        assert_eq!(view.outputs[0].value_sats, 12_345);
+        assert_eq!(view.outputs[0].kind, "Raw script");
+        assert_eq!(
+            view.outputs[0].destination,
+            tx.output[0].script_pubkey.as_bytes().as_hex().to_string()
+        );
+        assert_eq!(view.outputs[1].kind, "OP_RETURN");
+        assert_eq!(view.outputs[1].destination, "616e76696c");
+        assert_eq!(view.outputs[2].kind, "Multisig");
+        assert_eq!(view.outputs[2].destination, format!("1 {KEY_1}"));
+    }
+
+    /// A non-minimal OP_RETURN push does not claim the typed form: it
+    /// lands as a raw script, which rebuilds the bytes exactly.
+    #[test]
+    fn load_view_falls_back_to_raw_script_on_exotic_forms() {
+        let exotic = ScriptBuf::builder()
+            .push_opcode(bitcoin::opcodes::all::OP_RETURN)
+            .push_opcode(OP_PUSHBYTES_5)
+            .push_slice(b"anvil")
+            .into_script();
+        let tx = Transaction {
+            version: bitcoin::transaction::Version::ONE,
+            lock_time: LockTime::ZERO,
+            input: vec![],
+            output: vec![TxOut {
+                value: Amount::from_sat(1),
+                script_pubkey: exotic,
+            }],
+        };
+        let view = tx_load_view_typed(&tx_to_hex(&tx)).expect("a well-formed tx loads");
+        assert_eq!(view.version, 1);
+        assert_eq!(view.outputs[0].kind, "Raw script");
+        assert_eq!(
+            view.outputs[0].destination,
+            tx.output[0].script_pubkey.as_bytes().as_hex().to_string()
+        );
     }
 }

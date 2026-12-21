@@ -26,6 +26,10 @@
   }
 }
 * { box-sizing: border-box; }
+/* A hidden element is hidden, whatever class rules say (the honesty
+   panels and swapped fields are display:block by class; without this,
+   the Verify page's secret warning would show in non-secret mode). */
+[hidden] { display: none !important; }
 body {
   margin: 0;
   background: var(--paper);
@@ -35,8 +39,8 @@ body {
 .topbar {
   display: flex;
   align-items: center;
-  gap: 16px;
-  padding: 10px 18px;
+  gap: 12px;
+  padding: 7px 16px;
   border-bottom: 1px solid var(--line);
   background: var(--card);
   position: sticky;
@@ -44,14 +48,14 @@ body {
   z-index: 5;
 }
 .brand { font-weight: 700; letter-spacing: 0.08em; }
-.chain-picker { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-left: auto; font-size: 14px; }
-.chain-picker .hint { flex-basis: 100%; margin-top: 0; }
+.chain-picker { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin-left: auto; font-size: 14px; }
+.chain-picker .hint { flex-basis: auto; margin-top: 0; font-size: 12px; max-width: 56ch; }
 .profile-note { color: var(--warn); font-size: 13px; }
 #nav {
   display: flex;
   flex-wrap: wrap;
-  gap: 4px;
-  padding: 8px 18px;
+  gap: 3px;
+  padding: 5px 14px;
   border-bottom: 1px solid var(--line);
   background: var(--card);
 }
@@ -60,15 +64,14 @@ body {
   background: none;
   color: var(--ink);
   font: inherit;
-  font-size: 14px;
-  padding: 6px 10px;
+  font-size: 13px;
+  padding: 4px 9px;
   border-radius: 6px;
   cursor: pointer;
 }
 .navlink:hover { border-color: var(--line); }
-.navlink.active { background: var(--accent); color: var(--accent-ink); font-weight: 600; }
-main { max-width: 1060px; margin: 0 auto; padding: 18px; }
-.page[hidden] { display: none; }
+.navlink.active { background: var(--accent); color: var(--accent-ink); }
+main { max-width: 1060px; margin: 0 auto; padding: 14px; }
 .page > h2 { margin: 0 0 4px; }
 .empty { color: var(--muted); margin-top: 0; }
 form, .card {
@@ -78,9 +81,9 @@ form, .card {
   padding: 16px;
   margin-bottom: 16px;
 }
-fieldset { border: 1px solid var(--line); border-radius: 8px; margin: 0 0 12px; }
-legend { font-weight: 600; font-size: 14px; padding: 0 6px; }
-.field { display: block; margin-bottom: 12px; }
+fieldset { border: 0; border-radius: 8px; margin: 0 0 14px; padding: 0; }
+legend { font-weight: 600; font-size: 14px; padding: 0 6px 0 0; }
+.field { display: block; margin-bottom: 12px; min-width: 0; }
 .field-name { display: block; font-weight: 600; font-size: 14px; margin-bottom: 3px; }
 .hint { display: block; color: var(--muted); font-size: 13px; margin-top: 3px; }
 .honesty {
@@ -101,7 +104,6 @@ input, select, textarea {
   border-radius: 6px;
   padding: 7px 9px;
   width: 100%;
-  max-width: 640px;
 }
 input[type="checkbox"], input[type="radio"] { width: auto; }
 textarea { resize: vertical; }
@@ -109,6 +111,9 @@ textarea { resize: vertical; }
   font-family: var(--mono);
   font-size: 14px;
 }
+/* Control heights normalize: selects match the 14px inputs' box, so
+   one row's controls share their tops AND their centers. */
+select { font-size: 14px; }
 button { font: inherit; border-radius: 6px; padding: 8px 14px; cursor: pointer; }
 button.primary {
   background: var(--accent);
@@ -116,17 +121,126 @@ button.primary {
   border: 1px solid transparent;
   font-weight: 600;
 }
-button.chip {
+button.secondary {
   background: none;
   border: 1px solid var(--line);
   color: var(--ink);
-  font-size: 13px;
-  padding: 4px 10px;
+  font-size: 14px;
 }
-button[hidden] { display: none; }
-.row-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 8px; margin-bottom: 8px; }
+
+/* D-2-10: the ONE row-group pattern. A grouped section box; a clean
+   grid per row with aligned columns; the remove control a small cross
+   at every row's end; ONE add control under the group; a teaching
+   sentence while the group is empty (D-2-8, D-2-3).
+
+   Row symmetry: the grid's three rows are the field name, the
+   control, and the hint; every field spans all three as a subgrid,
+   so same-row controls share their tops even when one field's hint
+   wraps taller than its neighbors'. The remove control keeps its own
+   right-hand column, centered on the control row. */
+fieldset.row-group { padding: 0; }
+.row-rows { display: flex; flex-direction: column; gap: 10px; margin: 8px 0 0; }
+.row-grid {
+  display: grid;
+  grid-template-columns: var(--row-template, repeat(var(--row-cols, 1), minmax(0, 1fr))) auto;
+  grid-template-rows: auto auto auto;
+  gap: 10px;
+  align-items: start;
+  padding: 10px 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--paper) 55%, var(--card));
+}
+.row-grid .field {
+  display: grid;
+  grid-row: 1 / 4;
+  grid-template-rows: subgrid;
+  min-width: 0;
+  margin-bottom: 0;
+}
+.cols-1 { --row-cols: 1; }
+.cols-2 { --row-cols: 2; }
+.cols-3 { --row-cols: 3; }
+.cols-4 { --row-cols: 4; }
+.cols-5 { --row-cols: 5; }
+.row-remove {
+  grid-column: -2 / -1;
+  grid-row: 2;
+  align-self: center;
+  width: 30px;
+  height: 34px;
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: none;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  color: var(--muted);
+  font-size: 14px;
+  line-height: 1;
+}
+.row-remove:hover { border-color: var(--bad); color: var(--bad); }
+.row-add {
+  margin-top: 10px;
+  background: none;
+  border: 1px dashed var(--line);
+  border-radius: 6px;
+  color: var(--ink);
+  font-size: 13px;
+  padding: 6px 12px;
+}
+.row-add:hover { border-color: var(--accent); color: var(--accent); }
+.row-empty { color: var(--muted); font-size: 13px; font-style: italic; margin: 4px 0 2px; }
+.report-block { border-top: 1px solid var(--line); margin-top: 20px; padding-top: 16px; }
+#sign-result { grid-column: 1 / -1; min-width: 0; margin-bottom: 16px; }
+@media (min-width: 901px) {
+  #sign-form, #sign-form fieldset { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); column-gap: 14px; }
+  #sign-form fieldset { grid-column: span 2; grid-template-columns: 1fr 1fr; margin: 0; }
+  #sign-form legend { position: absolute; clip-path: inset(50%); }
+  #sign-form .field:has(#sign-artifact), #sign-form .field:has(#sign-wif) { grid-column: 1 / -1; }
+  #sign-action { grid-column: 1; justify-self: start; }
+}
+@media (max-width: 600px) {
+  .topbar { padding: 4px 8px; gap: 6px; flex-wrap: wrap; }
+  .brand { font-size: 12px; }
+  .chain-picker { display: grid; grid-template-columns: auto 1fr; flex: 1; font-size: 12px; }
+  .chain-picker .hint { grid-column: 1 / -1; line-height: 1.2; }
+  #chain-profile { padding: 4px; }
+  #nav { padding: 3px 5px; gap: 1px; }
+  .navlink { font-size: 12px; padding: 4px; }
+  main { padding: 8px; }
+  form { padding: 10px; }
+  #sign-form { display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 3fr); column-gap: 8px; }
+  #sign-form > * { grid-column: 1 / -1; min-width: 0; }
+  #sign-form .field:has(#sign-input-index), #sign-form .field:has(#sign-sighash) { grid-column: auto; }
+  #sign-form .field { margin-bottom: 6px; }
+  #sign-form .hint { line-height: 1.2; }
+  #sign-form fieldset { margin: 0; }
+  .empty { margin-bottom: 8px; }
+  .field { margin-bottom: 8px; }
+}
+@media (max-width: 900px) {
+  /* The subgrid placement resets: fields stack full-width, and the
+     remove control keeps a dedicated right-hand position inside the
+     row box (never an orphan under the row). */
+  .row-grid { grid-template-columns: minmax(0, 1fr); grid-template-rows: none; }
+  .row-grid .field { grid-row: auto; grid-template-rows: none; }
+  .row-remove { grid-column: 1; grid-row: auto; justify-self: end; margin-top: 2px; }
+}
+
+/* The "Load from transaction" control: one collapsed line until
+   opened (D-2-8's start-empty spirit); the form card is the one box
+   around it, the tint replaces a second border. */
+.load-box { border: 0; background: color-mix(in srgb, var(--paper) 55%, var(--card)); border-radius: 8px; padding: 10px 12px; margin-bottom: 14px; }
+.load-box > summary { cursor: pointer; font-weight: 600; font-size: 14px; }
+.load-box[open] > summary { margin-bottom: 10px; }
+.load-box .secondary { margin-top: 2px; }
+.load-note { display: block; margin-top: 8px; color: var(--ok); font-size: 13px; overflow-wrap: anywhere; }
+.load-note.bad { color: var(--bad); }
+
 .result { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 16px; }
-.result[hidden] { display: none; }
+.result, .result *, .verdict, .verdict * { min-width: 0; overflow-wrap: anywhere; }
 .result h3 { margin: 0 0 8px; font-size: 18px; }
 .badge {
   display: inline-block;
@@ -142,7 +256,11 @@ button[hidden] { display: none; }
 .badge.verified { background: color-mix(in srgb, var(--ok) 20%, transparent); color: var(--ok); }
 .badge.unknown { background: color-mix(in srgb, var(--warn) 20%, transparent); color: var(--warn); }
 .badge.rejected { background: color-mix(in srgb, var(--bad) 18%, transparent); color: var(--bad); }
-dl.rows { margin: 0 0 10px; display: grid; grid-template-columns: minmax(140px, max-content) 1fr; gap: 4px 14px; }
+dl.rows { margin: 0 0 10px; display: grid; grid-template-columns: minmax(140px, max-content) minmax(0, 1fr); gap: 4px 14px; }
+@media (max-width: 540px) {
+  dl.rows { grid-template-columns: minmax(0, 1fr); }
+  dl.rows dt { margin-top: 6px; }
+}
 dl.rows dt { color: var(--muted); font-size: 13px; }
 dl.rows dd { margin: 0; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
 dl.rows dd.mono { font-family: var(--mono); font-size: 13px; }

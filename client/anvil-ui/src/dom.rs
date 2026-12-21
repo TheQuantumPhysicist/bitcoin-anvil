@@ -95,3 +95,15 @@ pub fn set_button(doc: &Document, page: &str, label: &str) {
 pub fn focus(doc: &Document, id: &str) {
     element::<web_sys::HtmlElement>(doc, id).focus().ok();
 }
+
+/// Hides one field: the whole `.field` label around the named
+/// control, so the label and its teaching hint go with it (a hidden
+/// control whose label stays would teach about nothing).
+pub fn set_field_hidden(doc: &Document, control_id: &str, hidden: bool) {
+    let control = element::<HtmlElement>(doc, control_id);
+    if let Ok(Some(field)) = control.closest(".field")
+        && let Some(field) = field.dyn_ref::<HtmlElement>()
+    {
+        field.set_hidden(hidden);
+    }
+}

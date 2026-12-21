@@ -1,44 +1,78 @@
-//! Card 9, Script Trace: the complete trace is computed once in Rust
-//! and rendered whole: every step, the stack after each, and the
-//! stopping point. There is no per-step stepping to drive, so the
-//! button's only states are start and restart.
+//! Card 9, Script Trace: render recorded pre-instruction depths and
+//! the standalone outcome. There is no per-step stepping to drive, so the
+//! button's only states are start and restart. The initial stack uses
+//! the ONE shared row-group component (D-2-10), starting at zero rows
+//! (D-2-8).
 
-use super::{next_state, on_submit_and_click, run, state_of, text_of};
+use super::{next_state, on_submit_and_click, text_of};
+use crate::rows::{FieldKind, GroupSpec, RowField};
+use anvil_wasm::script::{TraceInputError, script_trace_report, trace_with_source};
+use wasm_bindgen::JsCast;
 use web_sys::Document;
 
+/// The initial stack's row group (the spec is shared with the
+/// persistence table, D-2-9). One column: one hexadecimal stack item.
+const STACK_FIELDS: &[RowField] = &[RowField {
+    name: "Stack item (hex)",
+    hint: "Enter the hexadecimal stack item.",
+    kind: FieldKind::Text,
+}];
+
+pub static STACK_GROUP: GroupSpec = GroupSpec {
+    page: "trace",
+    rows_id: "trace-stack-rows",
+    add_id: "trace-add-stack-item",
+    noun: "stack item",
+    empty_text: "Initial stack is empty",
+    fields: STACK_FIELDS,
+    columns: "",
+    hint_follows: None,
+};
+
 pub fn wire(doc: &Document) {
-    on_submit_and_click(doc, "trace", move |doc| {
-        match state_of(doc, "trace").as_str() {
-            "finished" => restart(doc),
-            _ => start(doc),
-        }
-    });
+    // Zero stack rows at wire time (D-2-8); the group teaches while
+    // empty.
+    crate::rows::wire_group(doc, &STACK_GROUP);
+    on_submit_and_click(doc, "trace", start);
 }
 
 fn start(doc: &Document) {
     let script = text_of(doc, "trace-script");
-    let stack: Vec<String> = text_of(doc, "trace-stack")
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .map(str::to_string)
+    let stack: Vec<String> = crate::rows::values(doc, "trace-stack-rows")
+        .iter()
+        .filter_map(|row| row.first())
+        .map(|item| item.trim().to_string())
         .collect();
-    run(
-        doc,
-        "trace",
-        "trace-script",
-        "Inspect the failing step's stack state; fix the script or the initial stack.",
-        move |doc| {
-            let trace = anvil_wasm::script::script_trace_typed(&script, &stack)?;
-            let report = anvil_wasm::script::script_trace_report(&trace);
-            // The report IS the complete trace: every step is rendered
-            // at once, so the only next action is a restart.
+    let panel = super::result_panel(doc, "trace");
+    match trace_with_source(&script, &stack) {
+        Ok(trace) => {
+            panel.set_class_name("result");
+            super::render(&panel, &script_trace_report(&trace));
             next_state(doc, "trace", "finished", "Restart trace");
-            Ok(report)
-        },
-    );
-}
-
-fn restart(doc: &Document) {
-    start(doc);
+        }
+        Err(TraceInputError::Script(error)) => super::fail(
+            doc,
+            "trace",
+            "trace-script",
+            "Enter the script as hexadecimal byte pairs.",
+            &error,
+        ),
+        Err(TraceInputError::Stack(index, error)) => {
+            super::render_error(
+                &panel,
+                &error.detail,
+                "Enter hexadecimal byte pairs or leave the row blank for an empty vector.",
+                None,
+            );
+            let fields = doc
+                .query_selector_all("#trace-stack-rows input")
+                .expect("stack inputs");
+            if let Some(field) = crate::dom::nodes(&fields)
+                .get(index)
+                .and_then(|el| el.dyn_ref::<web_sys::HtmlElement>())
+            {
+                field.focus().ok();
+            }
+        }
+    }
 }

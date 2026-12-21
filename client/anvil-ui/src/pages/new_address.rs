@@ -14,7 +14,7 @@ pub fn wire(doc: &Document) {
             // The derived address travels to the Verify page: the
             // verification references what was derived, not the key.
             let address = text_of(doc, "new-address-derived");
-            super::carry_to(doc, "verify", "verify-data", &address);
+            super::carry_typed(doc, "verify", "verify-data", &address, Some("Address"));
         } else {
             derive(doc);
         }

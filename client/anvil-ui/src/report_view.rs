@@ -49,11 +49,31 @@ pub fn render(panel: &Element, report: &InspectionReport) {
         verdict
             .append_child(&el_text(&doc, "p", "layer", name))
             .ok();
-        verdict.append_child(&el_text(&doc, "p", class, text)).ok();
+        let line = if let Some((before, rest)) = text.split_once('`')
+            && let Some((command, after)) = rest.split_once('`')
+            && command.starts_with("anvil ")
+        {
+            let line = el_text(&doc, "p", class, before);
+            line.append_child(&el_text(&doc, "code", "", command)).ok();
+            line.append_child(&el_text(&doc, "span", "", after)).ok();
+            line
+        } else {
+            el_text(&doc, "p", class, text)
+        };
+        verdict.append_child(&line).ok();
     };
     layer("Conclusion", &report.verdict.conclusion, "conclusion");
     layer("Reason", &report.verdict.reason, "reason");
-    if !report.verdict.evidence.is_empty() {
+    if report.verdict.evidence.is_empty() {
+        layer(
+            "Evidence",
+            &format!(
+                "{}: {}. No additional observations reported.",
+                report.heading, report.badge.label
+            ),
+            "evidence-line",
+        );
+    } else {
         verdict
             .append_child(&el_text(&doc, "p", "layer", "Evidence"))
             .ok();
@@ -89,7 +109,10 @@ pub fn render_error(
         verdict: anvil_wasm::report::Verdict {
             conclusion: detail.to_string(),
             reason: "The engine refused the request; nothing was computed, and everything you entered is still in place.".into(),
-            evidence: vec![],
+            evidence: vec![match offending_field {
+                Some(field) => format!("Input refusal. Check field: {field}."),
+                None => "Request refused before a result was available.".into(),
+            }],
             next_action: corrective.into(),
         },
     };
@@ -106,36 +129,7 @@ pub fn render_error(
 pub fn render_append(panel: &Element, report: &InspectionReport) {
     let doc = panel.owner_document().expect("the panel has a document");
     let block = el(&doc, "div", "report-block");
-    block
-        .append_child(&el_text(&doc, "h3", "", &report.heading))
-        .ok();
-    block
-        .append_child(&el_text(
-            &doc,
-            "span",
-            &format!("badge {}", badge_class(&report.badge.kind)),
-            &report.badge.label,
-        ))
-        .ok();
-    block.append_child(&build_rows(&doc, &report.rows)).ok();
-    let verdict = el(&doc, "div", "verdict");
-    verdict
-        .append_child(&el_text(
-            &doc,
-            "p",
-            "conclusion",
-            &report.verdict.conclusion,
-        ))
-        .ok();
-    verdict
-        .append_child(&el_text(
-            &doc,
-            "p",
-            "next-action",
-            &report.verdict.next_action,
-        ))
-        .ok();
-    block.append_child(&verdict).ok();
+    render(&block, report);
     panel.append_child(&block).ok();
 }
 

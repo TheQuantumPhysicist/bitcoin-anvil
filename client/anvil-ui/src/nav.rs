@@ -2,8 +2,7 @@
 //! (D-2-2). The profile selector's change invalidates every page's
 //! dependent results.
 
-use crate::dom::{element, listen, result_panel};
-use wasm_bindgen::JsCast;
+use crate::dom::{element, listen};
 use web_sys::{Document, HtmlButtonElement, HtmlSelectElement};
 
 const PAGE_IDS: [&str; 10] = [
@@ -46,6 +45,9 @@ pub fn wire(doc: &Document) {
         select.append_child(&option).ok();
     }
     select.set_value("Mainnet");
+    // The persisted profile choice stands (D-2-9): restored without a
+    // change event, so no invalidation fires for it.
+    crate::persist::restore_profile(&select);
 
     listen(&select, "change", move |_: web_sys::Event| {
         let doc = doc_handle.clone();
@@ -83,38 +85,32 @@ pub fn show_page(doc: &Document, page: &str) {
             "navlink"
         };
         link.set_class_name(class);
+        // Assistive tech needs the current-page cue the class cannot carry.
+        if candidate == page {
+            link.set_attribute("aria-current", "page").ok();
+        } else {
+            link.remove_attribute("aria-current").ok();
+        }
     }
 }
 
 /// The profile changed: dependent results are invalidated (D-2-2).
-/// Every page's report panel clears and its button returns to the
-/// empty state; the entered data stays.
+/// Every page resets through the shared reset (report hidden, button
+/// back to its initial action, derived artifacts cleared); the
+/// entered data stays on screen so the user can re-verify it, while
+/// the persisted form state is cleared around the freshly stored
+/// profile (D-2-9's invalidation clause).
 fn invalidate_all(doc: &Document) {
+    for page in PAGE_IDS {
+        element::<web_sys::HtmlFormElement>(doc, &format!("{page}-form")).reset();
+    }
+    crate::persist::on_profile_changed(doc);
     let note = element::<web_sys::HtmlElement>(doc, "profile-note");
     note.set_text_content(Some(
         "Results cleared: the chain profile changed. Re-run any check before using it.",
     ));
     note.set_hidden(false);
-    crate::pages::reset_page(doc, "open-wallet", "Open wallet");
-    crate::pages::reset_page(doc, "new-address", "Derive addresses");
-    crate::pages::reset_page(doc, "multisig", "Create multisig address");
-    crate::pages::reset_page(doc, "create-tx", "Create transaction");
-    crate::pages::reset_page(doc, "verify", "Verify");
-    crate::pages::reset_page(doc, "sign", "Review authorization");
-    crate::pages::reset_page(doc, "broadcast", "Prepare broadcast request");
-    crate::pages::reset_page(doc, "analysis", "Analyze");
-    crate::pages::reset_page(doc, "trace", "Start trace");
-    // The workbench's empty-state label follows its selected operation.
-    let operation = element::<HtmlSelectElement>(doc, "psbt-operation").value();
-    crate::pages::reset_page(doc, "psbt", crate::pages::initial_label(&operation));
-    hide_all_reports(doc);
-}
-
-fn hide_all_reports(doc: &Document) {
     for page in PAGE_IDS {
-        result_panel(doc, page)
-            .dyn_into::<web_sys::HtmlElement>()
-            .expect("panels are elements")
-            .set_hidden(true);
+        crate::pages::reset_page(doc, page);
     }
 }

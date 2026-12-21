@@ -21,11 +21,17 @@ use crate::report_view::{render, render_append, render_error};
 use anvil_wasm::error::WasmError;
 use anvil_wasm::key::WifRefusal;
 use anvil_wasm::report::InspectionReport;
-pub use psbt::initial_label;
 use wasm_bindgen::JsCast;
 use web_sys::{Document, HtmlInputElement, HtmlSelectElement, HtmlTextAreaElement};
+// The row groups' specs, shared with the persistence table (the same
+// const wires the group and names its storage surface, D-2-9).
+pub use create_tx::{INPUT_GROUP, OUTPUT_GROUP};
+pub use multisig::KEY_GROUP;
+pub use psbt::initial_label;
+pub use trace::STACK_GROUP;
 
-/// Wires all ten pages.
+/// Wires all ten pages, then the shared form-level invalidation (so
+/// every page's edits land on it).
 pub fn wire_all(doc: &Document) {
     open_wallet::wire(doc);
     new_address::wire(doc);
@@ -37,6 +43,54 @@ pub fn wire_all(doc: &Document) {
     analysis::wire(doc);
     trace::wire(doc);
     psbt::wire(doc);
+    wire_invalidation(doc);
+}
+
+/// The shared form-level invalidation (D-2-2, D-2-7): editing ANY
+/// input of a page (its fields, its choices, its row groups, whose
+/// add, remove, and programmatic replacement signal the same way)
+/// resets that page before anything else can act on it: the derived
+/// artifacts clear, the obsolete report hides, and the primary button
+/// returns to the page's initial action. No stale result is ever
+/// actionable; signing or broadcasting changed data requires a fresh
+/// review. The chain profile lives outside every page section; its
+/// own listener invalidates all pages at once (D-2-2).
+pub fn wire_invalidation(doc: &Document) {
+    let target: web_sys::EventTarget = doc.clone().into();
+    for event in ["input", "change"] {
+        let doc_handle = doc.clone();
+        crate::dom::listen(&target, event, move |raw: web_sys::Event| {
+            invalidated(&doc_handle, &raw);
+        });
+    }
+}
+
+/// The invalidation for one edit event: the edited node's page, by
+/// structure (the nearest page section), resets itself. The boot-time
+/// restore dispatches the same events a user's typing would; a fresh
+/// page has nothing to invalidate.
+fn invalidated(doc: &Document, event: &web_sys::Event) {
+    if crate::persist::restoring() {
+        return;
+    }
+    let Some(target) = event.target() else {
+        return;
+    };
+    let Some(node) = target.dyn_ref::<web_sys::Element>() else {
+        return;
+    };
+    let Some(section) = node.closest("section.page").ok().flatten() else {
+        return;
+    };
+    let Some(page) = section
+        .get_attribute("id")
+        .as_deref()
+        .and_then(|id| id.strip_prefix("page-"))
+        .map(str::to_string)
+    else {
+        return;
+    };
+    reset_page(doc, &page);
 }
 
 /// The selected chain profile id (the header selector's value).
@@ -62,13 +116,23 @@ pub fn text_of(doc: &Document, id: &str) -> String {
 
 /// Parses a whole-number field; a failure names the field in a
 /// sentence (the error path focuses it, D-2-6).
-pub fn u64_of(doc: &Document, id: &str, field_name: &str) -> Result<u64, WasmError> {
-    let raw = text_of(doc, id);
-    raw.parse::<u64>().map_err(|_| {
-        WasmError::msg(format!(
-            "{field_name} must be a whole number of satoshis, not {raw:?}."
-        ))
-    })
+pub fn u64_of(
+    doc: &Document,
+    id: &str,
+    field_name: &str,
+    bounds: std::ops::RangeInclusive<u64>,
+) -> Result<u64, WasmError> {
+    text_of(doc, id)
+        .parse::<u64>()
+        .ok()
+        .filter(|n| bounds.contains(n))
+        .ok_or_else(|| {
+            WasmError::msg(format!(
+                "{field_name} must be a whole number from {} to {}.",
+                bounds.start(),
+                bounds.end()
+            ))
+        })
 }
 
 /// Parses a `TXID:VOUT:SATS` spec line for the analysis page.
@@ -201,6 +265,50 @@ fn wif_refusal(refusal: WifRefusal, field: &'static str) -> ClassifiedRefusal {
     }
 }
 
+/// Hands an artifact to another page (the cross-linked
+/// verify-sign-broadcast progression, D-2-7). The hand-off is
+/// context-aware: the destination's artifact-type select follows the
+/// artifact (when the page has one; the select's own listener syncs
+/// the visible controls), the destination's state resets (no stale
+/// result survives a hand-off), the field populates, and the page
+/// opens with the populated field focused (D-2-6). The carry is a
+/// form change too: it persists (D-2-9).
+pub fn carry_typed(
+    doc: &Document,
+    target_page: &str,
+    field_id: &str,
+    value: &str,
+    artifact_kind: Option<&str>,
+) {
+    if let Some(kind) = artifact_kind
+        && let Some(select) = doc
+            .get_element_by_id(&format!("{target_page}-kind"))
+            .and_then(|node| node.dyn_into::<HtmlSelectElement>().ok())
+    {
+        select.set_value(kind);
+        let init = web_sys::EventInit::new();
+        init.set_bubbles(true);
+        let change = web_sys::Event::new_with_event_init_dict("change", &init)
+            .expect("a bubbling change event builds");
+        select.dispatch_event(&change).ok();
+    }
+    reset_page(doc, target_page);
+    let node = element::<web_sys::Element>(doc, field_id);
+    if let Some(area) = node.dyn_ref::<HtmlTextAreaElement>() {
+        area.set_value(value);
+    } else if let Some(input) = node.dyn_ref::<HtmlInputElement>() {
+        input.set_value(value);
+    }
+    if target_page == "sign" {
+        sign::replace_artifact(doc);
+    } else if field_id == "psbt-artifact" {
+        psbt::clear_partner(doc);
+    }
+    crate::persist::save_all(doc);
+    crate::nav::show_page(doc, target_page);
+    crate::dom::focus(doc, field_id);
+}
+
 /// Records the page's next button state: the label names the
 /// consequence, the data-state attr names the state (D-2-7).
 pub fn next_state(doc: &Document, page: &str, state: &str, label: &str) {
@@ -216,26 +324,52 @@ pub fn state_of(doc: &Document, page: &str) -> String {
         .unwrap_or_else(|| "empty".into())
 }
 
-/// Copies an artifact into another page's field and navigates there
-/// (the cross-linked verify-sign-broadcast progression, D-2-7).
-pub fn carry_to(doc: &Document, target_page: &str, field_id: &str, value: &str) {
-    let node = element::<web_sys::Element>(doc, field_id);
-    if let Some(area) = node.dyn_ref::<HtmlTextAreaElement>() {
-        area.set_value(value);
-    } else if let Some(input) = node.dyn_ref::<HtmlInputElement>() {
-        input.set_value(value);
-    }
-    crate::nav::show_page(doc, target_page);
+/// A page's initial primary action: the empty state's label, named by
+/// its consequence (D-2-7). The reset paths (an edit, a chain-profile
+/// change, a hand-off) all restore it; the workbench's label follows
+/// its selected operation.
+pub fn initial_action(doc: &Document, page: &str) -> String {
+    let label = match page {
+        "open-wallet" => "Open wallet",
+        "new-address" => "Derive addresses",
+        "multisig" => "Create multisig address",
+        "create-tx" => "Build transaction",
+        "verify" => "Verify",
+        "sign" => "Review authorization",
+        "broadcast" => "Prepare broadcast request",
+        "analysis" => "Analyze",
+        "trace" => "Start trace",
+        "psbt" => return initial_label(&text_of(doc, "psbt-operation")).to_string(),
+        _ => "Continue",
+    };
+    label.to_string()
 }
 
-/// Hides a page's result panel and resets its button to the empty
-/// state (the chain-profile invalidation path, D-2-2).
-pub fn reset_page(doc: &Document, page: &str, label: &str) {
+/// Resets one page to its empty state: the report panel hides, the
+/// primary button returns to the page's initial action, and the
+/// form's hidden carry fields (the derived artifacts a hand-off or a
+/// next step reads) clear. What the user typed stays, so the data can
+/// be re-run against the fresh result (D-2-2, D-2-6); what the page
+/// DERIVED from it never survives the change.
+pub fn reset_page(doc: &Document, page: &str) {
     result_panel(doc, page)
         .dyn_ref::<web_sys::HtmlElement>()
         .expect("panels are elements")
         .set_hidden(true);
-    next_state(doc, page, "empty", label);
+    next_state(doc, page, "empty", &initial_action(doc, page));
+    if let Some(form) = doc.get_element_by_id(&format!("{page}-form")) {
+        let list = form
+            .query_selector_all("input[type=hidden]")
+            .expect("the carry-fields query");
+        for node in crate::dom::nodes(&list) {
+            if let Some(input) = node.dyn_ref::<HtmlInputElement>() {
+                input.set_value("");
+            }
+        }
+    }
+    if page == "psbt" {
+        psbt::reset_artifacts();
+    }
 }
 
 /// The form's submit event runs the page's state-machine step: every

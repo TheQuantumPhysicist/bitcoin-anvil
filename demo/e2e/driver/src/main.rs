@@ -1,8 +1,8 @@
 //! The anvil-ui e2e driver: connects over CDP to a Chromium that runs
 //! inside a podman container (the FerroFolio technique; the driver never
-//! launches a browser), loads the built Flutter web app, and drives the
-//! decode, dust, compare, and probe surfaces, screenshotting every step
-//! into the artifacts directory.
+//! launches a browser), loads the built anvil-ui web app, and drives
+//! the ten pages' surfaces, screenshotting every step into the
+//! artifacts directory.
 
 mod drive;
 

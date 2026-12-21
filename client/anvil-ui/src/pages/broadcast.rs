@@ -16,7 +16,7 @@ pub fn wire(doc: &Document) {
                 // running it against a node elsewhere. Here the
                 // transaction can be inspected on the Verify page.
                 let tx = text_of(doc, "broadcast-tx");
-                super::carry_to(doc, "verify", "verify-data", &tx);
+                super::carry_typed(doc, "verify", "verify-data", &tx, Some("Transaction"));
             }
             _ => prepare(doc),
         }

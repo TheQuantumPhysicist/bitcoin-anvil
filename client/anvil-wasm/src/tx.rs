@@ -221,6 +221,71 @@ pub fn tx_validity_typed(tx_hex: &str) -> ValidityReport {
     validity_hex(tx_hex)
 }
 
+pub fn counts(inputs: usize, outputs: usize) -> String {
+    format!("Inputs: {inputs}, outputs: {outputs}")
+}
+
+/// Keep all payments visible, including those outside the requested sighash scope.
+pub fn authorization_rows(
+    hex: &str,
+    index: u64,
+    prevouts: &[Option<TxOutSpec>],
+    profile: anvil_chain::ChainProfile,
+) -> Result<Vec<Row>, WasmError> {
+    use bitcoin::hex::DisplayHex as _;
+    let tx = parse_tx_hex(hex)?;
+    let input = tx
+        .input
+        .get(narrow(index)?)
+        .ok_or_else(|| WasmError::msg("Input index out of range."))?;
+    let selected = prevouts
+        .get(crate::support::narrow(index)?)
+        .and_then(Option::as_ref)
+        .ok_or_else(|| {
+            WasmError::msg("Supply the selected input's previous output before signing.")
+        })?;
+    let mut rows = vec![
+        Row::number("Signing input", index),
+        Row::text("Signing outpoint", input.previous_output.to_string()),
+        Row::sats("Previous output (sats)", selected.value_sats),
+        Row::hex("Previous output script", &selected.script_pubkey_hex),
+    ];
+    let mut total = 0_u64;
+    for (i, output) in tx.output.iter().enumerate() {
+        let label = format!("Output {i} recipient");
+        rows.push(
+            match bitcoin::Address::from_script(
+                &output.script_pubkey,
+                bitcoin::Network::from(profile),
+            ) {
+                Ok(address) => Row::address(label, address.to_string()),
+                Err(_) => Row::text(label, "Custom script (no address)"),
+            },
+        );
+        let sats = output.value.to_sat();
+        total = total
+            .checked_add(sats)
+            .ok_or_else(|| WasmError::msg("Output total overflow."))?;
+        rows.push(Row::hex(
+            format!("Output {i} script"),
+            output.script_pubkey.as_bytes().as_hex().to_string(),
+        ));
+        rows.push(Row::sats(format!("Output {i} (sats)"), sats));
+    }
+    rows.push(Row::sats("Total outputs (sats)", total));
+    let values: Vec<_> = prevouts
+        .iter()
+        .map(|p| p.as_ref().map(|out| out.value_sats))
+        .collect();
+    rows.push(match tx_fee_typed(hex, &values)?.0 {
+        FeeEstimate::Exact(amount) => Row::sats("Fee (sats)", amount.to_sat()),
+        FeeEstimate::Unknown { missing_count: _ } => {
+            Row::text("Fee (sats)", "Unknown: missing previous output values")
+        }
+    });
+    Ok(rows)
+}
+
 /// Computes the fee from the inputs' prevout values: the estimate,
 /// the transaction's vsize, and the rate when the fee is known.
 pub fn tx_fee_typed(
@@ -228,6 +293,7 @@ pub fn tx_fee_typed(
     prevout_values_sats: &[Option<u64>],
 ) -> Result<(FeeEstimate, u64, Option<FeeRate>), WasmError> {
     let tx = parse_tx_hex(tx_hex)?;
+    crate::analysis::unique_inputs(&tx)?;
     let prevouts: Vec<Option<Amount>> = prevout_values_sats
         .iter()
         .map(|value| value.map(Amount::from_sat))
@@ -547,7 +613,7 @@ pub fn tx_decode_report(report: &anvil_core::DecodeReport) -> InspectionReport {
         verdict: Verdict {
             conclusion: "The bytes decode into a well-formed transaction; this is a reading, not a validation.".into(),
             reason: "Every field parsed within the consensus encoding; no claim is made about signatures or policy.".into(),
-            evidence: vec![format!("txid {}", report.txid), format!("{} inputs, {} outputs", report.inputs.len(), report.outputs.len())],
+            evidence: vec![format!("txid {}", report.txid), counts(report.inputs.len(), report.outputs.len())],
             next_action: "Verify the transaction before signing or broadcasting it.".into(),
         },
     }
@@ -629,9 +695,8 @@ pub fn tx_structure_report(report: &anvil_core::StructureReport) -> InspectionRe
                 "The walk covered version, inputs, outputs, witnesses, and lock time end to end."
                     .into(),
             evidence: vec![format!(
-                "{} inputs, {} outputs, {} witness stacks",
-                report.inputs.len(),
-                report.outputs.len(),
+                "{}, witness stacks: {}",
+                counts(report.inputs.len(), report.outputs.len()),
                 report.witnesses.len()
             )],
             next_action: "Use the offsets to point at any byte you want to explain or check."
@@ -723,16 +788,23 @@ pub fn tx_validity_report(report: &ValidityReport) -> InspectionReport {
                 } else if unsigned == statuses.len() {
                     (
                         Badge::new(BadgeKind::Unknown, "Unsigned"),
-                        format!("All {unsigned} inputs are unsigned."),
+                        format!("Unsigned inputs: {unsigned}."),
                         "No input carries signature material; the transaction cannot be spent as-is.".into(),
                         "Sign the transaction, then verify it again.".into(),
                     )
                 } else if unknown > 0 {
                     (
                         Badge::new(BadgeKind::Unknown, "Partly checkable"),
-                        format!("{signed} of {} inputs carry signatures; {unknown} inputs cannot be classified.", statuses.len()),
+                        format!("Inputs with signatures: {signed} of {}; unclassified: {unknown}.", statuses.len()),
                         "A scriptSig that is not push-only cannot be assessed from its bytes alone.".into(),
                         "Inspect the named inputs' scripts to classify them by hand.".into(),
+                    )
+                } else if unsigned > 0 {
+                    (
+                        Badge::new(BadgeKind::Unknown, "Incomplete"),
+                        format!("Inputs with signature material: {signed}; unsigned: {unsigned}."),
+                        "Signature presence alone does not establish validity.".into(),
+                        "Sign the remaining inputs and check each signature against its spent output.".into(),
                     )
                 } else {
                     (
@@ -773,6 +845,10 @@ pub fn tx_validity_report(report: &ValidityReport) -> InspectionReport {
             vec![Row::text("Issue", structural_issue_sentence(reason))],
         ));
     }
+    let observations = rows
+        .iter()
+        .map(|row| format!("{}: {}", row.label, row.value))
+        .collect();
     InspectionReport {
         heading: "Layered validity".into(),
         badge,
@@ -781,7 +857,7 @@ pub fn tx_validity_report(report: &ValidityReport) -> InspectionReport {
         verdict: Verdict {
             conclusion,
             reason,
-            evidence: vec![],
+            evidence: observations,
             next_action,
         },
     }
@@ -895,7 +971,7 @@ pub fn tx_fee_report(
         verdict: Verdict {
             conclusion,
             reason,
-            evidence: vec![],
+            evidence: vec![format!("Virtual size: {vsize} vB.")],
             next_action,
         },
     }
@@ -905,26 +981,26 @@ pub fn tx_fee_report(
 /// fact, not a consensus failure (D-2-5's distinction).
 pub fn tx_dust_report(checks: &[DustCheck]) -> InspectionReport {
     let mut rows = Vec::new();
-    let mut dust_outputs = Vec::new();
+    let mut dust_free = true;
     for (index, check) in checks.iter().enumerate() {
         match check {
             DustCheck::NotDust => rows.push(Row::text(
                 format!("Output {index}"),
-                "spendable at standard dust limits",
+                "not below its applicable dust threshold",
             )),
             DustCheck::Dust { minimal_non_dust } => {
                 rows.push(Row::text(
                     format!("Output {index}"),
-                    format!("DUST: below the {} minimum", minimal_non_dust.to_sat()),
+                    format!("DUST: below the {} sats minimum", minimal_non_dust.to_sat()),
                 ));
-                dust_outputs.push(format!(
-                    "output {index}: below {} sats",
-                    minimal_non_dust.to_sat()
-                ));
+                dust_free = false;
             }
         }
     }
-    let dust_free = dust_outputs.is_empty();
+    let facts = rows
+        .iter()
+        .map(|row| format!("{}: {}", row.label, row.value))
+        .collect();
     InspectionReport {
         heading: "Dust check (Core default relay policy)".into(),
         badge: Badge::new(
@@ -939,16 +1015,12 @@ pub fn tx_dust_report(checks: &[DustCheck]) -> InspectionReport {
         evidence: vec![],
         verdict: Verdict {
             conclusion: if dust_free {
-                "Every output is spendable under Core's default relay policy.".into()
+                "No output falls below its applicable dust threshold.".into()
             } else {
-                "Some outputs are dust: valid on the chain, but Core's default relay policy will not forward them.".into()
+                "Some outputs fall below Core's default dust thresholds.".into()
             },
-            reason: if dust_free {
-                "No output's value falls below its script's dust minimum.".into()
-            } else {
-                "An output below its script's dust minimum is unspendable in practice: spending it costs more than it holds.".into()
-            },
-            evidence: dust_outputs,
+            reason: "This relay-policy check compares each value with its script's dust threshold. It does not verify spendability or consensus validity.".into(),
+            evidence: facts,
             next_action: if dust_free {
                 "Continue to verification.".into()
             } else {

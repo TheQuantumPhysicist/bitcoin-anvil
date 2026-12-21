@@ -136,8 +136,8 @@ op. The mapping is checked at release.
 | `address_compare` | `anvil address compare <ADDR_A\|-> <ADDR_B\|-> --profile NAME [--format json\|human]` |
 | `address_from_pubkey` | `anvil key inspect - --profile NAME` (all five address kinds of one key) and per-form `anvil address encode p2wpkh\|p2sh-p2wpkh\|p2tr <PUBKEY> --profile NAME` |
 | `key_wif_inspect` | `anvil key inspect - --profile NAME` (WIF input) |
-| `key_xkey_inspect` | `anvil key inspect - --profile NAME` (xprv/xpub input) |
-| `key_derive_xprv` | **PARITY-GAP**: no `anvil key derive` CLI command exists yet; the New Address card flags this gap instead of improvising |
+| `key_xkey_inspect` | `anvil key inspect - --profile NAME` (xprv/xpub inspection is CLI-only; no UI path) |
+| `key_derive_xprv` | `anvil key derive` (CLI-only; New Address accepts public keys only) |
 | `sign_input_ecdsa` | `anvil sign ... -` (the raw-input signing path; see the note below) |
 | `sign_input_schnorr` | `anvil sign ... -` (taproot key path) |
 | `sign_input_script_path` | `anvil sign ... -` (taproot script path) |
@@ -164,11 +164,11 @@ replay-mark` is mirrored (above), while `tx to-psbt`,
 | Page (nav) | wasm doors used |
 |---|---|
 | Open Wallet | `key_wif_inspect` |
-| New Address | `address_from_pubkey` (+ the documented keygen gap verdict) |
-| MultiSig Address | `key_xkey_inspect`, `address_from_pubkey` (multisig build) |
+| New Address | `address_from_pubkey` (no key generation or xprv derivation) |
+| MultiSig Address | `multisig_address_typed` (participant public keys) |
 | Create Transaction | `tx_edit_*`, `tx_fee`, `tx_diff` (the builder) |
 | Verify | `tx_decode`/`tx_validity`, `address_decode`, `script_disassemble`, `key_wif_inspect` |
-| Sign | `sighash_explain`, `sign_input_*`, `sign_psbt_input` |
+| Sign | Sighash Explain is inside authorization review, not a standalone page: `sighash_explain`, `sighash_verify`, `sign_input_*`, `sign_psbt_input` |
 | Broadcast | `rpc_broadcast_request` (honest not-sent verdict) |
 | Analysis | `tx_fee`, `tx_dust`, `analysis_rbf`, `analysis_cpfp`, `analysis_replay` |
 | Script Trace | `script_trace` |

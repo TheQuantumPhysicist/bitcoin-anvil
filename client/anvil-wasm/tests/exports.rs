@@ -145,7 +145,7 @@ fn validity_fixture_is_signed_and_verdict_shaped() {
 // --- dust ------------------------------------------------------------------
 
 #[test]
-fn dust_fixture_output_is_spendable() {
+fn dust_fixture_output_meets_threshold() {
     let checks = tx_dust_typed(&mainnet_tx_hex()).unwrap();
     let report = tx_dust_report(&checks);
     assert_report_shape(&report);
@@ -154,7 +154,7 @@ fn dust_fixture_output_is_spendable() {
         report
             .rows
             .iter()
-            .any(|row| row.value == "spendable at standard dust limits")
+            .any(|row| row.value == "not below its applicable dust threshold")
     );
 }
 

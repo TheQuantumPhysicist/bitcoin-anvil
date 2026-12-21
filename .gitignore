@@ -38,7 +38,12 @@ demo/e2e/artifacts/
 demo/e2e/app-build/
 demo/e2e/driver/target
 
-# Flutter tooling caches + generated build output (client/anvil-ui/): regenerable
-# by the toolchain; kept on disk, not tracked.
+# Flutter tooling caches + generated build output: regenerable by the
+# toolchain; kept on disk, not tracked. (The Flutter tree itself is gone;
+# the lines remain harmless.)
 client/anvil-ui/.dart_tool/
 client/anvil-ui/build/
+
+# Trunk's generated site (wasm + glue js + copied assets): build output,
+# rebuilt by `trunk build --release`; kept on disk, not tracked.
+client/anvil-ui/dist/
