@@ -8,8 +8,9 @@
 //!   tool never reorders on its own. That rule governs the operation, not
 //!   the report: the report still names every signature the move
 //!   invalidated, so the user accepts the invalidations knowingly.
-//! - Invalid operations (bad indices, out of range) are typed errors, never
-//!   panics and never silent corrections.
+//! - Invalid operations (bad indices, out of range, monetary values
+//!   outside the engine's consensus MAX_MONEY range) are typed errors,
+//!   never panics and never silent corrections.
 //! - The invalidation report is a triage aid over caller-supplied
 //!   signature tracking; it is not a signature-validity claim. Every edited
 //!   transaction must pass the validity layer before any trust decision
@@ -19,7 +20,7 @@ mod op_return;
 
 use bitcoin::absolute::LockTime;
 use bitcoin::blockdata::transaction::Version;
-use bitcoin::{Sequence, Transaction, TxIn, TxOut};
+use bitcoin::{Amount, Sequence, Transaction, TxIn, TxOut};
 pub use op_return::{
     OP_RETURN_PUSH_MAX, OP_RETURN_STANDARD_PAYLOAD_MAX, REPLAY_MARK_DEFAULT_PAYLOAD,
     add_op_return_with_value, op_return_output, replay_mark,
@@ -149,6 +150,25 @@ pub enum EditError {
         /// Largest encodable length.
         max: usize,
     },
+    /// An output value exceeds the engine's consensus money cap
+    /// (`bitcoin::Amount::MAX_MONEY`, 21 million BTC in satoshis).
+    #[error("output value of {sats} sat exceeds the consensus MAX_MONEY cap of {max_sats} sat")]
+    ValueAboveMaxMoney {
+        /// The rejected value in satoshis.
+        sats: u64,
+        /// The consensus cap in satoshis (`bitcoin::Amount::MAX_MONEY`).
+        max_sats: u64,
+    },
+    /// The transaction's output-value sum exceeds MAX_MONEY: each output
+    /// can sit inside the per-output cap while their sum leaves the
+    /// consensus money range.
+    #[error("output sum of {total_sats} sat exceeds the consensus MAX_MONEY cap of {max_sats} sat")]
+    OutputSumAboveMaxMoney {
+        /// The rejected sum in satoshis.
+        total_sats: u128,
+        /// The consensus cap in satoshis (`bitcoin::Amount::MAX_MONEY`).
+        max_sats: u128,
+    },
 }
 
 /// Add an input. Invalidates all tracked signatures: every signature
@@ -261,7 +281,9 @@ pub fn reorder_input(
 }
 
 /// Add an output. Invalidates all tracked signatures: every signature
-/// commits to the output set.
+/// commits to the output set. An output value, or the resulting
+/// output-value sum, above the engine's consensus MAX_MONEY cap is
+/// refused.
 ///
 /// Pure function.
 pub fn add_output(
@@ -269,8 +291,10 @@ pub fn add_output(
     output: TxOut,
     signed: &[usize],
 ) -> Result<EditOutcome, EditError> {
+    checked_output_value(output.value)?;
     let mut edited = tx.clone();
     edited.output.push(output);
+    checked_output_sum(&edited.output)?;
     validate_edited(&edited);
     Ok(EditOutcome {
         transaction: edited,
@@ -303,7 +327,8 @@ pub fn remove_output(
 }
 
 /// Replace the output at `index` with a new one. Invalidates all tracked
-/// signatures.
+/// signatures. An output value, or the resulting output-value sum, above
+/// the engine's consensus MAX_MONEY cap is refused.
 ///
 /// Pure function.
 pub fn replace_output(
@@ -319,8 +344,10 @@ pub fn replace_output(
             output_count: count,
         });
     }
+    checked_output_value(output.value)?;
     let mut edited = tx.clone();
     edited.output[index] = output;
+    checked_output_sum(&edited.output)?;
     validate_edited(&edited);
     Ok(EditOutcome {
         transaction: edited,
@@ -482,6 +509,39 @@ fn validate_edited(edited: &Transaction) {
     let raw = bitcoin::consensus::serialize(edited);
     bitcoin::consensus::deserialize::<Transaction>(&raw)
         .expect("engine round trip of a Transaction cannot fail after a typed edit");
+}
+
+/// Refuse an output value outside the engine's consensus money range:
+/// `bitcoin::Amount::MAX_MONEY` is the cap no consensus-valid output value
+/// may exceed (spec section 8: invalid monetary ranges are refused where
+/// the edit is built, not left to the caller's boundary checks).
+fn checked_output_value(value: Amount) -> Result<(), EditError> {
+    if value > Amount::MAX_MONEY {
+        return Err(EditError::ValueAboveMaxMoney {
+            sats: value.to_sat(),
+            max_sats: Amount::MAX_MONEY.to_sat(),
+        });
+    }
+    Ok(())
+}
+
+/// Refuse an output set whose value sum exceeds MAX_MONEY: the
+/// per-output cap alone still allows a transaction total above the
+/// consensus money range. The sum accumulates in u128 so the accumulator
+/// itself cannot overflow.
+fn checked_output_sum(outputs: &[TxOut]) -> Result<(), EditError> {
+    let total_sats = outputs
+        .iter()
+        .map(|output| u128::from(output.value.to_sat()))
+        .sum();
+    let max_sats = u128::from(Amount::MAX_MONEY.to_sat());
+    if total_sats > max_sats {
+        return Err(EditError::OutputSumAboveMaxMoney {
+            total_sats,
+            max_sats,
+        });
+    }
+    Ok(())
 }
 
 #[cfg(test)]

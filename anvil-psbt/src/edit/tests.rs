@@ -10,7 +10,9 @@ use crate::edit::{
 };
 use crate::parse::parse_hex;
 use crate::roundtrip::to_hex;
-use crate::test_util::{random_bytes, random_partial_sig, random_psbt, random_seed, rng_from};
+use crate::test_util::{
+    random_bytes, random_partial_sig, random_psbt, random_range, random_seed, rng_from,
+};
 use anvil_core::{EditedField, InvalidationReason};
 use bitcoin::absolute::LockTime;
 use bitcoin::psbt;
@@ -520,4 +522,132 @@ fn randomized_removals_stay_aligned(random_seed: u64) {
         outcome.psbt.unsigned_tx.input[..],
         original.unsigned_tx.input[1..]
     );
+}
+
+/// The engine's consensus money cap. Provenance:
+/// `bitcoin::Amount::MAX_MONEY` (bitcoin-units amount module, 21 million
+/// BTC in satoshis); every MAX_MONEY boundary below keys on this constant,
+/// never a literal.
+fn max_money_sats() -> u64 {
+    Amount::MAX_MONEY.to_sat()
+}
+
+/// The value sum of every output except index 0.
+fn untouched_output_sats(psbt: &psbt::Psbt) -> u64 {
+    psbt.unsigned_tx
+        .output
+        .iter()
+        .skip(1)
+        .map(|output| output.value.to_sat())
+        .sum()
+}
+
+/// Per-output money cap through both amount-taking paths: a value one sat
+/// above the engine's consensus money cap is refused with the typed error
+/// that names the value and the cap. The refusal comes from the core
+/// replace/add seam both ops route through.
+#[test]
+fn value_above_max_money_refused() {
+    let original = unsigned_psbt_with_sig();
+    let above = max_money_sats() + 1;
+    let expected = EditError::ValueAboveMaxMoney {
+        sats: above,
+        max_sats: max_money_sats(),
+    };
+    assert_eq!(
+        set_value(&original, 0, Amount::from_sat(above)),
+        Err(expected)
+    );
+    assert_eq!(
+        add_output(
+            &original,
+            TxOut {
+                value: Amount::from_sat(above),
+                script_pubkey: ScriptBuf::new(),
+            },
+            psbt::Output::default(),
+        ),
+        Err(expected)
+    );
+}
+
+/// Boundary pin: with the existing outputs zeroed, an output of exactly
+/// the engine's consensus money cap (`bitcoin::Amount::MAX_MONEY`) is
+/// accepted per output and for the transaction sum.
+#[test]
+fn value_exactly_max_money_accepted() {
+    let original = unsigned_psbt_with_sig();
+    let zeroed = set_value(&original, 0, Amount::ZERO).unwrap();
+    let zeroed = set_value(&zeroed.psbt, 1, Amount::ZERO).unwrap();
+    let cap = max_money_sats();
+    let outcome = add_output(
+        &zeroed.psbt,
+        TxOut {
+            value: Amount::from_sat(cap),
+            script_pubkey: ScriptBuf::new(),
+        },
+        psbt::Output::default(),
+    )
+    .unwrap();
+    let appended = outcome.psbt.unsigned_tx.output.last().unwrap();
+    assert_eq!(appended.value.to_sat(), cap);
+    let total: u128 = outcome
+        .psbt
+        .unsigned_tx
+        .output
+        .iter()
+        .map(|output| u128::from(output.value.to_sat()))
+        .sum();
+    assert_eq!(total, u128::from(cap));
+}
+
+/// Sum cap: output values each inside the per-output cap are refused when
+/// the edited transaction's output-value sum crosses the consensus money
+/// range; the sum of exactly the cap is accepted.
+#[test]
+fn output_sum_above_max_money_refused() {
+    let original = unsigned_psbt_with_sig();
+    let cap = max_money_sats();
+    let untouched = untouched_output_sats(&original);
+    // Fill output 0 so the whole transaction sits exactly at the cap...
+    let exact = set_value(&original, 0, Amount::from_sat(cap - untouched)).unwrap();
+    // ...one appended sat above the cap is refused with the named sum.
+    assert_eq!(
+        add_output(
+            &exact.psbt,
+            TxOut {
+                value: Amount::from_sat(1),
+                script_pubkey: ScriptBuf::new(),
+            },
+            psbt::Output::default(),
+        ),
+        Err(EditError::OutputSumAboveMaxMoney {
+            total_sats: u128::from(cap) + 1,
+            max_sats: u128::from(cap),
+        })
+    );
+}
+
+/// Randomized boundary: a random value for output 0 is accepted exactly
+/// at the remaining headroom over the other outputs and refused one sat
+/// above, whatever the random split.
+#[rstest]
+#[trace]
+fn randomized_max_money_boundary(random_seed: u64) {
+    let mut rng = rng_from(random_seed);
+    let original = unsigned_psbt_with_sig();
+    let cap = max_money_sats();
+    let headroom = cap - untouched_output_sats(&original);
+    for _ in 0..32 {
+        let first = random_range(&mut rng, 0..=headroom);
+        let exact = set_value(&original, 0, Amount::from_sat(first)).unwrap();
+        assert_eq!(exact.psbt.unsigned_tx.output[0].value.to_sat(), first);
+        // One sat above the headroom: the per-output cap refuses when the
+        // untouched outputs are zero-valued, the sum cap otherwise.
+        let refused = set_value(&original, 0, Amount::from_sat(first + 1));
+        assert_eq!(
+            refused.is_err(),
+            first + 1 + untouched_output_sats(&original) > cap
+        );
+    }
 }

@@ -106,6 +106,25 @@ pub enum EditError {
         /// Largest encodable length.
         max: usize,
     },
+    /// An output value exceeds the engine's consensus money cap
+    /// (`bitcoin::Amount::MAX_MONEY`), mapped from the `anvil-core` op
+    /// every amount-taking edit routes through.
+    #[error("output value of {sats} sat exceeds the consensus MAX_MONEY cap of {max_sats} sat")]
+    ValueAboveMaxMoney {
+        /// The rejected value in satoshis.
+        sats: u64,
+        /// The consensus cap in satoshis (`bitcoin::Amount::MAX_MONEY`).
+        max_sats: u64,
+    },
+    /// The edited transaction's output-value sum exceeds MAX_MONEY,
+    /// mapped from the `anvil-core` op.
+    #[error("output sum of {total_sats} sat exceeds the consensus MAX_MONEY cap of {max_sats} sat")]
+    OutputSumAboveMaxMoney {
+        /// The rejected sum in satoshis.
+        total_sats: u128,
+        /// The consensus cap in satoshis (`bitcoin::Amount::MAX_MONEY`).
+        max_sats: u128,
+    },
     /// The PSBT carries finalized script data. Finalization output is not
     /// an editing target; edits would silently desync it from the maps.
     #[error("PSBT carries finalized script data; finalized PSBTs are not an editing target")]
@@ -130,6 +149,16 @@ impl From<anvil_core::EditError> for EditError {
             anvil_core::EditError::OpReturnDataTooLong { len, max } => {
                 EditError::OpReturnDataTooLong { len, max }
             }
+            anvil_core::EditError::ValueAboveMaxMoney { sats, max_sats } => {
+                EditError::ValueAboveMaxMoney { sats, max_sats }
+            }
+            anvil_core::EditError::OutputSumAboveMaxMoney {
+                total_sats,
+                max_sats,
+            } => EditError::OutputSumAboveMaxMoney {
+                total_sats,
+                max_sats,
+            },
         }
     }
 }

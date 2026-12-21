@@ -3,8 +3,8 @@
 
 use super::{
     EditError, EditOutcome, EditReport, EditedField, InvalidatedInput, InvalidationReason,
-    add_input, add_output, remove_input, remove_output, reorder_input, reorder_output,
-    replace_input, replace_output, set_locktime, set_sequence, set_version,
+    add_input, add_op_return_with_value, add_output, remove_input, remove_output, reorder_input,
+    reorder_output, replace_input, replace_output, set_locktime, set_sequence, set_version,
 };
 use crate::fixtures::COINBIN_MAINNET_UNSIGNED_HEX;
 use crate::test_util::{random_range, random_seed, random_transaction, rng_from};
@@ -52,6 +52,38 @@ fn three_by_three() -> Transaction {
     tx.input = vec![dummy_input(1), dummy_input(2), dummy_input(3)];
     tx.output = vec![dummy_output(1), dummy_output(2), dummy_output(3)];
     tx
+}
+
+/// The engine's consensus money cap. Provenance: `bitcoin::Amount::MAX_MONEY`
+/// (bitcoin-units amount module, 21 million BTC in satoshis); every
+/// MAX_MONEY boundary below keys on this constant, never a literal.
+fn max_money_sats() -> u64 {
+    Amount::MAX_MONEY.to_sat()
+}
+
+/// An output carrying exactly `sats` satoshis to the empty script.
+fn output_with_sats(sats: u64) -> TxOut {
+    TxOut {
+        value: Amount::from_sat(sats),
+        script_pubkey: ScriptBuf::new(),
+    }
+}
+
+/// A transaction with two zero-valued outputs, so exact MAX_MONEY boundary
+/// sums can be built through add_output.
+fn zero_outputs_tx() -> Transaction {
+    let mut tx = base_tx();
+    tx.output = vec![output_with_sats(0), output_with_sats(0)];
+    tx
+}
+
+/// The output-value sum of a transaction in satoshis (u128 so the test
+/// accumulator cannot overflow either).
+fn output_sum_sats(tx: &Transaction) -> u128 {
+    tx.output
+        .iter()
+        .map(|output| u128::from(output.value.to_sat()))
+        .sum()
 }
 
 /// Input order as the dummy txid first-bytes.
@@ -422,5 +454,99 @@ fn randomized_ops_are_pure_and_decodable(random_seed: u64) {
             before,
             "{op:?} must not mutate its input"
         );
+    }
+}
+
+/// Per-output money cap: a value one sat above the engine's consensus
+/// money cap is refused by every op that assigns an output value, with
+/// the typed error naming the rejected value and the cap.
+#[test]
+fn output_value_above_max_money_refused() {
+    let tx = zero_outputs_tx();
+    let above = max_money_sats() + 1;
+    let expected = EditError::ValueAboveMaxMoney {
+        sats: above,
+        max_sats: max_money_sats(),
+    };
+    assert_eq!(add_output(&tx, output_with_sats(above), &[]), Err(expected));
+    assert_eq!(
+        replace_output(&tx, 0, output_with_sats(above), &[]),
+        Err(expected)
+    );
+}
+
+/// Boundary pin: exactly the engine's consensus money cap
+/// (`bitcoin::Amount::MAX_MONEY`) is accepted per output, and zero-valued
+/// companion outputs keep the transaction sum at the cap.
+#[test]
+fn output_value_exactly_max_money_accepted() {
+    let tx = zero_outputs_tx();
+    let cap = max_money_sats();
+    let outcome = replace_output(&tx, 0, output_with_sats(cap), &[]).unwrap();
+    assert_eq!(outcome.transaction.output[0].value.to_sat(), cap);
+
+    let outcome = add_output(&outcome.transaction, output_with_sats(0), &[]).unwrap();
+    assert_eq!(output_sum_sats(&outcome.transaction), u128::from(cap));
+}
+
+/// Sum cap: outputs each inside the per-output cap are refused when the
+/// transaction's output-value sum crosses the consensus money range;
+/// a sum of exactly the cap over two outputs is accepted.
+#[test]
+fn output_sum_above_max_money_refused() {
+    let cap = max_money_sats();
+    let half_above = cap / 2 + 1;
+    let tx = zero_outputs_tx();
+    let first = add_output(&tx, output_with_sats(half_above), &[]).unwrap();
+    assert_eq!(
+        add_output(&first.transaction, output_with_sats(half_above), &[]),
+        Err(EditError::OutputSumAboveMaxMoney {
+            total_sats: u128::from(cap) + 2,
+            max_sats: u128::from(cap),
+        })
+    );
+
+    let split_first = add_output(&tx, output_with_sats(cap / 2), &[]).unwrap();
+    let split_both = add_output(
+        &split_first.transaction,
+        output_with_sats(cap - cap / 2),
+        &[],
+    )
+    .unwrap();
+    assert_eq!(output_sum_sats(&split_both.transaction), u128::from(cap));
+}
+
+/// An OP_RETURN value is an amount too: above the consensus money cap it
+/// is refused by the shared add path it appends through.
+#[test]
+fn op_return_value_above_max_money_refused() {
+    let tx = zero_outputs_tx();
+    let above = max_money_sats() + 1;
+    assert_eq!(
+        add_op_return_with_value(&tx, &[0xa5; 80], Amount::from_sat(above), &[]),
+        Err(EditError::ValueAboveMaxMoney {
+            sats: above,
+            max_sats: max_money_sats(),
+        })
+    );
+}
+
+/// Randomized boundary: a random split of the consensus money cap over
+/// two outputs is accepted exactly at the cap and refused one sat above,
+/// whatever the split.
+#[rstest]
+#[trace]
+fn randomized_max_money_boundary(random_seed: u64) {
+    let mut rng = rng_from(random_seed);
+    for _ in 0..32 {
+        let cap = max_money_sats();
+        let first = random_range(&mut rng, 0..=cap);
+        let tx = zero_outputs_tx();
+        let one = add_output(&tx, output_with_sats(first), &[]).unwrap();
+        let exact = add_output(&one.transaction, output_with_sats(cap - first), &[]).unwrap();
+        assert_eq!(output_sum_sats(&exact.transaction), u128::from(cap));
+        // One sat above the remaining headroom: the per-output cap refuses
+        // when first == 0, the sum cap otherwise.
+        assert!(add_output(&one.transaction, output_with_sats(cap - first + 1), &[]).is_err());
     }
 }
