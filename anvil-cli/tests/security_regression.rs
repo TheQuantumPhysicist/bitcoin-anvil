@@ -1,5 +1,5 @@
 //! Security regression suite: the `anvil` binary proves the mandatory
-//! security regression claims of docs/THREAT_MODEL.md section 4, end to end,
+//! security regression claims of INVARIANTS.md (security regression tests), end to end,
 //! over real subprocess invocations.
 //!
 //! - Proven here:
@@ -120,6 +120,9 @@ const MAINNET_ADDRESS: &str = "1BvBMSEYstWetqTFn5Au4m4GFg7xJaNVN2";
 // the workspace never adds tokio today, so any appearance of any listed
 // crate is a reviewed dependency decision, never an accident the gate
 // waves through.
+// - rustls is NOT on the denylist: it is the SANCTIONED TLS client of
+// `anvil network electrum-fetch` (the owner-approved native Electrum
+// transport), enforced positively by SANCTIONED_NETWORK_CRATES below.
 const NETWORK_CRATE_DENYLIST: &[&str] = &[
     "async-std",
     "attohttpc",
@@ -129,14 +132,22 @@ const NETWORK_CRATE_DENYLIST: &[&str] = &[
     "hyper-util",
     "isahc",
     "native-tls",
+    "openssl",
     "quinn",
     "reqwest",
-    "rustls",
     "smol",
     "surf",
     "tokio",
     "ureq",
 ];
+
+// The network-capable crates the workspace SANCTIONS, with their one
+// consumer each: rustls is the TLS client of anvil-network's Electrum
+// fetch (explicit user command, TLS to the user-named server only). Any
+// crate on this list without a command-shaped consumer is a review
+// failure; any network crate NOT on one of the two lists is an accident.
+const SANCTIONED_NETWORK_CRATES: &[(&str, &str)] =
+    &[("rustls", "anvil-network: the Electrum fetch's TLS client")];
 
 /// One finished `anvil` invocation: exit code and both output streams.
 struct Run {
@@ -201,11 +212,12 @@ fn package_names(lock: &str) -> Vec<String> {
     names
 }
 
-// THREAT_MODEL section 4, item 1: no network requests occur in offline mode.
-// No networking crate in the dependency graph means no code path in the
-// binary can open a socket; the lockfile is the authoritative dependency
-// list, so scanning it is the strongest offline assertion available to a
-// test harness.
+// THREAT_MODEL section 4, item 1: no network request occurs except the
+// explicit user-commanded ones (`node probe`, `rpc *`, `network
+// electrum-fetch`). The lockfile is the authoritative dependency list,
+// so the scan asserts the exact shape: no network stack beyond the
+// sanctioned rustls TLS client (no async runtime, no HTTP client); the
+// TCP layer is std's, behind the command modules.
 #[test]
 fn no_network_dependency_is_linked() {
     let mut lock_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
@@ -224,6 +236,12 @@ fn no_network_dependency_is_linked() {
         hits.is_empty(),
         "network-capable crates in the workspace lock: {hits:?}"
     );
+    for (sanctioned, consumer) in SANCTIONED_NETWORK_CRATES {
+        assert!(
+            names.iter().any(|name| name == sanctioned),
+            "sanctioned network crate {sanctioned} missing from the lock: {consumer}"
+        );
+    }
 }
 
 // THREAT_MODEL section 4, item 2: `tx edit add-output` gains exactly the one
@@ -1008,18 +1026,54 @@ impl RpcMock {
         ))
     }
 
+    /// Spawns the mock with ONE scripted JSON-RPC result per request, in
+    /// order (the broadcast's --yes legs need the pre-flight's
+    /// getblockchaininfo answered before the sendrawtransaction echo).
+    /// A request beyond the script repeats the last result: the
+    /// request-count assertion below is what exposes the overrun.
+    fn scripted(result_jsons: &[&str]) -> Self {
+        let mut responses: Vec<String> = result_jsons
+            .iter()
+            .map(|result_json| {
+                let body =
+                    format!("{{\"result\":{result_json},\"error\":null,\"id\":\"anvil-rpc\"}}");
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                )
+            })
+            .collect();
+        // The last response repeats: every command under test scripts
+        // exactly the requests it expects, and an overrun is an
+        // assertion failure, not a mock panic.
+        let last = responses
+            .last()
+            .expect("at least one scripted result")
+            .clone();
+        responses.push(last);
+        Self::raw_bodies(responses)
+    }
+
     /// Spawns the mock answering with raw HTTP bytes for every request.
     fn raw(response: String) -> Self {
+        Self::raw_bodies(vec![response])
+    }
+
+    /// The accept loop both constructors share: one connection per
+    /// request, the next scripted body answered per request (the last
+    /// one repeats when the script runs out).
+    fn raw_bodies(bodies: Vec<String>) -> Self {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("loopback bind");
         let port = listener.local_addr().unwrap().port();
         let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let log = requests.clone();
         std::thread::spawn(move || {
+            let mut bodies = bodies.into_iter().cycle();
             for stream in listener.incoming() {
                 let mut stream = stream.unwrap();
                 let body_text = read_http_body(&mut stream);
                 log.lock().unwrap().push(body_text);
-                let response = response.clone();
+                let response = bodies.next().expect("the cycle never ends");
                 let mut stream = stream;
                 stream.write_all(response.as_bytes()).unwrap();
                 stream.flush().unwrap();
@@ -1131,15 +1185,18 @@ fn rpc_broadcast_dry_run_sends_nothing() {
     );
 }
 
-// THREAT_MODEL section 4, "no auto-broadcast": with --yes the send happens
-// exactly once and the node saw the raw transaction.
+// THREAT_MODEL section 4, "no auto-broadcast": with --yes the pre-flight
+// getblockchaininfo runs FIRST (chain matching the profile), then the
+// send happens exactly once and the node saw the raw transaction.
 #[test]
 fn rpc_broadcast_yes_sends_exactly_once() {
     // Core 32 answers sendrawtransaction with the accepted txid as a JSON
     // string (pinned regtest evidence); the former "null" reply pinned
     // the defective wire shape the strict parse now refuses.
-    let mock =
-        RpcMock::canned(r#""d701a7b74c8061d16924363f9029defdb556e4f2ab82ec5cfab3bf60cbb8b1e2""#);
+    let mock = RpcMock::scripted(&[
+        r#"{"chain":"main","blocks":870000,"headers":870000,"bestblockhash":"0f9188f13cb7b2c71f2a335e3a4fc328bf5beb436012afca590b1a11466e2206","verificationprogress":1,"initialblockdownload":false}"#,
+        r#""d701a7b74c8061d16924363f9029defdb556e4f2ab82ec5cfab3bf60cbb8b1e2""#,
+    ]);
     let config = rpc_cookie_config(&mock, "yes");
     let run = run_anvil(
         &[
@@ -1155,16 +1212,26 @@ fn rpc_broadcast_yes_sends_exactly_once() {
         None,
     );
     assert_eq!(run.code, 0, "{}", run.stderr);
+    assert!(
+        run.stdout.contains("connection check: passed"),
+        "{}",
+        run.stdout
+    );
     assert!(run.stdout.contains("outcome: sent"), "{}", run.stdout);
     let received = mock.received();
-    assert_eq!(received.len(), 1, "exactly one send");
+    assert_eq!(received.len(), 2, "one pre-flight, one send");
     assert!(
-        received[0].contains(r#""method":"sendrawtransaction""#),
-        "{}",
+        received[0].contains(r#""method":"getblockchaininfo""#),
+        "the pre-flight ran first: {}",
         received[0]
     );
     assert!(
-        received[0].contains(COINBIN_MAINNET_SIGNED_HEX),
+        received[1].contains(r#""method":"sendrawtransaction""#),
+        "{}",
+        received[1]
+    );
+    assert!(
+        received[1].contains(COINBIN_MAINNET_SIGNED_HEX),
         "the node received the exact raw transaction bytes"
     );
 }

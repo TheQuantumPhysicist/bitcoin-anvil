@@ -10,7 +10,7 @@
 //!   echoed in the report, never guessed silently.
 //! - Verdicts are STRUCTURAL facts and exit 0; whether the mark actually
 //!   invalidates a transaction on the restrictive chain is a chain-rule
-//!   question no local analysis answers (docs/CHAIN_PROFILES.md). A
+//!   question no local analysis answers (DESIGN.md Chain profiles). A
 //!   malformed transaction is a data error (3).
 
 use crate::cli::{Format, ReplayCheckArgs};

@@ -112,6 +112,20 @@ pub fn address_from_pubkey_typed(
     })
 }
 
+/// The address one scriptPubKey pays, under an explicit profile: the
+/// engine's recognized address forms (P2PKH, P2SH, and every witness
+/// program shape). A script without an address form (OP_RETURN, bare
+/// multisig, bare data) returns None by absence, never a guess. The
+/// classifier's verdict gates the call sites: only the named address
+/// forms (P2PKH/P2SH/P2WPKH/P2WSH/P2TR) reach here.
+#[must_use]
+pub fn script_address(
+    script: &bitcoin::Script,
+    profile: ChainProfile,
+) -> Option<bitcoin::address::Address> {
+    bitcoin::address::Address::from_script(script, bitcoin::Network::from(profile)).ok()
+}
+
 fn kind_name(kind: &AddressKind) -> String {
     kind.to_string()
 }
@@ -278,5 +292,72 @@ pub fn address_from_pubkey_report(addresses: &PublicKeyAddresses) -> InspectionR
                 "Supply the compressed 33-byte form to see the SegWit addresses.".into()
             },
         },
+    }
+}
+
+/// The address at its shortest honest form: head and tail around an
+/// ellipsis, long enough that the row it belongs to is recognizable
+/// beside the rows themselves. A short string stays whole.
+pub fn shorten_address(address: &str) -> String {
+    let chars: Vec<char> = address.chars().collect();
+    if chars.len() <= 18 {
+        return address.to_string();
+    }
+    let head: String = chars[..10].iter().collect();
+    let tail: String = chars[chars.len() - 8..].iter().collect();
+    format!("{head}\u{2026}{tail}")
+}
+
+/// The build page's payment-entry label: the row card's visible
+/// number, the row's tag when it carries one (the change output's
+/// "change"), and the shortened address, enough to know which
+/// payment is which without printing the whole address. The number
+/// is the row's zero-based index (Bitcoin convention; the row cards'
+/// own stamp), rendered in the explicit protocol form "Output #0".
+pub fn suggestion_label(index: usize, tag: Option<&str>, address: &str) -> String {
+    let short = shorten_address(address);
+    match tag {
+        Some(tag) => format!("Output #{index} ({tag}) - {short}"),
+        None => format!("Output #{index} - {short}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rstest::rstest;
+
+    /// The shorten over a real mainnet bech32 address (the BIP 173
+    /// P2WPKH vector's): head and tail around the ellipsis, the
+    /// "bc1q..." display shape. A short-enough string stays whole.
+    #[rstest]
+    #[case(
+        "bc1q0yy3juscd3zfavw76g4h3eqdqzda7qyf58rj4m",
+        "bc1q0yy3ju\u{2026}yf58rj4m"
+    )]
+    #[case("1runeksijzfVxyrpiyCY2LCBvYsSiFsCm", "1runeksijz\u{2026}YsSiFsCm")]
+    #[case("bc1qw508d6qejxtdg4y5r3zar", "bc1qw508d6\u{2026}4y5r3zar")]
+    #[case("bc1qw508d6qej", "bc1qw508d6qej")]
+    fn the_display_shortening_keeps_head_and_tail(#[case] address: &str, #[case] want: &str) {
+        assert_eq!(shorten_address(address), want);
+    }
+
+    /// The payment entry's label: the protocol index, the change
+    /// suffix when the row carries the tag, and the shortened
+    /// address. The separator is a plain hyphen.
+    #[test]
+    fn the_entry_label_names_the_index_the_tag_and_the_short_address() {
+        assert_eq!(
+            suggestion_label(
+                1,
+                Some("change"),
+                "bc1q0yy3juscd3zfavw76g4h3eqdqzda7qyf58rj4m"
+            ),
+            "Output #1 (change) - bc1q0yy3ju\u{2026}yf58rj4m"
+        );
+        assert_eq!(
+            suggestion_label(0, None, "bc1q0yy3juscd3zfavw76g4h3eqdqzda7qyf58rj4m"),
+            "Output #0 - bc1q0yy3ju\u{2026}yf58rj4m"
+        );
     }
 }

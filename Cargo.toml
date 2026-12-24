@@ -12,6 +12,7 @@ members = [
     "anvil-sign",
     "anvil-node",
     "anvil-rpc",
+    "anvil-network",
 ]
 
 [workspace.package]
@@ -48,6 +49,22 @@ anvil-psbt = { path = "anvil-psbt" }
 anvil-analysis = { path = "anvil-analysis" }
 anvil-node = { path = "anvil-node" }
 anvil-rpc = { path = "anvil-rpc" }
+anvil-network = { path = "anvil-network" }
+# TLS client for the Electrum transport (anvil-network): the audited
+# rustls stack over the ring provider; std TCP only, no async runtime.
+# PENDING OWNER APPROVAL per DESIGN.md Dependencies (candidate section).
+# The LOCK must stay at 0.23.46: from 0.23.48 the ring provider's
+# entry point (`crypto::ring::default_provider`) is deprecated (a
+# post-quantum note); any re-resolve past it trips the clippy -D gate
+# at the call site, and the decision is recorded in DESIGN.md
+# Dependencies. The spec stays loose (the lint forbids a patch pin);
+# after any `cargo update`, re-pin the lock with
+# `cargo update -p rustls --precise 0.23.46`.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+# Public root certificates for the TLS path's first-use CA check.
+webpki-roots = "1.0"
+# Dev-only: self-signed test certificates for the TOFU tests.
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "ring"] }
 
 [profile.dev]
 panic = "abort"

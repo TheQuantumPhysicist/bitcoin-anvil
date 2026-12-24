@@ -1,4 +1,4 @@
-//! The regtest integration harness as a test (docs/TEST_PLAN.md section 9).
+//! The regtest integration harness as a test (README.md Test section 9).
 //!
 //! - Gated: runs only when `ANVIL_REGTEST_HARNESS=1` is set (the
 //!   backend-contract pattern: real backend, env-var guarded, runs in CI
@@ -31,7 +31,7 @@ const SCRIPT_RELATIVE: &str = "demo/regtest/run-regtest.sh";
 /// The pinned TEST-ONLY regtest key's P2WPKH address: P2WPKH of
 /// hash160(0313bde2425734a78ce42b4cf256321938c915845d2ddde01b3c767450fb47a74d)
 /// under the regtest HRP, via the WIF law pinned by the Coinbin port
-/// (docs/TEST_PLAN.md section 1). The key derives deterministically from
+/// (README.md Test, fixture sources). The key derives deterministically from
 /// sha256("bitcoin-anvil regtest harness TEST-ONLY key v1") and never
 /// holds real funds.
 const TEST_ADDRESS: &str = "bcrt1qhfngaazkaghe67yh99uezer002uydwdjzelp5v";

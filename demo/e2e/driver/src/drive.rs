@@ -17,11 +17,15 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use chromiumoxide::cdp::IntoEventKind;
 use chromiumoxide::cdp::browser_protocol::emulation::SetDeviceMetricsOverrideParams;
+use chromiumoxide::cdp::browser_protocol::emulation::SetScriptExecutionDisabledParams;
+use chromiumoxide::cdp::browser_protocol::page::NavigateParams;
 use chromiumoxide::cdp::browser_protocol::target::CreateTargetParams;
-use chromiumoxide::cdp::js_protocol::runtime::{EventConsoleApiCalled, EventExceptionThrown};
+use chromiumoxide::cdp::js_protocol::runtime::{
+    EvaluateParams, EventConsoleApiCalled, EventExceptionThrown,
+};
 use chromiumoxide::listeners::EventStream;
 use chromiumoxide::page::ScreenshotParams;
 use chromiumoxide::{Browser, Page};
@@ -35,6 +39,18 @@ pub struct Targets {
     pub spa_url: String,
     pub artifacts_dir: PathBuf,
     pub tx_hex: String,
+    /// The two seed-QR fixture PNGs, base64: the QR image and the
+    /// QR-less control (the image-import leg's uploads).
+    pub qr_fixtures: QrFixtureBytes,
+}
+
+/// The seed-QR fixtures' base64 payloads.
+pub struct QrFixtureBytes {
+    /// The QR of the golden 12-word phrase's 4-letter form.
+    pub seed_qr: String,
+    /// The same-size image with no QR pattern (the honest refusal's
+    /// input).
+    pub control: String,
 }
 
 /// Chromium's `/json/version` reply; only the ws debugger URL is read.
@@ -51,7 +67,7 @@ const RESOLVE_TIMEOUT: Duration = Duration::from_secs(15);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Budget for one CDP-backed page op (evaluate, click, navigate).
-const STEP_TIMEOUT: Duration = Duration::from_secs(120);
+pub(crate) const STEP_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// Budget for one screenshot capture.
 const SHOT_TIMEOUT: Duration = Duration::from_secs(60);
@@ -65,9 +81,17 @@ const MAX_REPLY_HEAD_BYTES: usize = 16_384;
 /// the leg never builds, it proves the draft's persistence.
 const LOAD_DESTINATION: &str = "1AnvilFixtureDestination0000000000";
 
-/// The ten capability pages, in nav order (the screenshot sweeps).
-const PAGES: [&str; 10] = [
+/// The txid fixture the create/edit leg types into an input row and
+/// expects back after the reload (D-2-9): a stand-in 64-hex string,
+/// the txid's only legitimate form.
+const INPUT_TXID_STAND_IN: &str =
+    "1111111111111111111111111111111111111111111111111111111111111111";
+
+/// The pages, in nav order (the screenshot sweeps): the twelve
+/// sections the permanent nav lists.
+const PAGES: [&str; 12] = [
     "open-wallet",
+    "seed-gen",
     "new-address",
     "multisig",
     "create-tx",
@@ -77,6 +101,7 @@ const PAGES: [&str; 10] = [
     "analysis",
     "trace",
     "psbt",
+    "saved-data",
 ];
 
 /// Desktop viewport: deterministic width for the desktop sweep and the
@@ -89,11 +114,26 @@ const DESKTOP_HEIGHT: i64 = 900;
 const MOBILE_WIDTH: i64 = 390;
 const MOBILE_HEIGHT: i64 = 844;
 
+// BIP 32 official test vector 1, seed 000102030405060708090a0b0c0d0e0f
+// (https://github.com/bitcoin/bips/blob/master/bip-0032.mediawiki): the
+// published chain's xprvs and their ext-pub twins, the same pins the
+// engine's own suites and anvil-wasm/tests/xkey.rs carry (the xpubs
+// captured via the engine from the published xprvs).
+const V1_XPRV: &str = "xprv9s21ZrQH143K3QTDL4LXw2F7HEK3wJUD2nW2nRk4stbPy6cq3jPPqjiChkVvvNKmPGJxWUtg6LnF5kejMRNNU3TGtRBeJgk33yuGBxrMPHi";
+const V1_M_0P_1_2P: &str = "xprv9z4pot5VBttmtdRTWfWQmoH1taj2axGVzFqSb8C9xaxKymcFzXBDptWmT7FwuEzG3ryjH4ktypQSAewRiNMjANTtpgP4mLTj34bhnZX7UiM";
+const V1_M_0P_1_2P_2: &str = "xprvA2JDeKCSNNZky6uBCviVfJSKyQ1mDYahRjijr5idH2WwLsEd4Hsb2Tyh8RfQMuPh7f7RtyzTtdrbdqqsunu5Mm3wDvUAKRHSC34sJ7in334";
+const V1_M_0P_1_2P_XPUB: &str = "xpub6D4BDPcP2GT577Vvch3R8wDkScZWzQzMMUm3PWbmWvVJrZwQY4VUNgqFJPMM3No2dFDFGTsxxpG5uJh7n7epu4trkrX7x7DogT5Uv6fcLW5";
+const V1_M_0P_1_2P_2_XPUB: &str = "xpub6FHa3pjLCk84BayeJxFW2SP4XRrFd1JYnxeLeU8EqN3vDfZmbqBqaGJAyiLjTAwm6ZLRQUMv1ZACTj37sR62cfN7fe5JnJ7dh8zL4fiyLHV";
+/// The non-hardened leaf m/0'/1/2'/2/0's compressed public key and its
+/// BIP 84 address, captured via the engine (the public half of the
+/// published chain's child at protocol index 0).
+const V1_LEAF_PUBKEY: &str = "02df12b7035bdac8e3bab862a3a83d06ea6b17b6753d52edecba9be46f5d09e076";
+const V1_LEAF_P2WPKH: &str = "bc1qly8rz7x2yhevszxuwe3yqvkn2t7mm7hjfxu9cu";
+
 /// An unsigned PSBT: the committed BIP 174 "Input 1" UTXO-stage vector
 /// (anvil-psbt/src/fixtures.rs) — unsigned tx plus UTXO, no signatures:
 /// inspecting it reports an INCOMPLETE PSBT (anvil-psbt::fixtures::BIP174_INPUT1_UTXO_STAGE_BASE64).
 const UNSIGNED_PSBT: &str = "cHNidP8BAHUCAAAAASaBcTce3/KF6Tet7qSze3gADAVmy7OtZGQXE8pCFxv2AAAAAAD+////AtPf9QUAAAAAGXapFNDFmQPFusKGh2DpD9UhpGZap2UgiKwA4fUFAAAAABepFDVF5uM7gyxHBQ8k0+65PJwDlIvHh7MuEwAAAQD9pQEBAAAAAAECiaPHHqtNIOA3G7ukzGmPopXJRjr6Ljl/hTPMti+VZ+UBAAAAFxYAFL4Y0VKpsBIDna89p95PUzSe7LmF/////4b4qkOnHf8USIk6UwpyN+9rRgi7st0tAXHmOuxqSJC0AQAAABcWABT+Pp7xp0XpdNkCxDVZQ6vLNL1TU/////8CAMLrCwAAAAAZdqkUhc/xCX/Z4Ai7NK9wnGIZeziXikiIrHL++E4sAAAAF6kUM5cluiHv1irHU6m80GfWx6ajnQWHAkcwRAIgJxK+IuAnDzlPVoMR3HyppolwuAJf3TskAinwf4pfOiQCIAGLONfc0xTnNMkna9b7QPZzMlvEuqFEyADS8vAtsnZcASED0uFWdJQbrUqZY3LLh+GFbTZSYG2YVi/jnF6efkE/IQUCSDBFAiEA0SuFLYXc2WHS9fSrZgZU327tzHlMDDPOXMMJ/7X85Y0CIGczio4OFyXBl/saiK9Z9R5E5CVbIBZ8hoQDHAXR8lkqASECI7cr7vCWXRC+B3jv7NYfysb3mk6haTkzgHNEZPhPKrMAAAAAAAAA";
-
 /// The two halves of a finalizable 2-of-2 multisig PSBT: the committed
 /// BIP 174 P2SH-P2WSH multisig vector (anvil-psbt/src/fixtures.rs,
 /// BIP174_INPUT2_MULTISIG_P2WSH_HEX) re-serialized with one input's
@@ -108,7 +148,7 @@ const PSBT_B: &str = "cHNidP8BAFUCAAAAASeaIyOl37UfxF8iD6WLD8E+HjNCeSqF1+Ns1jM7XL
 
 /// Runs `fut` under `budget`: a wedged phase fails fast naming the
 /// step, instead of hanging the driver silently.
-async fn bounded<T, E>(
+pub(crate) async fn bounded<T, E>(
     step: &str,
     budget: Duration,
     fut: impl Future<Output = Result<T, E>>,
@@ -133,17 +173,8 @@ fn header_value(head: &str, name: &str) -> Option<String> {
     })
 }
 
-/// Resolves the CDP endpoint to a `ws://` browser debugger URL.
-///
-/// A `ws://` endpoint is used verbatim. An `http(s)://` endpoint is
-/// resolved first: its `/json/version` is fetched and the reported
-/// `webSocketDebuggerUrl` is used, with the authority replaced by the
-/// endpoint's own (Chromium may report an authority that does not
-/// resolve from the driver's position).
-async fn resolve_cdp_ws(cdp_url: &str) -> Result<String> {
-    if cdp_url.starts_with("ws://") || cdp_url.starts_with("wss://") {
-        return Ok(cdp_url.to_string());
-    }
+/// The http(s) endpoint's authority, split into host and port.
+fn cdp_authority(cdp_url: &str) -> Result<(&str, &str)> {
     if !(cdp_url.starts_with("http://") || cdp_url.starts_with("https://")) {
         bail!("cdp url must be ws:// or http(s)://, got {cdp_url}");
     }
@@ -152,26 +183,30 @@ async fn resolve_cdp_ws(cdp_url: &str) -> Result<String> {
         .context("cdp url has no scheme separator")?
         .1;
     let authority = rest.trim_end_matches('/');
-    let (host, port) = match authority.rsplit_once(':') {
-        Some((h, p)) => (h.to_string(), p.to_string()),
-        None => (authority.to_string(), "80".to_string()),
-    };
+    match authority.rsplit_once(':') {
+        Some((h, p)) => Ok((h, p)),
+        None => Ok((authority, "80")),
+    }
+}
 
-    // One small HTTP GET over a raw stream, so the driver pulls in no
-    // HTTP client stack just to learn the ws URL. Every phase runs
-    // under a fail-fast budget naming the phase.
+/// One small HTTP GET over a raw stream to the CDP endpoint,
+/// returning the reply body: the driver pulls in no HTTP client stack
+/// just to learn the ws URL or list the targets. Every phase runs
+/// under a fail-fast budget naming the phase.
+pub(crate) async fn cdp_http_get(cdp_url: &str, path: &str) -> Result<String> {
+    let (host, port) = cdp_authority(cdp_url)?;
+    let authority = format!("{host}:{port}");
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let mut stream = bounded(
         "connecting to the CDP endpoint",
         RESOLVE_TIMEOUT,
-        tokio::net::TcpStream::connect(format!("{host}:{port}")),
+        tokio::net::TcpStream::connect(authority.clone()),
     )
     .await
     .with_context(|| format!("targeting the CDP endpoint {authority}"))?;
-    let request =
-        format!("GET /json/version HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\n\r\n");
+    let request = format!("GET {path} HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\n\r\n");
     bounded(
-        "sending the /json/version request",
+        &format!("sending the {path} request"),
         RESOLVE_TIMEOUT,
         stream.write_all(request.as_bytes()),
     )
@@ -186,7 +221,7 @@ async fn resolve_cdp_ws(cdp_url: &str) -> Result<String> {
             let mut chunk = [0u8; 4096];
             let read = stream.read(&mut chunk).await?;
             if read == 0 {
-                bail!("CDP /json/version closed the connection before the reply head");
+                bail!("CDP {path} closed the connection before the reply head");
             }
             raw.extend_from_slice(&chunk[..read]);
             if let Some(head_len) = raw
@@ -197,37 +232,53 @@ async fn resolve_cdp_ws(cdp_url: &str) -> Result<String> {
                 break head_len;
             }
             if raw.len() > MAX_REPLY_HEAD_BYTES {
-                bail!("CDP /json/version reply head exceeds {MAX_REPLY_HEAD_BYTES} bytes");
+                bail!("CDP {path} reply head exceeds {MAX_REPLY_HEAD_BYTES} bytes");
             }
         };
         let head = std::str::from_utf8(&raw[..head_len])
-            .context("CDP /json/version reply head is not UTF-8")?;
+            .with_context(|| format!("CDP {path} reply head is not UTF-8"))?;
         let content_length: usize = header_value(head, "content-length")
-            .context("CDP /json/version reply has no Content-Length")?
+            .with_context(|| format!("CDP {path} reply has no Content-Length"))?
             .parse()
-            .context("CDP /json/version Content-Length is not a number")?;
+            .with_context(|| format!("CDP {path} Content-Length is not a number"))?;
         while raw.len() < head_len + content_length {
             let mut chunk = vec![0u8; head_len + content_length - raw.len()];
             let read = stream.read(&mut chunk).await?;
             if read == 0 {
-                bail!("CDP /json/version closed the connection mid-body");
+                bail!("CDP {path} closed the connection mid-body");
             }
             raw.extend_from_slice(&chunk[..read]);
         }
         raw.truncate(head_len + content_length);
-        String::from_utf8(raw).context("CDP /json/version reply is not UTF-8")
+        String::from_utf8(raw).with_context(|| format!("CDP {path} reply is not UTF-8"))
     };
     let raw = bounded(
-        "reading the /json/version reply",
+        &format!("reading the {path} reply"),
         RESOLVE_TIMEOUT,
         read_reply,
     )
     .await?;
     let body = raw
         .split_once("\r\n\r\n")
-        .context("CDP /json/version reply has no header/body split")?
+        .with_context(|| format!("CDP {path} reply has no header/body split"))?
         .1;
-    let reply: VersionReply = serde_json::from_str(body)
+    Ok(body.to_string())
+}
+
+/// Resolves the CDP endpoint to a `ws://` browser debugger URL.
+///
+/// A `ws://` endpoint is used verbatim. An `http(s)://` endpoint is
+/// resolved first: its `/json/version` is fetched and the reported
+/// `webSocketDebuggerUrl` is used, with the authority replaced by the
+/// endpoint's own (Chromium may report an authority that does not
+/// resolve from the driver's position).
+pub(crate) async fn resolve_cdp_ws(cdp_url: &str) -> Result<String> {
+    if cdp_url.starts_with("ws://") || cdp_url.starts_with("wss://") {
+        return Ok(cdp_url.to_string());
+    }
+    let (host, port) = cdp_authority(cdp_url)?;
+    let body = cdp_http_get(cdp_url, "/json/version").await?;
+    let reply: VersionReply = serde_json::from_str(&body)
         .with_context(|| format!("parsing /json/version body: {body}"))?;
     let ws = reply.web_socket_debugger_url;
     // Keep only the ws path; the authority is the endpoint's own,
@@ -243,7 +294,7 @@ async fn resolve_cdp_ws(cdp_url: &str) -> Result<String> {
 }
 
 /// All text the app currently renders, as innerText of the document.
-async fn app_text(page: &Page) -> Result<String> {
+pub(crate) async fn app_text(page: &Page) -> Result<String> {
     let js = r#"document.body ? document.body.innerText : ''"#;
     let result = bounded(
         "scraping the rendered text",
@@ -310,7 +361,7 @@ async fn shoot(page: &Page, artifacts_dir: &Path, name: &str) -> Result<PathBuf>
     .await
 }
 
-fn truncate(text: &str, max_chars: usize) -> String {
+pub(crate) fn truncate(text: &str, max_chars: usize) -> String {
     if text.chars().count() <= max_chars {
         text.to_string()
     } else {
@@ -320,7 +371,7 @@ fn truncate(text: &str, max_chars: usize) -> String {
 }
 
 /// Runs one JS expression that returns a JSON string.
-async fn eval_json(page: &Page, step: &str, js: &str) -> Result<String> {
+pub(crate) async fn eval_json(page: &Page, step: &str, js: &str) -> Result<String> {
     let result = bounded(step, STEP_TIMEOUT, page.evaluate_expression(js))
         .await
         .with_context(|| format!("{step}: evaluating"))?;
@@ -334,9 +385,14 @@ async fn eval_json(page: &Page, step: &str, js: &str) -> Result<String> {
 /// static HTML cannot show (the restored rows exist only after the
 /// wasm boots). A failure carries the predicate's own last value, so
 /// a never-held predicate reports what it saw.
-async fn wait_until_js(page: &Page, step: &str, js: &str, budget: Duration) -> Result<()> {
+pub(crate) async fn wait_until_js(
+    page: &Page,
+    step: &str,
+    js: &str,
+    budget: Duration,
+) -> Result<()> {
     let deadline = Instant::now() + budget;
-    let mut last = String::new();
+    let mut last;
     loop {
         let value = eval_json(page, step, js).await?;
         if value == "true" {
@@ -351,6 +407,24 @@ async fn wait_until_js(page: &Page, step: &str, js: &str, budget: Duration) -> R
         }
         sleep(Duration::from_millis(500)).await;
     }
+}
+
+/// Reads the app URL's served markup: the static HTML file the SPA
+/// server sends, NOT the live DOM (which the wasm has already
+/// mutated). The page fetches its own URL under awaitPromise, so no
+/// HTTP client stack joins the driver.
+async fn served_html(page: &Page, step: &str) -> Result<String> {
+    let params = EvaluateParams::builder()
+        .expression("fetch(window.location.href).then(r => r.text())")
+        .await_promise(true)
+        .build()
+        .map_err(anyhow::Error::msg)?;
+    let result = bounded(step, STEP_TIMEOUT, page.evaluate_expression(params))
+        .await
+        .with_context(|| format!("{step}: evaluating"))?;
+    result
+        .into_value()
+        .with_context(|| format!("{step}: non-string result"))
 }
 
 /// Clicks the element with `id` (the app's nav buttons and primary
@@ -762,14 +836,21 @@ async fn sweep_pages(page: &Page, artifacts_dir: &Path, tag: &str, view: View) -
             bail!("nav_geometry: {tag} {page_id}");
         }
         if *page_id == "multisig" || *page_id == "sign" {
-            let bounds = eval_json(page, "primary_action_in_viewport", &format!(r#"(() => {{
+            // The page's sections render on the wasm's schedule, and
+            // under load a nav click can outrun the boot: the action's
+            // viewport check polls briefly instead of sampling once,
+            // reporting the last bounds if it never settles.
+            wait_until_js(
+                page,
+                "primary_action_in_viewport",
+                &format!(r#"(() => {{
                 window.scrollTo(0,0);
                 const r = document.getElementById('{page_id}-action').getBoundingClientRect();
-                return r.height > 0 && r.top >= 0 && r.bottom <= innerHeight ? 'ok' : String(r.bottom);
-            }})()"#)).await?;
-            if bounds != "ok" {
-                bail!("primary_action_in_viewport: {tag} {page_id} bottom {bounds}");
-            }
+                return r.height > 0 && r.top >= 0 && r.bottom <= innerHeight ? 'true' : String(r.bottom);
+            }})()"#),
+                Duration::from_secs(15),
+            )
+            .await?;
             println!("[ok] primary_action_in_viewport: {tag} {page_id}");
         }
         let path = shoot_full_view(
@@ -803,6 +884,34 @@ async fn click_row_remove(page: &Page, container_id: &str, row: usize) -> Result
     let reply = eval_json(page, &format!("removing row {row} of #{container_id}"), &js).await?;
     if reply == "MISSING" {
         bail!("no remove control on row {row} of #{container_id}");
+    }
+    Ok(())
+}
+
+/// Clicks the Nth row's move arrow ("up" or "down") of a group.
+async fn click_row_move(page: &Page, container_id: &str, row: usize, arrow: &str) -> Result<()> {
+    let js = format!(
+        r#"(() => {{
+            const rows = document.querySelectorAll('#{container_id} .row-grid');
+            if (rows.length <= {row}) return "MISSING";
+            const button = rows[{row}].querySelector('.row-move-{arrow}');
+            if (!button) return "MISSING";
+            if (button.disabled) return "DISABLED";
+            button.click();
+            return "ok";
+        }})()"#
+    );
+    let reply = eval_json(
+        page,
+        &format!("moving row {row} {arrow} of #{container_id}"),
+        &js,
+    )
+    .await?;
+    if reply == "MISSING" {
+        bail!("no {arrow} arrow on row {row} of #{container_id}");
+    }
+    if reply == "DISABLED" {
+        bail!("the {arrow} arrow on row {row} of #{container_id} is disabled");
     }
     Ok(())
 }
@@ -859,6 +968,26 @@ async fn select_option(page: &Page, id: &str, label: &str) -> Result<()> {
     Ok(())
 }
 
+/// Changes the chain profile through the header select and confirms
+/// the populated-draft gate when it appears (the round-14 finding:
+/// the gate reverts the select and asks; confirming applies the
+/// change and clears). The legs that need a switch APPLIED
+/// regardless of draft state share this; the gate's own dedicated
+/// leg drives the two answers by hand.
+async fn switch_profile_confirmed(page: &Page, label: &str) -> Result<()> {
+    select_option(page, "chain-profile", label).await?;
+    let gated = eval_json(
+        page,
+        "profile gate visibility",
+        "String(!document.getElementById('profile-gate').hidden)",
+    )
+    .await?;
+    if gated == "true" {
+        click_id(page, "profile-gate-switch").await?;
+    }
+    Ok(())
+}
+
 async fn appended_verdict_layers(page: &Page, panel: &str, case: &str) -> Result<()> {
     let js = format!(
         "Array.from(document.querySelectorAll('#{panel}-result .report-block .verdict .layer'), p => p.textContent).join('|')"
@@ -885,11 +1014,27 @@ async fn authorization_review(page: &Page, fee: &str) -> Result<()> {
         ("Output 0 (sats)", "1000"),
         ("Output 0 script", "51"),
         ("Total outputs (sats)", "1000"),
-        ("Fee (sats)", fee),
     ] {
         if row_value(page, "sign-result", label).await?.as_deref() != Some(expected) {
             bail!("authorization_amounts_and_fee: {label}");
         }
+    }
+    // The fee figure carries BOTH units when exact (grouped sats plus
+    // the sats/vByte rate), and names what is missing when it is
+    // unknown; the caller pins the exact string either way. On an
+    // unsigned transaction the rate is labeled estimated (the
+    // round-14 finding); the sats figure stays exact.
+    let fee_value = row_value(page, "sign-result", "Fee")
+        .await?
+        .unwrap_or_else(|| "(no Fee row)".to_string());
+    if fee_value != fee
+        && !(fee_value.starts_with("1,000 sats (")
+            && fee_value.contains("sats/vByte")
+            && fee_value.ends_with("the signed transaction is larger)"))
+    {
+        bail!(
+            "authorization_amounts_and_fee: Fee shows {fee_value:?}, expected {fee:?} or the dual-unit estimated form"
+        );
     }
     if eval_json(page, "review_before_sign", "String(document.querySelector('#sign-result').getBoundingClientRect().bottom <= document.querySelector('#sign-action').getBoundingClientRect().top)").await? != "true" { bail!("review_before_sign"); }
     println!("[ok] authorization_amounts_and_fee ({fee}), review_before_sign");
@@ -970,6 +1115,120 @@ async fn analysis_refusal(page: &Page, case: &str, field: &str, message: &str) -
 
 const PARENT: &str = "020000000111111111111111111111111111111111111111111111111111111111111111110000000000fdffffff01905f010000000000015100000000";
 
+/// The parent's child in the analysis legs: its first input spends
+/// PARENT's output 0 (90,000 sats, the OP_TRUE script), its second a
+/// stand-in outpoint (0x22...). The prevout-fill leg loads THIS tx
+/// into the builder and pastes PARENT as the paying transaction.
+const CHILD: &str = "020000000243216298371094a37f5b7d6bd31f5cd35a540843d6c216a13e3d1febbf341c8b0000000000fdffffff22222222222222222222222222222222222222222222222222222222222222220000000000fdffffff01486b010000000000015100000000";
+
+/// The mock explorer's request count, read through the page (the
+/// count endpoint is same-origin and never counts itself).
+async fn mock_count(page: &Page, spa_url: &str, step: &str) -> Result<u64> {
+    let base = spa_url.trim_end_matches('/');
+    let js = format!(r#"fetch("{base}/mock-esplora/_count").then(r => r.text())"#);
+    let raw = eval_json(page, step, &js).await?;
+    raw.trim()
+        .parse::<u64>()
+        .with_context(|| format!("the mock request count {raw:?} is not a number"))
+}
+
+/// The balance strip's fee figure, parsed out of the strip line
+/// itself (the "Fee: N sats" note at the exact basis, the
+/// "Estimated fee so far: N sats" note at the estimate basis): the
+/// legs pin relationships against the draft's own computed fee,
+/// never a hand-computed constant.
+async fn strip_fee_sats(page: &Page, step: &str) -> Result<u64> {
+    let line = eval_json(
+        page,
+        step,
+        "document.getElementById('tx-balance-line').textContent",
+    )
+    .await?;
+    let fee = line
+        .split("Estimated fee so far: ")
+        .nth(1)
+        .or_else(|| line.split(" \u{b7} Fee: ").nth(1))
+        .with_context(|| format!("the strip line names no fee: {line:?}"))?
+        .split(' ')
+        .next()
+        .context("the fee figure is missing")?;
+    fee.replace(',', "")
+        .parse::<u64>()
+        .with_context(|| format!("the fee figure {fee:?} is not a number"))
+}
+
+/// The panel's explicit OPEN: clicks the toggle only when the panel
+/// is hidden. The panel persists across balance states now (it
+/// stays open at balanced), so a blind click would close it.
+async fn ensure_suggest_open(page: &Page, step: &str) -> Result<()> {
+    let hidden = eval_json(
+        page,
+        step,
+        "String(document.getElementById('tx-suggest-panel').hidden)",
+    )
+    .await?;
+    if hidden == "true" {
+        click_id(page, "tx-suggest-toggle").await?;
+    }
+    wait_until_js(
+        page,
+        step,
+        "String(!document.getElementById('tx-suggest-panel').hidden)",
+        Duration::from_secs(30),
+    )
+    .await?;
+    Ok(())
+}
+
+/// The panel's explicit CLOSE: clicks the toggle only when the panel
+/// is open (the chosen rate selection is a persisted draft pref and
+/// survives the close).
+async fn ensure_suggest_closed(page: &Page, step: &str) -> Result<()> {
+    let hidden = eval_json(
+        page,
+        step,
+        "String(document.getElementById('tx-suggest-panel').hidden)",
+    )
+    .await?;
+    if hidden != "true" {
+        click_id(page, "tx-suggest-toggle").await?;
+    }
+    wait_until_js(
+        page,
+        step,
+        "String(document.getElementById('tx-suggest-panel').hidden)",
+        Duration::from_secs(30),
+    )
+    .await?;
+    Ok(())
+}
+
+/// The app's grouped digit form (comma thousands separators), for
+/// building the exact strings the panel renders.
+fn grouped(sats: u64) -> String {
+    let digits = sats.to_string();
+    let mut grouped = String::new();
+    for (at, digit) in digits.chars().enumerate() {
+        if at > 0 && (digits.len() - at).is_multiple_of(3) {
+            grouped.push(',');
+        }
+        grouped.push(digit);
+    }
+    grouped
+}
+
+/// The panel's shortened address form: head and tail around an
+/// ellipsis, whole when short (the UI's own rule).
+fn shortened(address: &str) -> String {
+    let chars: Vec<char> = address.chars().collect();
+    if chars.len() <= 18 {
+        return address.to_string();
+    }
+    let head: String = chars[..10].iter().collect();
+    let tail: String = chars[chars.len() - 8..].iter().collect();
+    format!("{head}\u{2026}{tail}")
+}
+
 async fn trace_semantics(page: &Page) -> Result<()> {
     click_id(page, "nav-trace").await?;
     for (case, script, badge, reason) in [
@@ -1041,6 +1300,27 @@ async fn trace_semantics(page: &Page) -> Result<()> {
     ] {
         expect_in("trace_empty_vector", fact, &text)?;
     }
+    // The completed trace's next action is honest about what the
+    // trace did AND about the page's standalone context (the
+    // round-14 finding): it names what the standalone result
+    // establishes and what full validation still needs, and never
+    // refers to "this transaction in Analysis" -- the page has no
+    // transaction to take anywhere.
+    let next_action = eval_json(
+        page,
+        "trace next action",
+        "document.querySelector('#trace-result .verdict .next-action').textContent",
+    )
+    .await?;
+    if next_action.contains("Analysis") || next_action.contains("Verify the full spend") {
+        bail!("trace next action assumes a transaction exists: {next_action:?}");
+    }
+    for fact in [
+        "This trace ran on the script alone.",
+        "Full spend validation also needs the transaction and its previous outputs.",
+    ] {
+        expect_in("trace next action", fact, &next_action)?;
+    }
     let evidence = eval_json(
         page,
         "trace_empty_vector",
@@ -1055,6 +1335,54 @@ async fn trace_semantics(page: &Page) -> Result<()> {
     click_row_remove(page, "trace-stack-rows", 1).await?;
     click_row_remove(page, "trace-stack-rows", 0).await?;
     println!("[ok] trace_empty_vector, trace_invalid_row_focus");
+    Ok(())
+}
+
+/// The trace stack's blank row is CONTENT (the round-12 finding): a
+/// blank cell is an empty byte vector, so the row persists, restores
+/// after a reload, and the restored draft runs the SAME verdict.
+/// Script 7551 (OP_DROP OP_1) succeeds with one blank stack item;
+/// losing the row would fail with a stack underflow instead.
+async fn trace_blank_stack_survives_reload(page: &Page) -> Result<()> {
+    click_id(page, "nav-trace").await?;
+    set_value(page, "trace-script", "7551").await?;
+    click_id(page, "trace-add-stack-item").await?;
+    click_id(page, "trace-action").await?;
+    let badge = eval_json(
+        page,
+        "trace_blank_stack_before_reload",
+        "document.querySelector('#trace-result .badge').textContent",
+    )
+    .await?;
+    if badge != "Standalone execution completed" {
+        bail!("trace_blank_stack_before_reload: {badge}");
+    }
+    bounded("trace blank stack reload", STEP_TIMEOUT, page.reload()).await?;
+    wait_until_js(
+        page,
+        "trace_blank_stack_restored",
+        r#"String(document.querySelectorAll('#trace-stack-rows input').length === 1 && document.querySelectorAll('#trace-stack-rows input')[0].value === '')"#,
+        STEP_TIMEOUT,
+    )
+    .await?;
+    click_id(page, "nav-trace").await?;
+    click_id(page, "trace-action").await?;
+    let badge = eval_json(
+        page,
+        "trace_blank_stack_after_reload",
+        "document.querySelector('#trace-result .badge').textContent",
+    )
+    .await?;
+    if badge != "Standalone execution completed" {
+        bail!("trace_blank_stack_after_reload: {badge}");
+    }
+    println!(
+        "[ok] trace_blank_stack_survives_reload: the blank stack row restored and the trace ran the same completed verdict before and after the reload"
+    );
+    // Leave no blank row behind: the later draft legs read the stack
+    // group's first input.
+    click_row_remove(page, "trace-stack-rows", 0).await?;
+    set_value(page, "trace-script", "").await?;
     Ok(())
 }
 
@@ -1104,7 +1432,7 @@ async fn replay_and_drafts(page: &Page) -> Result<()> {
             "BTC mainnet → XBT replay blocked",
         ),
     ] {
-        select_option(page, "chain-profile", profile).await?;
+        switch_profile_confirmed(page, profile).await?;
         select_option(page, "analysis-kind", "Replay").await?;
         set_value(page, "analysis-tx", PARENT).await?;
         set_value(page, "analysis-tx-b", second).await?;
@@ -1172,7 +1500,9 @@ async fn replay_and_drafts(page: &Page) -> Result<()> {
             .await?
             .context("missing XBT verdict")?;
         let expected = if size > limit {
-            format!("Output 0 ({size} bytes) exceeds the XBT {kind} limit ({limit} bytes)")
+            format!(
+                "Output 0 ({size} bytes) exceeds the XBT {kind} limit ({limit} bytes)"
+            )
         } else {
             "No modeled output-size restriction violated".to_owned()
         };
@@ -1253,22 +1583,133 @@ async fn replay_and_drafts(page: &Page) -> Result<()> {
     click_id(page, "trace-add-stack-item").await?;
     set_row_input(page, "trace-stack-rows", 0, 0, "aa").await?;
     set_value(page, "analysis-target", "37").await?;
-    for id in ["open-wif", "sign-wif", "verify-data-secret"] {
+    for id in [
+        "open-wif",
+        "sign-wif",
+        "verify-data-secret",
+        "seed-import-words",
+        "seed-passphrase",
+        "seed-passphrase-applied",
+        // The seed workbench's four-tab secrets (the mnemonic's
+        // reveal pair, the applied passphrase carry, the hex paste of
+        // user randomness, the BIP 39 seed hex, the root key, the
+        // encoding card's private half, the derivation's account
+        // encoding, and the BIP 85 child output) join the sweep: none
+        // reaches a storage key.
+        "seed-hex-paste",
+        "seed-entropy-hex",
+        "seed-supplemental-hex",
+        "seed-seedhex",
+        "seed-root-xprv",
+        "seed-encode-priv",
+        "seed-account-enc-priv",
+        "seed-bip85-output",
+        // The tx loader joins the sweep (the round-23 fix): the raw
+        // loader's draft is parse-gated now, so a pasted secret or
+        // any other undecodable text reaches no storage key.
+        "tx-load-hex",
+    ] {
         set_value(page, id, "private-sentinel").await?;
     }
-    if eval_json(page,"secret_field_exclusion","String(JSON.stringify(localStorage).includes('private-sentinel') || document.body.textContent.includes('private-sentinel'))").await? != "false" {
+    // The round-19 case: the published xprv pasted into the PUBLIC
+    // xpub field (the published pair's common mistake) reaches no
+    // storage key either -- the parse boundary stores only a parsed
+    // xpub -- and the live verdict names the mistake.
+    set_value(page, "new-xpub", V1_XPRV).await?;
+    let xprv_needle = serde_json::to_string(V1_XPRV)?;
+    if eval_json(
+        page,
+        "secret_field_exclusion",
+        &format!(
+            "String(JSON.stringify(localStorage).includes('private-sentinel') || document.body.textContent.includes('private-sentinel') || JSON.stringify(localStorage).includes({xprv_needle}) || document.body.textContent.includes({xprv_needle}))"
+        ),
+    )
+    .await?
+        != "false"
+    {
         bail!("secret_field_exclusion");
     }
-    println!("[ok] secret_field_exclusion");
+    println!("[ok] secret_field_exclusion (the xprv-into-xpub paste included)");
+    // The loader's sentinel typing above cleared the loaded draft
+    // (an edit into the raw loader is a draft edit: the note hides
+    // and the shared invalidation resets the rows) -- the reload
+    // legs below read the restored draft, so the PARENT loads again.
+    set_value(page, "tx-load-hex", PARENT).await?;
+    click_id(page, "tx-load-button").await?;
+    // The round-21 kind-swap case: the fixture WIF pasted into the
+    // PUBLIC Data field while "Public key" is selected reaches no
+    // storage key (the kind-aware gate refuses the secret shape under
+    // EVERY kind), and switching the kind to the secret one (WIF)
+    // renders the live refusal with the field's visible control
+    // focused while the text stays for correcting.
+    const FIXTURE_WIF: &str = "KwDiBf89QgGbjEhKnhXJuH7LrciVrZi3qYjgd9M7rFU73sVHnoWn";
+    let wif_needle = serde_json::to_string(FIXTURE_WIF)?;
+    click_id(page, "nav-verify").await?;
+    select_option(page, "verify-kind", "Public key").await?;
+    set_value(page, "verify-data", FIXTURE_WIF).await?;
+    if eval_json(
+        page,
+        "verify kind swap storage absent",
+        &format!(
+            "String(localStorage.getItem('anvil-ui-1:verify-data') === null && !JSON.stringify(localStorage).includes({wif_needle}))"
+        ),
+    )
+    .await?
+        != "true"
+    {
+        bail!("verify_kind_swap_storage_absent");
+    }
+    select_option(page, "verify-kind", "WIF").await?;
+    wait_until_js(
+        page,
+        "verify kind swap refusal",
+        r"(() => {
+            const panel = document.getElementById('verify-result');
+            if (panel.hidden) return 'panel hidden';
+            const text = panel.textContent;
+            if (!text.includes('This looks like a private key in a field that may persist.')) return 'conclusion ' + text.slice(0, 160);
+            if (!text.includes('It will not be saved.')) return 'reason';
+            if (!text.includes('Clear it, or move it to the password-style field.')) return 'next action';
+            if (document.activeElement !== document.getElementById('verify-data-secret')) return 'focus';
+            if (document.getElementById('verify-data').value !== 'KwDiBf89QgGbjEhKnhXJuH7LrciVrZi3qYjgd9M7rFU73sVHnoWn') return 'text not preserved';
+            return 'true';
+        })()",
+        Duration::from_secs(30),
+    )
+    .await?;
+    println!(
+        "[ok] verify_kind_swap_refusal: the WIF pasted under the pubkey kind stored nothing, the kind switch names it live, the visible control takes the focus"
+    );
     for (case, reset) in [
         ("navigation_reload_all_kinds", false),
         ("profile_navigation_reload_all_kinds", true),
     ] {
         if reset {
-            for id in ["open-wif", "sign-wif", "verify-data-secret"] {
+            for id in [
+                "open-wif",
+                "sign-wif",
+                "verify-data-secret",
+                "seed-import-words",
+                "seed-passphrase",
+                // The tx loader joins the sweep here too (the
+                // round-23 fix): the gate must hold on the
+                // profile-switch path as well.
+                "tx-load-hex",
+            ] {
                 set_value(page, id, "private-sentinel").await?;
             }
-            select_option(page, "chain-profile", "BTC mainnet").await?;
+            // The round-19 paste again: the gate must hold on the
+            // profile-switch path too (the switch clears the drafts;
+            // the xprv never had a key to clear).
+            set_value(page, "new-xpub", V1_XPRV).await?;
+            switch_profile_confirmed(page, "BTC mainnet").await?;
+        }
+        // The method choice (the non-reset case): a NON-default radio
+        // (Paste) is chosen BEFORE the reload, so the restore has a
+        // choice to bring back. The reset case's switch clears it
+        // (D-2-2), and the markup default stands after the reload.
+        if !reset {
+            click_id(page, "tx-fill-method-paste").await?;
         }
         click_id(
             page,
@@ -1288,22 +1729,205 @@ async fn replay_and_drafts(page: &Page) -> Result<()> {
         )
         .await?;
         let expression = if reset {
-            "p('chain-profile')==='Mainnet' && !p('new-pubkey') && !p('analysis-tx') && p('analysis-kind')!=='Replay' && p('analysis-target')==='1' && !document.querySelector('.row-grid') && document.querySelector('#tx-load-note').hidden"
+            "p('chain-profile')==='Mainnet' && !p('new-pubkey') && !p('analysis-tx') && p('analysis-kind')!=='Replay' && p('analysis-target')==='1' && p('verify-data')==='' && !document.querySelector('.row-grid') && document.querySelector('#tx-load-note').hidden && document.getElementById('tx-fill-method-fetch').checked && !document.getElementById('tx-fill-method-paste').checked"
         } else {
-            "p('chain-profile')==='Xbt' && p('new-pubkey').length===66 && p('analysis-tx').length===122 && p('analysis-kind')==='Replay' && p('analysis-target')==='37' && document.querySelector('#trace-stack-rows input')?.value==='aa' && document.querySelector('#tx-input-rows .row-grid') && !document.querySelector('#tx-load-note').hidden"
+            "p('chain-profile')==='Xbt' && p('new-pubkey').length===66 && p('analysis-tx').length===122 && p('analysis-kind')==='Replay' && p('analysis-target')==='37' && p('verify-data')==='' && document.querySelector('#trace-stack-rows input')?.value==='aa' && document.querySelector('#tx-input-rows .row-grid') && !document.querySelector('#tx-load-note').hidden && document.getElementById('tx-fill-method-paste').checked && !document.getElementById('tx-fill-method-fetch').checked"
         };
-        let result = eval_json(page,case,&format!("(() => {{ const p=id=>document.getElementById(id).value; return String(!JSON.stringify(localStorage).includes('private-sentinel') && [...document.querySelectorAll('input[type=password]')].every(i=>!i.value) && {expression}); }})()" )).await?;
-        if result != "true" {
-            bail!("{case}: {result}");
-        }
+        // The reload's restore applies after the wasm boots; wait the
+        // assertion out instead of sampling it once (same assertion,
+        // bounded).
+        wait_until_js(
+            page,
+            case,
+            &format!("(() => {{ const p=id=>document.getElementById(id).value; return String(!JSON.stringify(localStorage).includes('private-sentinel') && !JSON.stringify(localStorage).includes({wif_needle}) && !JSON.stringify(localStorage).includes({xprv_needle}) && [...document.querySelectorAll('input[type=password]')].every(i=>!i.value) && {expression}); }})()" ),
+            STEP_TIMEOUT,
+        )
+        .await
+        .map_err(|error| anyhow!("{case}: the reload assertion never held: {error:#}"))?;
         println!("[ok] {case}");
     }
     println!("[ok] visible_verdict_layers, address_layers");
+    // The round-21 boot purge: a PRE-FIX build stored the WIF under
+    // the verify-data key (the kind-swap leak's leftovers, saved as a
+    // public draft under a stale kind selection). Seeding the key
+    // directly replays that storage; the boot's prune pass drops it
+    // before any restore, count, or page ever sees it. The inject
+    // waits for THIS page's boot marker first: a boot still in
+    // flight could purge the seeded key on the old page, and the
+    // reload's own purge (with its note) would never run.
+    click_id(page, "nav-verify").await?;
+    wait_until_js(
+        page,
+        "booted page before the purge inject",
+        "String(document.querySelectorAll('.navlink.active').length === 1)",
+        STEP_TIMEOUT,
+    )
+    .await?;
+    eval_json(
+        page,
+        "seed the pre-fix stored WIF",
+        &format!("(localStorage.setItem('anvil-ui-1:verify-data', {wif_needle}), 'ok')"),
+    )
+    .await?;
+    bounded("pre-fix WIF reload", STEP_TIMEOUT, page.reload()).await?;
+    wait_until_js(
+        page,
+        "pre-fix WIF boot marker",
+        "String(document.querySelectorAll('#chain-profile option').length === 6)",
+        STEP_TIMEOUT,
+    )
+    .await?;
+    wait_until_js(
+        page,
+        "verify_data_wif_boot_purge",
+        &format!(
+            r"String(localStorage.getItem('anvil-ui-1:verify-data') === null && document.getElementById('verify-data').value === '' && !JSON.stringify(localStorage).includes({wif_needle}))"
+        ),
+        Duration::from_secs(30),
+    )
+    .await?;
+    println!(
+        "[ok] verify_data_wif_boot_purge: the pre-fix stored WIF is purged at boot before any restore sees it"
+    );
+    // The purge is not silent (the round-23 finding): the boot note
+    // renders ONCE on the profile-note strip, naming the count and
+    // the secret-shaped class, never the values.
+    wait_until_js(
+        page,
+        "the boot purge names itself once",
+        &format!(
+            r#"(() => {{
+            const note = document.getElementById('profile-note');
+            if (note.hidden) return "note hidden";
+            const text = note.textContent;
+            if (!text.includes("Removed 1 saved draft at boot")) return "note " + text;
+            if (!text.includes("secret-shaped key material is never kept")) return "note " + text;
+            if (document.body.textContent.split("Removed 1 saved draft at boot").length - 1 !== 1) return "not once";
+            if (JSON.stringify(localStorage).includes({wif_needle})) return "the WIF came back";
+            return "true";
+        }})()"#
+        ),
+        Duration::from_secs(30),
+    )
+    .await?;
+    println!(
+        "[ok] boot_purge_note: the silent purge names itself once -- the count and the secret-shaped class, never the values"
+    );
+    Ok(())
+}
+
+/// The tx loader's secret-persistence gate (the round-23 finding):
+/// a WIF pasted into the Create/Edit Transaction raw loader renders
+/// the live refusal naming the field, reaches no storage key, and
+/// after a reload the paste is gone (no restore, no key, no echo
+/// anywhere); a pre-fix session's stored WIF under the loader's key
+/// is purged at boot, with the boot note naming the purge.
+async fn tx_loader_secret_legs(page: &Page) -> Result<()> {
+    const FIXTURE_WIF: &str = "KwDiBf89QgGbjEhKnhXJuH7LrciVrZi3qYjgd9M7rFU73sVHnoWn";
+    let wif_needle = serde_json::to_string(FIXTURE_WIF)?;
+    click_id(page, "nav-create-tx").await?;
+    // A clean slate for the loader: whatever draft an earlier leg
+    // left in the field dies here (its key goes with the empty
+    // value's prune).
+    set_value(page, "tx-load-hex", "").await?;
+    // The paste: the live refusal names the field on the very input
+    // event, the text stays for correcting, and nothing stores.
+    set_value(page, "tx-load-hex", FIXTURE_WIF).await?;
+    wait_until_js(
+        page,
+        "tx loader WIF live refusal",
+        &format!(
+            r#"(() => {{
+            const note = document.getElementById('tx-load-note');
+            if (note.hidden) return "refusal hidden";
+            const text = note.textContent;
+            if (!text.includes("This looks like a private key or seed phrase, not a transaction.")) return "shape " + text;
+            if (!text.includes("Nothing pasted into the raw transaction field is stored unless it decodes as a transaction.")) return "promise " + text;
+            if (document.getElementById('tx-load-hex').value !== 'KwDiBf89QgGbjEhKnhXJuH7LrciVrZi3qYjgd9M7rFU73sVHnoWn') return "text not preserved";
+            if (localStorage.getItem('anvil-ui-1:tx-load-hex') !== null) return "the WIF draft stored";
+            if (JSON.stringify(localStorage).includes({wif_needle})) return "the WIF reached storage";
+            return "true";
+        }})()"#
+        ),
+        Duration::from_secs(30),
+    )
+    .await?;
+    println!(
+        "[ok] tx_loader_wif_live_refusal: the loader names the secret shape live, keeps the text for correcting, stores nothing"
+    );
+    // The reload: the paste is gone -- no key, no restore, no echo
+    // in storage or body, and no stale refusal over an empty field.
+    // The predicate includes the boot marker (the nav's active link
+    // is wired during the wasm boot): an unbooted page's static DOM
+    // holds all these facts too, and the next leg's inject must
+    // never race a boot still in flight.
+    bounded("tx loader WIF reload", STEP_TIMEOUT, page.reload()).await?;
+    wait_until_js(
+        page,
+        "tx loader WIF boot marker",
+        "String(document.querySelectorAll('.navlink.active').length === 1)",
+        STEP_TIMEOUT,
+    )
+    .await?;
+    wait_until_js(
+        page,
+        "tx_loader_wif_gone",
+        &format!(
+            r#"String(document.querySelectorAll('.navlink.active').length === 1 && document.getElementById('tx-load-hex').value === '' && localStorage.getItem('anvil-ui-1:tx-load-hex') === null && !JSON.stringify(localStorage).includes({wif_needle}) && !document.body.textContent.includes('KwDiBf89') && document.getElementById('tx-load-note').hidden)"#
+        ),
+        Duration::from_secs(30),
+    )
+    .await?;
+    println!(
+        "[ok] tx_loader_wif_gone: after the reload the WIF is nowhere -- field, storage, and body all clean"
+    );
+    // The pre-fix storage replay under the LOADER's key: seeding the
+    // key directly replays what a pre-fix session stored; the boot
+    // prune purges it, and the boot note names the purge once. The
+    // page is fully booted (the marker above), so no in-flight boot
+    // can purge the seeded key before the reload does it on the
+    // fresh page.
+    eval_json(
+        page,
+        "seed the pre-fix stored WIF in the loader key",
+        &format!("(localStorage.setItem('anvil-ui-1:tx-load-hex', {wif_needle}), 'ok')"),
+    )
+    .await?;
+    bounded("loader pre-fix WIF reload", STEP_TIMEOUT, page.reload()).await?;
+    wait_until_js(
+        page,
+        "loader pre-fix WIF boot marker",
+        "String(document.querySelectorAll('#chain-profile option').length === 6)",
+        STEP_TIMEOUT,
+    )
+    .await?;
+    wait_until_js(
+        page,
+        "tx_loader_wif_boot_purge",
+        &format!(
+            r#"(() => {{
+            if (localStorage.getItem('anvil-ui-1:tx-load-hex') !== null) return "the key stayed";
+            if (document.getElementById('tx-load-hex').value !== '') return "restored";
+            if (JSON.stringify(localStorage).includes({wif_needle})) return "the WIF came back";
+            const note = document.getElementById('profile-note');
+            if (note.hidden) return "the boot note did not render";
+            const text = note.textContent;
+            if (!text.includes("Removed 1 saved draft at boot")) return "note " + text;
+            if (!text.includes("secret-shaped")) return "note " + text;
+            if (document.body.textContent.split("Removed 1 saved draft at boot").length - 1 !== 1) return "not once";
+            return "true";
+        }})()"#
+        ),
+        Duration::from_secs(30),
+    )
+    .await?;
+    println!(
+        "[ok] tx_loader_wif_boot_purge: the pre-fix stored WIF under the loader's key is purged at boot, the note names the purge once"
+    );
     Ok(())
 }
 
 async fn paired_and_handoff_checks(page: &Page) -> Result<()> {
-    const CHILD: &str = "020000000243216298371094a37f5b7d6bd31f5cd35a540843d6c216a13e3d1febbf341c8b0000000000fdffffff22222222222222222222222222222222222222222222222222222222222222220000000000fdffffff01486b010000000000015100000000";
     const OLD: &str = "020000000211111111111111111111111111111111111111111111111111111111111111110000000000fdffffff22222222222222222222222222222222222222222222222222222222222222220000000000fdffffff011873010000000000015100000000";
     const NEW: &str = "020000000111111111111111111111111111111111111111111111111111111111111111110000000000fdffffff01084c010000000000015100000000";
     const UNSUPPORTED: &str = "cHNidP8BAD0CAAAAARERERERERERERERERERERERERERERERERERERERERERAAAAAAD9////AZBfAQAAAAAAAVEAAAAAAAEBCqCGAQAAAAAAAVEAAA==";
@@ -1320,6 +1944,41 @@ async fn paired_and_handoff_checks(page: &Page) -> Result<()> {
         "Check each previous output amount",
     )
     .await?;
+    // The fee report's rate honesty (the round-14 finding): PARENT is
+    // unsigned, so the rate rides the unsigned size and is labeled
+    // estimated while the sats figure stays exact.
+    set_value(page, "analysis-prevouts", "100000").await?;
+    click_id(page, "analysis-action").await?;
+    let analysis_fee_row = row_value(page, "analysis-result", "Fee")
+        .await?
+        .context("missing analysis Fee row")?;
+    if !(analysis_fee_row.starts_with("10,000 sats (")
+        && analysis_fee_row.contains(
+            "sats/vByte, estimated: the unsigned size; the signed transaction is larger)",
+        ))
+    {
+        bail!("analysis_fee_unsigned_rate: {analysis_fee_row:?}");
+    }
+    // The Conclusion's two-fact split (the round-15 finding): the
+    // exact sats, then the estimated rate as its own sentence; the
+    // long qualification stays only on the Fee row above.
+    let conclusion = eval_json(
+        page,
+        "analysis fee conclusion",
+        r#"document.querySelector('#analysis-result .verdict .conclusion')?.textContent ?? "missing""#,
+    )
+    .await?;
+    if conclusion
+        != "The fee is exactly 10,000 sats. The fee rate is estimated from the unsigned transaction size."
+    {
+        bail!("analysis_fee_conclusion_split: {conclusion:?}");
+    }
+    println!(
+        "[ok] analysis_fee_conclusion_split: the Conclusion states the exact sats and the estimated rate as two clean statements"
+    );
+    println!(
+        "[ok] analysis_fee_unsigned_rate: the rate is labeled estimated over the unsigned size, the sats figure exact"
+    );
     select_option(page, "analysis-kind", "Dust").await?;
     set_value(page, "analysis-tx", &PARENT.replace("905f0100", "01000000")).await?;
     click_id(page, "analysis-action").await?;
@@ -1719,7 +2378,7 @@ pub async fn run(targets: Targets, expected: FixtureExpectation) -> Result<()> {
         }
     });
     let target = CreateTargetParams::builder()
-        .url(targets.spa_url.clone())
+        .url("about:blank")
         .build()
         .map_err(anyhow::Error::msg)
         .context("building create-target params")?;
@@ -1729,18 +2388,35 @@ pub async fn run(targets: Targets, expected: FixtureExpectation) -> Result<()> {
         browser.new_page(target),
     )
     .await?;
-    eprintln!("[driver] page open, waiting for the app to render");
+    eprintln!("[driver] page shell open");
 
     // The page's console + unhandled-exception feeds, buffered by
-    // their CDP subscriptions and read only when a step fails.
-    let mut console = page
-        .event_listener::<EventConsoleApiCalled>()
-        .await
-        .context("subscribing to the page console feed")?;
-    let mut exceptions = page
-        .event_listener::<EventExceptionThrown>()
-        .await
-        .context("subscribing to the page exception feed")?;
+    // their CDP subscriptions and read only when a step fails. Both
+    // subscriptions are bounded: a half-dead CDP socket hangs the
+    // await forever otherwise, and a hung driver names nothing.
+    let mut console = bounded(
+        "subscribing to the page console feed",
+        STEP_TIMEOUT,
+        page.event_listener::<EventConsoleApiCalled>(),
+    )
+    .await?;
+    let mut exceptions = bounded(
+        "subscribing to the page exception feed",
+        STEP_TIMEOUT,
+        page.event_listener::<EventExceptionThrown>(),
+    )
+    .await?;
+    eprintln!("[driver] cdp feeds subscribed");
+
+    // Now that the feeds subscribe BEFORE the app loads, a boot panic
+    // lands in the console feed and the failure report names it.
+    eprintln!("[driver] loading the app, waiting for the wasm to boot");
+    let goto = NavigateParams::builder()
+        .url(targets.spa_url.clone())
+        .build()
+        .map_err(anyhow::Error::msg)
+        .context("building navigate params")?;
+    bounded("loading the app page", STEP_TIMEOUT, page.goto(goto)).await?;
 
     // Deterministic viewports: desktop first (1280x900, above the
     // row-grid breakpoint), the mobile sweep re-emulates later.
@@ -1752,7 +2428,7 @@ pub async fn run(targets: Targets, expected: FixtureExpectation) -> Result<()> {
     apply_view(&page, view).await?;
 
     // Load: the wasm boots and the permanent nav renders (D-2-1); all
-    // ten capability pages are listed at once.
+    // eleven pages are listed at once.
     let text = waited(
         "load",
         &page,
@@ -1763,17 +2439,255 @@ pub async fn run(targets: Targets, expected: FixtureExpectation) -> Result<()> {
     )
     .await?;
     expect_in("load", "Open Wallet", &text)?;
+    expect_in("load", "Seed Generation", &text)?;
     expect_in("load", "MultiSig Address", &text)?;
     expect_in("load", "Create/Edit Transaction", &text)?;
     expect_in("load", "Script Trace", &text)?;
     expect_in("load", "Chain profile", &text)?;
+    // The nav text above is static HTML that renders before the wasm
+    // runs. The nav's active link is wired early in the boot, so that
+    // class is the proof the wiring (nav listeners included) is
+    // live; without it a loaded machine can outrun the sweep's first
+    // clicks and lose them to the not-yet-wired buttons.
+    wait_until_js(
+        &page,
+        "boot marker",
+        r#"String(document.querySelectorAll('.navlink.active').length === 1)"#,
+        Duration::from_secs(120),
+    )
+    .await?;
+    // Boot honesty pin: the boot's true last act is the body's
+    // data-boot flip to "ready" (every page wired, persistence
+    // initialized), which hides the full-screen boot curtain. The
+    // pending wait (curtain up, locked application) is over exactly
+    // here. When the boot never completes, the console feed prints
+    // first: a wasm panic mid-wiring logs there, and "pending" alone
+    // names nothing.
+    if let Err(error) = wait_until_js(
+        &page,
+        "boot state ready",
+        r#"String(document.body.dataset.boot === 'ready' && (() => {
+            const curtain = document.getElementById('boot-curtain');
+            return !curtain || getComputedStyle(curtain).display === 'none';
+        })())"#,
+        Duration::from_secs(120),
+    )
+    .await
+    {
+        let report = failure_report(&page, &mut console, &mut exceptions).await;
+        eprintln!("{report}");
+        return Err(error);
+    }
+    // The pre-boot honesty ships in the served HTML (the static file,
+    // not the live DOM): the pending boot state, the full-viewport
+    // curtain markup, the starting line, and the failure line, so the
+    // first paint tells the truth before any wasm runs. The curtain's
+    // critical CSS ships INLINE in the head (the 200ms reveal delay
+    // among it), so the uninitialized shell never flashes the raw
+    // page beneath. The pending lock's keyboard half ships the same
+    // way: the application element arrives inert and aria-busy, so
+    // Tab cannot focus the unwired controls during the boot.
+    let served = served_html(&page, "reading the served HTML").await?;
+    expect_in("served HTML", "data-boot=\"pending\"", &served)?;
+    expect_in("served HTML", "Starting Anvil", &served)?;
+    expect_in(
+        "served HTML",
+        "Anvil didn't finish starting. Reload to try again.",
+        &served,
+    )?;
+    expect_in(
+        "served HTML",
+        "<div id=\"boot-curtain\" role=\"status\" aria-atomic=\"true\">",
+        &served,
+    )?;
+    expect_in(
+        "served HTML",
+        "animation: boot-reveal 0s linear 200ms backwards;",
+        &served,
+    )?;
+    expect_in(
+        "served HTML",
+        "<div id=\"app\" inert aria-busy=\"true\">",
+        &served,
+    )?;
+    expect_in(
+        "served HTML",
+        "<button type=\"button\" id=\"boot-retry\"",
+        &served,
+    )?;
+    // The pending lock's keyboard half, live: script execution
+    // disabled, a reload renders the static pending shell exactly as
+    // a slow boot would show it, and a nav link refuses focus (the
+    // inert attribute blocks Tab and focus(), not only pointer
+    // events). Scripts back on, the boot completes and the same
+    // attempt takes the focus -- the two sides of the unlock.
+    page.execute(SetScriptExecutionDisabledParams::new(true))
+        .await?;
+    page.goto(
+        NavigateParams::builder()
+            .url(targets.spa_url.clone())
+            .build()
+            .map_err(anyhow::Error::msg)
+            .context("building the pending-shell navigation params")?,
+    )
+    .await?;
+    wait_until_js(
+        &page,
+        "pending shell",
+        r"String(document.body.dataset.boot === 'pending')",
+        Duration::from_secs(30),
+    )
+    .await?;
+    let pending_focus = eval_json(
+        &page,
+        "pending nav focus refused",
+        r"(() => { const link = document.querySelector('#nav .navlink'); link.focus(); return String(document.activeElement === link); })()",
+    )
+    .await?;
+    if pending_focus != "false" {
+        bail!(
+            "boot: during the pending window a nav link took the focus (activeElement === link: {pending_focus}); the inert lock must block keyboard focus too"
+        );
+    }
+    page.execute(SetScriptExecutionDisabledParams::new(false))
+        .await?;
+    page.goto(
+        NavigateParams::builder()
+            .url(targets.spa_url.clone())
+            .build()
+            .map_err(anyhow::Error::msg)
+            .context("building the re-boot navigation params")?,
+    )
+    .await?;
+    wait_until_js(
+        &page,
+        "boot ready after the unlock pin",
+        r"String(document.body.dataset.boot === 'ready')",
+        Duration::from_secs(120),
+    )
+    .await?;
+    let ready_focus = eval_json(
+        &page,
+        "ready nav focus takes",
+        r"(() => { const link = document.querySelector('#nav .navlink'); link.focus(); return String(document.activeElement === link); })()",
+    )
+    .await?;
+    if ready_focus != "true" {
+        bail!(
+            "boot: after ready a nav link refused the focus (activeElement === link: {ready_focus}); the unlock must leave the shell focusable"
+        );
+    }
+    println!(
+        "[ok] boot lock: the pending shell locks the application element (inert + aria-busy) and a nav link refuses focus during the boot window; ready removes the lock and the link takes it"
+    );
     let path = shoot_full_view(&page, &targets.artifacts_dir, "01-loaded.png", view).await?;
     println!("[ok] load: app rendered, permanent nav present ({path:?})");
     print_console(&mut console);
 
+    // The failed-state flip (the 30s glue's exit), simulated by eval:
+    // the body attribute flips to "failed" on the live, ready page and
+    // the curtain's pure-CSS contract does the rest -- the curtain
+    // stays up, the spinner and the wait line leave, the failure line
+    // and Retry enter, and Retry takes focus (the glue's move) and
+    // would reload. The flip passes the curtain through display:none
+    // (the ready state), which restarts the 200ms reveal animation;
+    // a real failure happens ~30s into the pending state where the
+    // reveal finished long ago, so the simulation finishes it too
+    // (the DOM's own seek) before the focus attempt. The state
+    // restores after: no later leg runs against a failed shell.
+    let failed = eval_json(
+        &page,
+        "failed-state flip",
+        r#"(() => {
+            document.body.dataset.boot = 'failed';
+            const shown = (sel) => { const el = document.querySelector(sel); return el && getComputedStyle(el).display !== 'none'; };
+            const curtain = document.getElementById('boot-curtain');
+            const retry = document.getElementById('boot-retry');
+            const states = JSON.stringify({
+                curtainVisible: !!curtain && getComputedStyle(curtain).display !== 'none',
+                spinnerGone: !shown('.boot-spinner'),
+                waitGone: !shown('.boot-wait'),
+                failTextShown: shown('.boot-fail-text'),
+                retryShown: shown('.boot-retry'),
+            });
+            document.getAnimations()
+                .filter(a => a.animationName === 'boot-reveal')
+                .forEach(a => a.finish());
+            retry.focus();
+            const focused = String(document.activeElement === retry);
+            document.body.dataset.boot = 'ready';
+            return states + '|' + focused;
+        })()"#,
+    )
+    .await?;
+    let (states, focused) = failed.split_once('|').unwrap_or(("", "missing focus half"));
+    if states
+        != r#"{"curtainVisible":true,"spinnerGone":true,"waitGone":true,"failTextShown":true,"retryShown":true}"#
+    {
+        bail!("boot failed-state flip: the curtain did not present the failure report: {states}");
+    }
+    if focused != "true" {
+        bail!(
+            "boot failed-state flip: focus did not move to Retry (activeElement === retry: {focused})"
+        );
+    }
+    println!(
+        "[ok] boot failed-state flip: the curtain stays, the spinner leaves, the failure line and Retry enter, and focus moves to Retry"
+    );
+
     // The ten-page desktop sweep (full-page screenshots, pages empty).
     sweep_pages(&page, &targets.artifacts_dir, "desktop", view).await?;
-    println!("[ok] sweep: all ten pages captured at desktop width");
+    println!("[ok] sweep: all twelve pages captured at desktop width");
+
+    // The profile-change notice's geometry (round-13): the notice is a
+    // full-width strip UNDER the header bar, never a sibling of the
+    // picker, so toggling the profile -- the notice appears and clears
+    // -- cannot move the select's bounding box. Both directions pin it.
+    let rect_before = eval_json(
+        &page,
+        "profile select rect before toggle",
+        r"JSON.stringify(document.getElementById('chain-profile').getBoundingClientRect())",
+    )
+    .await?;
+    select_option(&page, "chain-profile", "signet").await?;
+    wait_until_js(
+        &page,
+        "profile note strip appears",
+        r#"(() => {
+            const note = document.getElementById('profile-note');
+            if (note.hidden) return "note hidden";
+            const bar = note.getBoundingClientRect();
+            const header = document.querySelector('header.topbar').getBoundingClientRect();
+            if (bar.top < header.bottom - 1) return "note overlaps the header row";
+            return "true";
+        })()"#,
+        Duration::from_secs(30),
+    )
+    .await?;
+    let rect_after = eval_json(
+        &page,
+        "profile select rect after toggle",
+        r"JSON.stringify(document.getElementById('chain-profile').getBoundingClientRect())",
+    )
+    .await?;
+    if rect_before != rect_after {
+        bail!(
+            "profile select geometry: the select moved on the profile toggle ({rect_before} -> {rect_after})"
+        );
+    }
+    select_option(&page, "chain-profile", "BTC mainnet").await?;
+    let rect_restored = eval_json(
+        &page,
+        "profile select rect after restore",
+        r"JSON.stringify(document.getElementById('chain-profile').getBoundingClientRect())",
+    )
+    .await?;
+    if rect_before != rect_restored {
+        bail!("profile select geometry: the select moved on the profile restore");
+    }
+    println!(
+        "[ok] profile note strip: full-width under the header; the picker's bounding box never moves"
+    );
 
     // Verify surface: the committed Coinbin fixture decodes into the
     // inspection report with the fixture's own expected facts.
@@ -1810,9 +2724,143 @@ pub async fn run(targets: Targets, expected: FixtureExpectation) -> Result<()> {
         "Inputs: {}, outputs: {}",
         expected.ins_count, expected.outs_count
     );
-    expect_in("verify decode", &shape_line, &text)?;
+    // The verdict's Evidence layer collapses under the "Show more
+    // details" disclosure, so its facts are read from the DOM (closed
+    // details keep their textContent; innerText would not include
+    // them).
+    let evidence_text = eval_json(
+        &page,
+        "decode verdict evidence",
+        "Array.from(document.querySelectorAll('#verify-result .verdict .evidence-line'), n => n.textContent).join('|')",
+    )
+    .await?;
+    expect_in("verify decode", &shape_line, &evidence_text)?;
+    // The four-layer verdict: Evidence + Next action collapse by
+    // default under the "Show more details" disclosure (native
+    // details, closed); Conclusion + Reason stay visible outside it.
+    let layers = eval_json(
+        &page,
+        "verdict details collapsed by default",
+        r#"(() => {
+            const more = document.querySelector('#verify-result .verdict-more');
+            if (!more) return "no disclosure";
+            if (more.open) return "disclosure open";
+            const summary = more.querySelector('summary');
+            if (!summary || summary.textContent !== "Show more details") return "summary " + summary.textContent;
+            if (!more.textContent.includes("Next action")) return "layers missing";
+            return "true";
+        })()"#,
+    )
+    .await?;
+    if layers != "true" {
+        bail!("verdict details collapsed by default: {layers}");
+    }
+    // The decode verdict's next action is honest about what Verify
+    // checked (structure, not spend validity) and never tells the page
+    // to verify the transaction "before signing" to itself (the
+    // round-13 circularity finding).
+    let next_action = eval_json(
+        &page,
+        "decode next action",
+        "document.querySelector('#verify-result .verdict .next-action').textContent",
+    )
+    .await?;
+    if next_action.contains("Verify the transaction before signing or broadcasting") {
+        bail!("decode next action is circular: {next_action:?}");
+    }
+    expect_in(
+        "decode next action",
+        "spend validity needs the spent outputs",
+        &next_action,
+    )?;
     let path = shoot(&page, &targets.artifacts_dir, "12-verify-decode.png").await?;
     println!("[ok] verify: fixture decoded into the report ({path:?})");
+
+    // The decode report's per-output Type row: the classified script
+    // type plus the address the script pays under the CURRENT chain
+    // profile, and the address re-derives when the profile switches.
+    // Each step re-selects the profile and re-pastes the hex so the
+    // leg assumes no profile state (the drive's profile swaps above).
+    // The fixture output's hash160 (097072524438d003d23a2f23edb65aae1bb3e469)
+    // is base58check-encoded per profile; Xbt is byte-identical to
+    // mainnet by design.
+    for (profile_label, address) in [
+        ("BTC mainnet", "1runeksijzfVxyrpiyCY2LCBvYsSiFsCm"),
+        ("testnet3", "mgNs5hqrXmRvH5TUYHwaMwYX3v9aPQwvXn"),
+    ] {
+        // The profile switch runs the app's own gate (the change
+        // invalidates dependent results), then the hex is re-pasted:
+        // the invalidation cleared it.
+        switch_profile_confirmed(&page, profile_label).await?;
+        set_value(&page, "verify-data", &targets.tx_hex).await?;
+        click_id(&page, "verify-action").await?;
+        let type_row = row_value(&page, "verify-result", "Type")
+            .await?
+            .unwrap_or_else(|| "(no Type row)".to_string());
+        let profile_name = match profile_label {
+            "BTC mainnet" => "Mainnet",
+            _ => "Testnet3",
+        };
+        let want = format!("P2PKH - {address} (the address under {profile_name})");
+        if type_row != want {
+            bail!(
+                "decode type row under {profile_label}: the row shows {type_row:?}, the fixture output expects {want:?}"
+            );
+        }
+    }
+    switch_profile_confirmed(&page, "BTC mainnet").await?;
+    println!(
+        "[ok] decode_type_address_rederives: the fixture output's Type row renders P2PKH with the profile's address, re-derived after the profile switch"
+    );
+
+    // A nonstandard script renders the honest verdict: a one-input
+    // transaction paying a bare OP_TRUE output decodes (a reading)
+    // and names itself Nonstandard, with no address fabricated.
+    let nonstandard_tx_hex = "010000000100000000000000000000000000000000000000000000000000000000000000000000000000ffffffff010000000000000000015100000000";
+    set_value(&page, "verify-data", nonstandard_tx_hex).await?;
+    click_id(&page, "verify-action").await?;
+    let type_row = row_value(&page, "verify-result", "Type")
+        .await?
+        .unwrap_or_else(|| "(no Type row)".to_string());
+    if type_row != "Nonstandard" {
+        bail!("nonstandard type verdict: the row shows {type_row:?}, expected \"Nonstandard\"");
+    }
+    println!(
+        "[ok] decode_nonstandard_verdict: the OP_TRUE output renders the honest Nonstandard type"
+    );
+
+    // Hex-error recovery (the round-14 finding): the VISIBLE reason
+    // is the actionable plain text, the refused field is named by its
+    // HUMAN label (no internal ids), and the technical evidence (the
+    // engine's raw rejection, the internal field id) stays inside the
+    // collapsed disclosure.
+    set_value(&page, "verify-data", "zz-not-hex").await?;
+    click_id(&page, "verify-action").await?;
+    wait_until_js(
+        &page,
+        "verify hex error visible reason",
+        r#"(() => {
+            const panel = document.getElementById('verify-result');
+            const verdict = panel.querySelector('.verdict');
+            if (!verdict) return "no verdict";
+            const reason = verdict.querySelector('.reason');
+            if (!reason || reason.textContent !== "Transaction hex must contain only 0-9 and a-f (or A-F), with two characters per byte. Paste the transaction's complete hexadecimal encoding, then verify again.") return "reason " + (reason && reason.textContent);
+            const refused = panel.querySelector('.rows dd');
+            if (!refused || refused.textContent !== "Data") return "field " + (refused && refused.textContent);
+            const more = verdict.querySelector('.verdict-more');
+            if (!more || more.open) return "disclosure not collapsed";
+            if (!more.textContent.includes("verify-data")) return "internal id missing from the collapsed evidence";
+            if (!more.textContent.includes("The engine's rejection:")) return "raw rejection missing from the collapsed evidence";
+            const visible = verdict.textContent.replace(more.textContent, '');
+            if (visible.includes("verify-data")) return "internal id visible: " + visible;
+            return "true";
+        })()"#,
+        Duration::from_secs(30),
+    )
+    .await?;
+    println!(
+        "[ok] verify_hex_error_recovery: the visible reason is the plain hex rule with the human field label; the raw rejection and the internal id stay collapsed"
+    );
     print_console(&mut console);
 
     // Analysis surface: the same fixture's dust check (relay policy,
@@ -1859,7 +2907,12 @@ pub async fn run(targets: Targets, expected: FixtureExpectation) -> Result<()> {
         "No output falls below its applicable dust threshold.",
         &text,
     )?;
-    analysis_layers(&page, "dust_positive_layers", &["Output 0: not below"]).await?;
+    analysis_layers(
+        &page,
+        "dust_positive_layers",
+        &["Output 0: not below"],
+    )
+    .await?;
     let path = shoot(&page, &targets.artifacts_dir, "13-dust.png").await?;
     println!(
         "[ok] analysis: dust verdict rendered, parameters scoped to the calculation ({path:?})"
@@ -1889,52 +2942,345 @@ pub async fn run(targets: Targets, expected: FixtureExpectation) -> Result<()> {
     let path = shoot(&page, &targets.artifacts_dir, "14-open-wallet.png").await?;
     println!("[ok] open wallet: WIF decoded to its fixture address ({path:?})");
 
-    // Broadcast surface: the request shape is real; the send itself is
-    // the explicit `anvil rpc broadcast --yes` host path (D-1-4), so
-    // the verdict is an honest "not sent" with the command to run.
-    // The intro says the same thing in the page itself.
+    // Broadcast surface: the page performs the network actions itself
+    // on the user's explicit presses (the doctrine amendment): the
+    // destination is the node's RPC URL, "Test connection" probes it
+    // with getblockchaininfo, and the armed confirm gate stands
+    // between the review and the sendrawtransaction. ZERO
+    // command-line references: the page never tells the user to open
+    // a terminal.
     click_id(&page, "nav-broadcast").await?;
     let text = app_text(&page).await?;
     expect_in("broadcast intro", "Nothing is sent", &text)?;
-    let code_intro = eval_json(
+    expect_in(
+        "broadcast destination statement",
+        "This node is the destination: the transaction goes there and nowhere else",
+        &text,
+    )?;
+    let purge = eval_json(
         &page,
-        "broadcast intro code element",
-        r#"String(document.querySelector('#page-broadcast p.empty code') ? document.querySelector('#page-broadcast p.empty code').textContent : 'MISSING')"#,
+        "broadcast cli purge sweep",
+        r#"(() => { const text = document.getElementById('page-broadcast').textContent; return text.includes("anvil ") ? "CLI LEAK" : "clean"; })()"#,
     )
     .await?;
-    if code_intro != "anvil rpc broadcast --yes" {
-        bail!("broadcast intro: the CLI name is not in a <code> element (got {code_intro:?})");
+    if purge != "clean" {
+        bail!("broadcast: the page still references a command line");
     }
-    set_value(&page, "broadcast-tx", &targets.tx_hex).await?;
-    click_id(&page, "broadcast-action").await?;
-    let text = waited(
-        "broadcast",
+    println!("[ok] broadcast: the page carries zero command-line references");
+
+    // A blank destination refuses before any request, focusing the
+    // field (D-2-6).
+    click_id(&page, "broadcast-test").await?;
+    waited(
+        "broadcast blank destination",
         &page,
         &mut console,
         &mut exceptions,
-        "NOT SENT",
+        "Enter the node's RPC URL",
         Duration::from_secs(120),
     )
     .await?;
-    expect_in("broadcast", "anvil rpc broadcast", &text)?;
-    let commands = eval_json(&page, "broadcast_code", "Array.from(document.querySelectorAll('#broadcast-result .verdict code'), n => n.textContent).join('|')").await?;
-    expect_in(
-        "broadcast_code",
-        "anvil rpc broadcast --yes|anvil rpc broadcast <TX|->",
-        &commands,
-    )?;
-    if row_value(&page, "broadcast-result", "Node")
+    println!("[ok] broadcast test: the blank destination refuses with the field focused");
+
+    // The mock node (same origin) answers the probe: chain regtest,
+    // not syncing. On the Mainnet profile this is the honest mismatch
+    // warning.
+    let origin = eval_json(&page, "page origin", "String(window.location.origin)").await?;
+    let mock_node = format!("{origin}/mock-node");
+    set_value(&page, "broadcast-node", &mock_node).await?;
+    set_value(&page, "broadcast-user", "anvil").await?;
+    set_value(&page, "broadcast-password", "e2e-node-pass").await?;
+    click_id(&page, "broadcast-test").await?;
+    waited(
+        "broadcast probe",
+        &page,
+        &mut console,
+        &mut exceptions,
+        "WRONG CHAIN",
+        Duration::from_secs(120),
+    )
+    .await?;
+    if row_value(&page, "broadcast-result", "Node chain")
         .await?
         .as_deref()
-        != Some("Not specified")
-        || row_value(&page, "broadcast-result", "Total outputs (sats)")
-            .await?
-            .is_none()
+        != Some("regtest")
     {
-        bail!("broadcast_optional_node");
+        bail!("broadcast probe: the node's chain row is missing");
     }
-    let path = shoot(&page, &targets.artifacts_dir, "15-broadcast.png").await?;
-    println!("[ok] broadcast: honest not-sent verdict rendered ({path:?})");
+    if row_value(&page, "broadcast-result", "Initial block download")
+        .await?
+        .as_deref()
+        != Some("no")
+    {
+        bail!("broadcast probe: the IBD state row is missing");
+    }
+    let verdict = eval_json(
+        &page,
+        "probe verdict text",
+        "String(document.querySelector('#broadcast-result .verdict').textContent)",
+    )
+    .await?;
+    expect_in(
+        "probe mismatch",
+        "The node runs regtest, but this draft targets Mainnet",
+        &verdict,
+    )?;
+    let path = shoot(
+        &page,
+        &targets.artifacts_dir,
+        "15-broadcast-probe-mismatch.png",
+    )
+    .await?;
+    println!(
+        "[ok] broadcast probe: reachable + the honest chain mismatch warning, IBD state shown ({path:?})"
+    );
+
+    // Wrong credentials: the node WAS reached and refused the
+    // credentials, and the refusal says exactly that.
+    set_value(&page, "broadcast-password", "wrong-pass").await?;
+    click_id(&page, "broadcast-test").await?;
+    waited(
+        "broadcast bad credentials",
+        &page,
+        &mut console,
+        &mut exceptions,
+        "The node refused the credentials (the server answered). Check the username and password.",
+        Duration::from_secs(120),
+    )
+    .await?;
+    println!("[ok] broadcast probe: the node's 401 classifies as a credentials refusal");
+
+    // A wrong path: the server answers, but no node interface lives
+    // there, and the sentence says exactly that (its own case).
+    set_value(&page, "broadcast-password", "e2e-node-pass").await?;
+    set_value(&page, "broadcast-node", &format!("{origin}/no-such-mock")).await?;
+    click_id(&page, "broadcast-test").await?;
+    waited(
+        "broadcast wrong url",
+        &page,
+        &mut console,
+        &mut exceptions,
+        "The server answered, but there is no node interface at this address - check the URL and port.",
+        Duration::from_secs(120),
+    )
+    .await?;
+    println!(
+        "[ok] broadcast probe: a 404 destination gets its own answered-but-nothing-there sentence"
+    );
+
+    // An unreachable destination: a closed port means the browser
+    // could not reach the node (the node named in the sentence),
+    // never a raw dump.
+    set_value(&page, "broadcast-node", "http://127.0.0.1:9/mock-node").await?;
+    click_id(&page, "broadcast-test").await?;
+    waited(
+        "broadcast unreachable",
+        &page,
+        &mut console,
+        &mut exceptions,
+        "The browser could not reach the node at http://127.0.0.1:9/mock-node. Check the address and port, and that the node accepts requests from this page.",
+        Duration::from_secs(120),
+    )
+    .await?;
+    let path = shoot(
+        &page,
+        &targets.artifacts_dir,
+        "15b-broadcast-unreachable.png",
+    )
+    .await?;
+    println!("[ok] broadcast probe: the unreachable destination classifies honestly ({path:?})");
+
+    // The matching profile clears the mismatch; the confirm gate's
+    // review follows. (A profile change wipes the page's drafts, so
+    // the fields are filled after the switch.)
+    switch_profile_confirmed(&page, "regtest").await?;
+    set_value(&page, "broadcast-node", &mock_node).await?;
+    set_value(&page, "broadcast-user", "anvil").await?;
+    set_value(&page, "broadcast-password", "e2e-node-pass").await?;
+    set_value(&page, "broadcast-tx", &targets.tx_hex).await?;
+    click_id(&page, "broadcast-test").await?;
+    waited(
+        "broadcast probe confirmed",
+        &page,
+        &mut console,
+        &mut exceptions,
+        "this draft's chain",
+        Duration::from_secs(120),
+    )
+    .await?;
+    let verdict = eval_json(
+        &page,
+        "probe confirmed verdict text",
+        "String(document.querySelector('#broadcast-result .verdict').textContent)",
+    )
+    .await?;
+    expect_in("probe confirmed badge", "Reachable", &verdict)?;
+    if verdict.contains("different chain") {
+        bail!("broadcast probe: the mismatch warning survived the matching profile");
+    }
+    let path = shoot(
+        &page,
+        &targets.artifacts_dir,
+        "15c-broadcast-probe-confirmed.png",
+    )
+    .await?;
+    println!("[ok] broadcast probe: the matching profile confirms the chain ({path:?})");
+
+    // The armed review (press one): the destination, the txid, and
+    // the cannot-recall warning; the button's consequence becomes the
+    // send.
+    click_id(&page, "broadcast-action").await?;
+    waited(
+        "broadcast review",
+        &page,
+        &mut console,
+        &mut exceptions,
+        "Broadcast review",
+        Duration::from_secs(120),
+    )
+    .await?;
+    expect_in(
+        "review nothing sent",
+        "Nothing is sent yet",
+        &app_text(&page).await?,
+    )?;
+    expect_in(
+        "review cannot-recall",
+        "Broadcasting cannot be recalled",
+        &app_text(&page).await?,
+    )?;
+    if row_value(&page, "broadcast-result", "Destination")
+        .await?
+        .as_deref()
+        != Some(mock_node.as_str())
+    {
+        bail!("broadcast review: the destination row does not name the destination");
+    }
+    if row_value(&page, "broadcast-result", "TXID")
+        .await?
+        .is_none()
+    {
+        bail!("broadcast review: the txid row is missing");
+    }
+    let label = eval_json(
+        &page,
+        "armed label",
+        "String(document.getElementById('broadcast-action').textContent)",
+    )
+    .await?;
+    if label != "Broadcast transaction" {
+        bail!("broadcast review: the armed label is {label:?}");
+    }
+    let path = shoot(&page, &targets.artifacts_dir, "15d-broadcast-armed.png").await?;
+    println!("[ok] broadcast review: armed, the destination and txid stated ({path:?})");
+
+    // The send (press two): the mocked node accepts the fixture and
+    // the outcome verdict renders the accepted txid.
+    click_id(&page, "broadcast-action").await?;
+    waited(
+        "broadcast accepted",
+        &page,
+        &mut console,
+        &mut exceptions,
+        "The node accepted the transaction",
+        Duration::from_secs(120),
+    )
+    .await?;
+    let path = shoot(&page, &targets.artifacts_dir, "15e-broadcast-accepted.png").await?;
+    println!("[ok] broadcast: the mocked node accepted, the txid verdict rendered ({path:?})");
+
+    // The rejection: the mock answers the PARENT fixture with a real
+    // relay-policy rejection, rendered verbatim.
+    set_value(&page, "broadcast-tx", PARENT).await?;
+    click_id(&page, "broadcast-action").await?;
+    waited(
+        "broadcast re-review",
+        &page,
+        &mut console,
+        &mut exceptions,
+        "Broadcast review",
+        Duration::from_secs(120),
+    )
+    .await?;
+    click_id(&page, "broadcast-action").await?;
+    waited(
+        "broadcast rejected",
+        &page,
+        &mut console,
+        &mut exceptions,
+        "txn-already-in-mempool",
+        Duration::from_secs(120),
+    )
+    .await?;
+    expect_in(
+        "rejection honesty",
+        "nothing was broadcast",
+        &app_text(&page).await?,
+    )?;
+    let path = shoot(&page, &targets.artifacts_dir, "15f-broadcast-rejected.png").await?;
+    println!("[ok] broadcast: the node's rejection renders verbatim, nothing broadcast ({path:?})");
+
+    // The credentials never persist: the URL draft does (it is not a
+    // secret), the username and the password never do, and no
+    // credential key reaches storage.
+    bounded("credentials reload", STEP_TIMEOUT, page.reload()).await?;
+    waited(
+        "reload boot",
+        &page,
+        &mut console,
+        &mut exceptions,
+        "Open Wallet",
+        Duration::from_secs(120),
+    )
+    .await?;
+    let user_after = eval_json(
+        &page,
+        "username after reload",
+        "String(document.getElementById('broadcast-user').value)",
+    )
+    .await?;
+    let password_after = eval_json(
+        &page,
+        "password after reload",
+        "String(document.getElementById('broadcast-password').value)",
+    )
+    .await?;
+    if !user_after.is_empty() || !password_after.is_empty() {
+        bail!("broadcast credentials persisted: user {user_after:?} password {password_after:?}");
+    }
+    let storage = eval_json(
+        &page,
+        "credential storage sweep",
+        r#"(() => { const keys = Object.keys(localStorage).filter(k => k.includes("broadcast-user") || k.includes("broadcast-password")); return keys.length ? keys.join("|") : "clean"; })()"#,
+    )
+    .await?;
+    if storage != "clean" {
+        bail!("broadcast credentials reached storage: {storage}");
+    }
+    let url_after = eval_json(
+        &page,
+        "url after reload",
+        "String(document.getElementById('broadcast-node').value)",
+    )
+    .await?;
+    if url_after != mock_node {
+        bail!("the destination URL draft should persist (it is not a secret), got {url_after:?}");
+    }
+    println!(
+        "[ok] broadcast credentials: session-only -- the reload drops them, the URL draft persists"
+    );
+
+    // The profile returns to Mainnet: the later legs' fixtures are
+    // mainnet-shaped, and the broadcast block's own switch (the
+    // confirmed probe's Regtest) must not leak into them.
+    switch_profile_confirmed(&page, "BTC mainnet").await?;
+    let path = shoot(
+        &page,
+        &targets.artifacts_dir,
+        "15g-broadcast-profile-restored.png",
+    )
+    .await?;
+    println!("[ok] broadcast profile restored ({path:?})");
 
     // Create/Edit Transaction surface: both row groups start empty
     // with their teaching sentences (D-2-8), the shared row pattern
@@ -1969,8 +3315,13 @@ pub async fn run(targets: Targets, expected: FixtureExpectation) -> Result<()> {
 
     // Two rows per group: the symmetry assertions need a row whose
     // Destination hint wraps (Multisig) next to one that does not.
+    // The input row carries one typed txid: a group whose every cell
+    // is empty writes no storage key (an added-but-empty row is no
+    // draft), so the reload probe needs user-entered content to
+    // prove the rows persist.
     click_id(&page, "tx-add-input").await?;
     click_id(&page, "tx-add-input").await?;
+    set_row_input(&page, "tx-input-rows", 0, 0, INPUT_TXID_STAND_IN).await?;
     click_id(&page, "tx-add-output").await?;
     click_id(&page, "tx-add-output").await?;
     set_row_input(&page, "tx-output-rows", 0, 0, "Multisig").await?;
@@ -2039,12 +3390,15 @@ pub async fn run(targets: Targets, expected: FixtureExpectation) -> Result<()> {
                 const outputs = document.querySelectorAll('#tx-output-rows .row-grid');
                 if (inputs.length !== 2 || outputs.length !== 2)
                     return "rows " + inputs.length + "/" + outputs.length;
+                const first = inputs[0].querySelectorAll('input');
+                if (first[0].value !== {txid}) return "txid " + first[0].value;
                 const controls = outputs[0].querySelectorAll('input, select');
                 if (controls[1].value !== {needle}) return "destination " + controls[1].value;
                 if (controls[2].value !== "1234") return "amount " + controls[2].value;
                 return "true";
             }})()"#,
             needle = serde_json::to_string(LOAD_DESTINATION)?,
+            txid = serde_json::to_string(INPUT_TXID_STAND_IN)?,
         ),
         Duration::from_secs(60),
     )
@@ -2092,11 +3446,23 @@ pub async fn run(targets: Targets, expected: FixtureExpectation) -> Result<()> {
     set_value(&page, "tx-load-hex", &targets.tx_hex).await?;
     click_id(&page, "tx-load-summary").await?;
     click_id(&page, "tx-load-button").await?;
+    // The note is the loaded facts in ONE line (inputs/outputs/
+    // version), and the loader collapses once its work is done.
+    let input_noun = if expected.ins_count == 1 {
+        "input"
+    } else {
+        "inputs"
+    };
+    let output_noun = if expected.outs_count == 1 {
+        "output"
+    } else {
+        "outputs"
+    };
     let loaded_note = format!(
-        "Loaded {} input(s) and {} output(s)",
-        expected.ins_count, expected.outs_count
+        "Loaded transaction: {} {input_noun}, {} {output_noun}, version {}.",
+        expected.ins_count, expected.outs_count, expected.version
     );
-    let text = waited(
+    let _text = waited(
         "load from transaction",
         &page,
         &mut console,
@@ -2105,11 +3471,16 @@ pub async fn run(targets: Targets, expected: FixtureExpectation) -> Result<()> {
         Duration::from_secs(120),
     )
     .await?;
-    expect_in(
-        "load from transaction",
-        "signatures and witness data are not carried",
-        &text,
-    )?;
+    if eval_json(
+        &page,
+        "loader collapsed after load",
+        "String(!document.getElementById('tx-load-box').open)",
+    )
+    .await?
+        != "true"
+    {
+        bail!("load from transaction: the loader did not collapse after a successful load");
+    }
     let (inputs, outputs) = (
         row_count(&page, "tx-input-rows").await?,
         row_count(&page, "tx-output-rows").await?,
@@ -2608,7 +3979,7 @@ pub async fn run(targets: Targets, expected: FixtureExpectation) -> Result<()> {
     expect_action(&page, "verify", "unknown", "Recheck transaction").await?;
     appended_verdict_layers(&page, "verify", "unknown").await?;
     shoot(&page, &targets.artifacts_dir, "27c-unknown.png").await?;
-    select_option(&page, "chain-profile", "regtest").await?;
+    switch_profile_confirmed(&page, "regtest").await?;
     for id in ["verify", "sign", "psbt"] {
         if !panel_hidden(&page, id).await? || action(&page, id).await?.0 != "empty" {
             bail!("chain_change_invalidation: {id}");
@@ -2620,7 +3991,9 @@ pub async fn run(targets: Targets, expected: FixtureExpectation) -> Result<()> {
     wait_until_js(&page,"profile_change_draft_reset","String(document.querySelector('#chain-profile').value === 'Regtest' && document.querySelector('#trace-script').value === '5151' && ['verify-data','sign-artifact','psbt-artifact','psbt-second'].every(id => !document.getElementById(id).value) && !document.querySelector('.row-grid'))",STEP_TIMEOUT).await?;
     println!("[ok] profile_change_draft_reset");
     trace_semantics(&page).await?;
+    trace_blank_stack_survives_reload(&page).await?;
     replay_and_drafts(&page).await?;
+    tx_loader_secret_legs(&page).await?;
     println!(
         "[ok] nonzero_prevout_digest, signature_verified, assembled_signature, partial_and_unknown, chain_change_invalidation"
     );
@@ -2642,7 +4015,7 @@ pub async fn run(targets: Targets, expected: FixtureExpectation) -> Result<()> {
     };
     apply_mobile_view(&page, mobile_view).await?;
     sweep_pages(&page, &targets.artifacts_dir, "mobile", mobile_view).await?;
-    println!("[ok] sweep: all ten pages captured at mobile width");
+    println!("[ok] sweep: all twelve pages captured at mobile width");
     click_id(&page, "nav-create-tx").await?;
     click_id(&page, "tx-add-output").await?;
     set_row_input(&page, "tx-output-rows", 0, 0, "Multisig").await?;
@@ -2657,6 +4030,7533 @@ pub async fn run(targets: Targets, expected: FixtureExpectation) -> Result<()> {
     println!(
         "[ok] mobile: the stacked row's remove control keeps its right-hand position inside the row ({path:?})"
     );
+    // The nav's tap targets (the round-12 finding): at the phone
+    // width every destination link is at least 40px tall, so the
+    // three-row wrap stays tappable.
+    let taps = eval_json(
+        &page,
+        "navlink tap targets",
+        r#"String(Array.from(document.querySelectorAll('.navlink')).every((el) => el.offsetHeight >= 40) && document.querySelectorAll('.navlink').length === 12)"#,
+    )
+    .await?;
+    if taps != "true" {
+        bail!("navlink tap targets: {taps}");
+    }
+    println!("[ok] navlink tap targets: every nav link is at least 40px tall at 390px");
 
+    // The saved-state control (the Saved Data page's clear, D-2-9's
+    // disclosure made actionable), at the run's tail: every
+    // storage-sensitive leg has had its turn. Seeding one draft
+    // value, then the armed two-click clears every key the app owns
+    // and resets every page in place: only the default profile's own
+    // key may come back, and the page's status reads the empty state.
+    apply_view_strict(
+        &page,
+        View {
+            width: DESKTOP_WIDTH,
+            height: DESKTOP_HEIGHT,
+            mobile: false,
+        },
+        true,
+    )
+    .await?;
+    // A clean slate for the exact-count assertion: the mobile row leg
+    // left a real output-row draft behind; this leg seeds exactly ONE
+    // field, so the isolated drafts go first.
+    eval_json(
+        &page,
+        "clear drafts before the saved-data seeding",
+        "(localStorage.clear(), 'ok')",
+    )
+    .await?;
+    bounded("saved-data seeding reload", STEP_TIMEOUT, page.reload()).await?;
+    wait_until_js(
+        &page,
+        "clean boot before the saved-data seeding",
+        r#"String(document.querySelectorAll('#chain-profile option').length === 6 && !document.querySelector('#new-pubkey').value && !document.querySelector('.row-grid'))"#,
+        STEP_TIMEOUT,
+    )
+    .await?;
+    // An added row with nothing typed is NOT a draft (the round-11
+    // finding): the group's every cell empty writes no storage key,
+    // and Saved Data counts zero drafts.
+    click_id(&page, "nav-create-tx").await?;
+    click_id(&page, "tx-add-input").await?;
+    click_id(&page, "nav-saved-data").await?;
+    wait_until_js(
+        &page,
+        "an added empty row is not a draft",
+        r#"(() => {
+            const keys = Object.keys(localStorage).filter(k => k.includes("-rows"));
+            if (keys.length > 0) return "row key stored: " + keys.join(",");
+            const status = document.getElementById('saved-data-status').textContent;
+            if (!status.includes("No saved drafts. The chain profile setting is kept.")) return "status " + status;
+            return "true";
+        })()"#,
+        Duration::from_secs(30),
+    )
+    .await?;
+    println!(
+        "[ok] saved-data: an added row with nothing typed is no draft -- no group key in storage, zero drafts counted"
+    );
+    click_id(&page, "nav-new-address").await?;
+    // A VALID public key seeds the draft (the round-19 parse
+    // boundary: a key field's draft persists only when it parsed as
+    // public key material, so the seed must be one).
+    set_value(
+        &page,
+        "new-pubkey",
+        "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
+    )
+    .await?;
+    // The boot-time refresh: the draft survives the reload, and after
+    // boot the Saved Data page counts it, naming its key -- the page
+    // was never visited in this browser session before this show.
+    bounded("saved status reload", STEP_TIMEOUT, page.reload()).await?;
+    wait_until_js(
+        &page,
+        "boot restores the seeded draft",
+        "String(document.querySelector('#new-pubkey').value === '0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798')",
+        STEP_TIMEOUT,
+    )
+    .await?;
+    click_id(&page, "nav-saved-data").await?;
+    wait_until_js(
+        &page,
+        "saved-data status counts the drafts",
+        r#"(() => {
+            if (document.getElementById('page-saved-data').hidden) return "page hidden";
+            const status = document.getElementById('saved-data-status').textContent;
+            if (!status.includes("1 saved draft")) return "status " + status;
+            if (status.includes("anvil-ui-1:")) return "raw key headline " + status;
+            const list = document.getElementById('saved-data-keys').textContent;
+            if (!list.includes("Public key (hex)")) return "label " + list;
+            if (!list.includes("anvil-ui-1:new-pubkey")) return "key detail " + list;
+            return "true";
+        })()"#,
+        Duration::from_secs(60),
+    )
+    .await?;
+    println!(
+        "[ok] saved-data inventory: one seeded field reads as one human draft, grouped under its page and label, the raw key only as detail"
+    );
+    // The profile change while the page is SHOWN: the invalidation
+    // erases the drafts, and the status must re-render in place --
+    // no navigation, no stale count (round-10 finding). The draft
+    // here is populated, so the switch runs through the gate: the
+    // confirm applies it (the round-14 finding).
+    switch_profile_confirmed(&page, "regtest").await?;
+    wait_until_js(
+        &page,
+        "profile change refreshes the visible saved-data status",
+        r#"(() => {
+            if (document.getElementById('page-saved-data').hidden) return "navigated away";
+            const status = document.getElementById('saved-data-status').textContent;
+            if (!status.includes("No saved drafts. The chain profile setting is kept.")) return "status " + status;
+            if (!document.getElementById('saved-data-keys').hidden) return "list still shown";
+            return "true";
+        })()"#,
+        Duration::from_secs(60),
+    )
+    .await?;
+    println!(
+        "[ok] saved-data stale-invalidation: the profile change ON the page re-rendered the retained-profile empty state immediately, without navigation"
+    );
+    // The armed clear's claim is about the inventory the user just
+    // read (the round-11 finding): arm, navigate away, seed a draft,
+    // return -- the button must be back to its calm label, so BOTH
+    // clicks of the clear that follows land against the inventory
+    // the user then reads. One click must not erase the post-arm
+    // draft.
+    click_id(&page, "clear-saved").await?;
+    wait_until_js(
+        &page,
+        "armed clear shows the confirm label",
+        r#"String(document.getElementById('clear-saved').textContent === "Really clear everything saved? Click again" && document.getElementById('clear-saved').className === "danger-armed")"#,
+        Duration::from_secs(30),
+    )
+    .await?;
+    click_id(&page, "nav-new-address").await?;
+    // A VALID public key seeds the draft (the round-19 parse boundary:
+    // a key field's draft persists only when it parsed as public
+    // material).
+    set_value(
+        &page,
+        "new-pubkey",
+        "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
+    )
+    .await?;
+    click_id(&page, "nav-saved-data").await?;
+    wait_until_js(
+        &page,
+        "returning to saved-data disarms the clear",
+        r#"(() => {
+            const button = document.getElementById('clear-saved');
+            if (button.textContent !== "Clear saved drafts and settings") return "label " + button.textContent;
+            if (button.className === "danger-armed") return "still armed";
+            const status = document.getElementById('saved-data-status').textContent;
+            if (!status.includes("1 saved draft")) return "status " + status;
+            return "true";
+        })()"#,
+        Duration::from_secs(30),
+    )
+    .await?;
+    println!(
+        "[ok] saved-data: navigating away disarmed the armed clear; the return shows the calm label over the fresh count"
+    );
+    click_id(&page, "clear-saved").await?;
+    click_id(&page, "clear-saved").await?;
+    wait_until_js(
+        &page,
+        "clear saved in place",
+        r#"(() => {
+            const stored = JSON.stringify(localStorage);
+            if (stored !== '{"anvil-ui-1:chain-profile":"Mainnet"}') return "storage " + stored;
+            if (document.querySelector('#new-pubkey').value !== "") return "draft survived";
+            const profile = document.querySelector('#chain-profile').value;
+            if (profile !== "Mainnet") return "profile " + profile;
+            const status = document.getElementById('saved-data-status').textContent;
+            if (!status.includes("No saved drafts. The chain profile setting is kept.")) return "status " + status;
+            return "true";
+        })()"#,
+        Duration::from_secs(60),
+    )
+    .await?;
+    let path = shoot(&page, &targets.artifacts_dir, "29-clear-saved.png").await?;
+    println!(
+        "[ok] saved-state control: the armed clear wiped every key and reset the pages in place; only the default profile's key remains ({path:?})"
+    );
+
+    // Prevout fill: the fill lives in the EXPANDABLE BAR under the
+    // Inputs heading -- one full-width bar whose resting state names
+    // the draft's completeness, expanding into the panel with two
+    // exclusive methods (paste offline default, or fetch). The SPA
+    // server's mock Esplora serves the PARENT fixture for its own
+    // txid and counts the /tx/.../hex requests, so the fetch sub-leg
+    // proves a fetched fill AND the drift refusal's zero requests.
+    // Screenshot: 30-prevout-fill.png.
+    click_id(&page, "nav-create-tx").await?;
+    // The no-transaction resting state: the informational,
+    // NON-interactive twin bar shows -- a plain div, no chevron, no
+    // count, no panel behind it -- and the interactive bar stays
+    // hidden.
+    let empty = eval_json(
+        &page,
+        "fill bar no-transaction state",
+        r#"(() => {
+            const static_bar = document.getElementById('tx-fill-bar-static');
+            const bar = document.getElementById('tx-fill-bar');
+            if (static_bar.hidden) return "static bar hidden";
+            if (!static_bar.textContent.includes('No transaction loaded')) return "copy " + static_bar.textContent;
+            if (static_bar.tagName === 'BUTTON') return "interactive";
+            if (static_bar.querySelector('.fill-bar-chevron') || static_bar.querySelector('.fill-bar-count')) return "chevron or count present";
+            if (!bar.hidden) return "interactive bar shown";
+            if (document.getElementById('tx-fill-panel').hidden) return "true";
+            return "panel open";
+        })()"#,
+    )
+    .await?;
+    if empty != "true" {
+        bail!(
+            "prevout fill: the no-transaction bar is not the informational non-interactive state: {empty}"
+        );
+    }
+    // Load the CHILD fixture: the loader collapses, the note is the
+    // loaded facts in one line, and the Inputs line counts the rows
+    // still missing their details.
+    set_value(&page, "tx-load-hex", CHILD).await?;
+    click_id(&page, "tx-load-summary").await?;
+    click_id(&page, "tx-load-button").await?;
+    wait_until_js(
+        &page,
+        "prevout fill load",
+        r#"(() => {
+            const box = document.getElementById('tx-load-box');
+            const note = document.getElementById('tx-load-note');
+            const bar = document.getElementById('tx-fill-bar');
+            if (box.open) return "loader did not collapse";
+            if (!note.textContent.includes('Loaded transaction: 2 inputs, 1 output, version 2.')) return "note " + note.textContent;
+            if (document.getElementById('tx-fill-bar-static').hidden !== true) return "static bar shown";
+            if (bar.hidden) return "bar hidden";
+            if (bar.tagName !== 'BUTTON') return "not a button";
+            if (bar.getAttribute('aria-controls') !== 'tx-fill-panel') return "aria-controls";
+            if (bar.getAttribute('aria-expanded') !== 'false') return "auto-expanded";
+            if (document.getElementById('tx-fill-panel').hidden !== true) return "panel open on load";
+            if (document.getElementById('tx-fill-bar-message').textContent !== 'Previous output details missing') return "message " + document.getElementById('tx-fill-bar-message').textContent;
+            if (document.getElementById('tx-fill-bar-count').textContent !== '0 of 2 inputs complete') return "count " + document.getElementById('tx-fill-bar-count').textContent;
+            if (document.getElementById('tx-fill-bar-glyph').textContent !== '\u25cf') return "glyph " + document.getElementById('tx-fill-bar-glyph').textContent;
+            return "true";
+        })()"#,
+        Duration::from_secs(30),
+    )
+    .await?;
+    // The rows' visible index: the shared row pattern stamps "Input N"
+    // (zero-based, Bitcoin convention) on every row card, so verdict
+    // references name the numbers the user sees; the loaded output row
+    // reads "Output 0".
+    let stamps = eval_json(
+        &page,
+        "row index stamps",
+        r#"String(
+            [...document.querySelectorAll('#tx-input-rows .row-grid .row-index')].map(el => el.textContent).join('|')
+            + ' / ' +
+            [...document.querySelectorAll('#tx-output-rows .row-grid .row-index')].map(el => el.textContent).join('|')
+        )"#,
+    )
+    .await?;
+    if stamps != "Input 0|Input 1 / Output 0" {
+        bail!(
+            "prevout fill: the row cards' visible indexes read {stamps:?}, expected 'Input 0|Input 1 / Output 0'"
+        );
+    }
+    // Expand/collapse round-trip: the WHOLE bar is the toggle. The
+    // chevron rotates 180 degrees on open; aria-expanded and the
+    // panel's visibility move together; the expanded pair is ONE
+    // continuous bordered panel whose header is the bar (the bar's
+    // own bottom border is the thin divider), and the redundant
+    // "Fill previous output details" heading is gone.
+    click_id(&page, "tx-fill-bar").await?;
+    wait_until_js(
+        &page,
+        "fill bar expanded",
+        r#"(() => {
+            const bar = document.getElementById('tx-fill-bar');
+            const panel = document.getElementById('tx-fill-panel');
+            if (bar.getAttribute('aria-expanded') !== 'true') return "aria-expanded " + bar.getAttribute('aria-expanded');
+            if (panel.hidden) return "panel hidden";
+            if (panel.querySelector('h3')) return "redundant panel heading";
+            const bar_style = getComputedStyle(bar);
+            if (bar_style.borderBottomLeftRadius !== '0px' || bar_style.borderBottomRightRadius !== '0px') return "bar radius not dropped";
+            if (getComputedStyle(panel).borderTopWidth !== '0px') return "panel has its own top border (two boxes)";
+            const chevron = getComputedStyle(bar.querySelector('.fill-bar-chevron'));
+            if (!chevron.transform.startsWith('matrix(-0.707')) return "chevron " + chevron.transform;
+            return "true";
+        })()"#,
+        Duration::from_secs(30),
+    )
+    .await?;
+    click_id(&page, "tx-fill-bar").await?;
+    wait_until_js(
+        &page,
+        "fill bar collapsed",
+        r#"(() => {
+            const bar = document.getElementById('tx-fill-bar');
+            const panel = document.getElementById('tx-fill-panel');
+            if (bar.getAttribute('aria-expanded') !== 'false') return "aria-expanded " + bar.getAttribute('aria-expanded');
+            if (!panel.hidden) return "panel open";
+            const chevron = getComputedStyle(bar.querySelector('.fill-bar-chevron'));
+            if (!chevron.transform.startsWith('matrix(0.707')) return "chevron " + chevron.transform;
+            return "true";
+        })()"#,
+        Duration::from_secs(30),
+    )
+    .await?;
+    // Reopen: the remaining legs fill inside the open panel.
+    click_id(&page, "tx-fill-bar").await?;
+    let text = app_text(&page).await?;
+    expect_in(
+        "fill concept sentence",
+        "Each input spends an earlier output. Its amount and locking script come from the previous transaction.",
+        &text,
+    )?;
+    let isolated = eval_json(
+        &page,
+        "fill panel one continuous surface",
+        r#"(() => {
+            const bar = document.getElementById('tx-fill-bar');
+            const panel = document.getElementById('tx-fill-panel');
+            const panel_style = getComputedStyle(panel);
+            if (panel_style.borderTopWidth !== '0px') return "no continuous border: the panel draws its own top edge";
+            if (panel_style.borderLeftWidth === '0px' || panel_style.borderRightWidth === '0px' || panel_style.borderBottomWidth === '0px') return "panel body border missing";
+            if (getComputedStyle(bar).borderTopWidth === '0px') return "bar border missing";
+            return "true";
+        })()"#,
+    )
+    .await?;
+    if isolated != "true" {
+        bail!(
+            "prevout fill: the bar and panel are not one continuous bordered surface: {isolated}"
+        );
+    }
+    // The paste method's controls are hidden (fetch is the default);
+    // their teaching text is read from the DOM, not the rendered text.
+    let paste_body = eval_json(
+        &page,
+        "paste method field",
+        "document.getElementById('tx-fill-paste-method').textContent",
+    )
+    .await?;
+    expect_in(
+        "paste method field",
+        "Previous transactions (hex)",
+        &paste_body,
+    )?;
+    expect_in(
+        "paste method hint",
+        "Paste one raw transaction per line, in any order.",
+        &paste_body,
+    )?;
+    let methods = eval_json(
+        &page,
+        "method exclusivity default",
+        r#"String(document.getElementById('tx-fill-paste-method').hidden && !document.getElementById('tx-fill-fetch-method').hidden && document.getElementById('tx-fill-method-fetch').checked)"#,
+    )
+    .await?;
+    if methods != "true" {
+        bail!("prevout fill: the panel's default method is not fetch-only");
+    }
+    // The fetch action is VISUALLY LINKED to the endpoint field: the
+    // button's left edge sits on the field's right edge (one seam, no
+    // gap), and the pair shares a vertical band, so the action reads
+    // as belonging to the field it drives.
+    let linked = eval_json(
+        &page,
+        "fetch button joined to the endpoint field",
+        r#"(() => {
+            const f = document.getElementById('tx-fill-endpoint').getBoundingClientRect();
+            const b = document.getElementById('tx-fetch-button').getBoundingClientRect();
+            return JSON.stringify({ seam: Math.round(b.left - f.right), overlap: b.top < f.bottom && b.bottom > f.top });
+        })()"#,
+    )
+    .await?;
+    {
+        #[derive(serde::Deserialize)]
+        struct Join {
+            seam: i64,
+            overlap: bool,
+        }
+        let join: Join = serde_json::from_str(&linked)?;
+        if join.seam.abs() > 2 || !join.overlap {
+            bail!(
+                "fetch button join: the button's left edge is {seam}px from the field's right edge (overlap {overlap})",
+                seam = join.seam,
+                overlap = join.overlap
+            );
+        }
+    }
+    println!(
+        "[ok] button link: the fetch action's left edge sits on the endpoint field's right edge (no gap)"
+    );
+    // FETCH sub-leg: the endpoint's default and placeholder (the
+    // format shown where the user types), the Esplora-compatible
+    // hint, the disclosure naming the IP association, then a fetch
+    // from the mock Esplora on this same origin: the fetched PARENT
+    // fills input 0, the stand-in outpoint 404s and is named, and
+    // the mock counted exactly the two unresolved rows' requests.
+    let endpoint = field_value(&page, "tx-fill-endpoint").await?;
+    if endpoint != "https://mempool.space/api" {
+        bail!(
+            "prevout fill: the endpoint shows {endpoint:?}, the default expects https://mempool.space/api"
+        );
+    }
+    let endpoint_shape = eval_json(
+        &page,
+        "endpoint placeholder",
+        r#"String(document.getElementById('tx-fill-endpoint').placeholder)"#,
+    )
+    .await?;
+    if endpoint_shape != "https://mempool.space/api" {
+        bail!(
+            "prevout fill: the endpoint placeholder shows {endpoint_shape:?}, the format example expected"
+        );
+    }
+    let endpoint_hint = eval_json(
+        &page,
+        "endpoint hint",
+        r#"document.getElementById('tx-fill-endpoint').closest('label').querySelector('.hint').textContent"#,
+    )
+    .await?;
+    for fact in ["Esplora-compatible", "mempool.space", "electrs"] {
+        if !endpoint_hint.contains(fact) {
+            bail!("prevout fill: the endpoint hint misses {fact:?}: {endpoint_hint:?}");
+        }
+    }
+    let text = app_text(&page).await?;
+    expect_in(
+        "fetch action button",
+        "Fetch missing details from the explorer",
+        &text,
+    )?;
+    expect_in(
+        "fetch disclosure ip association",
+        "The explorer can associate the requested transaction IDs with your IP address",
+        &text,
+    )?;
+    let mock_base = format!("{}/mock-esplora", targets.spa_url.trim_end_matches('/'));
+    set_value(&page, "tx-fill-endpoint", &mock_base).await?;
+    click_id(&page, "tx-fetch-button").await?;
+    wait_until_js(
+        &page,
+        "fetch fill applied",
+        r#"(() => {
+            const rows = document.querySelectorAll('#tx-input-rows .row-grid');
+            if (rows.length !== 2) return "rows " + rows.length;
+            const first = rows[0].querySelectorAll('input');
+            if (first[2].value !== "90000") return "amount " + first[2].value;
+            if (first[3].value !== "51") return "script " + first[3].value;
+            const bar = document.getElementById('tx-fill-bar');
+            if (document.getElementById('tx-fill-bar-message').textContent !== 'Previous output details missing') return "message " + document.getElementById('tx-fill-bar-message').textContent;
+            if (document.getElementById('tx-fill-bar-count').textContent !== '1 of 2 inputs complete') return "count " + document.getElementById('tx-fill-bar-count').textContent;
+            if (bar.getAttribute('aria-expanded') !== 'true') return "panel collapsed by the fill";
+            if (document.getElementById('tx-fill-panel').hidden) return "panel hidden by the fill";
+            return "true";
+        })()"#,
+        Duration::from_secs(30),
+    )
+    .await?;
+    let text = app_text(&page).await?;
+    expect_in(
+        "fetch verdict counts",
+        "1 input updated this time. 1 of 2 inputs complete.",
+        &text,
+    )?;
+    // The verdict's evidence names the input by the number the row
+    // card shows (zero-based, the visible "Input 0" stamp), in the
+    // parallel sentence style (the round-12 finding). The evidence
+    // layer sits in the collapsed disclosure, so it is read from the
+    // DOM (textContent, not innerText).
+    let evidence_text = eval_json(
+        &page,
+        "fetch evidence names the visible input number",
+        "Array.from(document.querySelectorAll('#tx-fill-verdict .verdict .evidence-line'), n => n.textContent).join('|')",
+    )
+    .await?;
+    expect_in(
+        "fetch evidence names the visible input number",
+        "Input 0: Updated amount and previous output script (Nonstandard).",
+        &evidence_text,
+    )?;
+    // The 404's evidence is ONE line on the input the row cards
+    // show (the round-11 finding): the status named, and no second
+    // technical line quoting the request URL or repeating the txid.
+    let verdict = eval_json(
+        &page,
+        "fetch failure evidence",
+        r#"(() => {
+            const text = document.getElementById('tx-fill-verdict').textContent;
+            if (!text.includes("Input 1: Parent transaction not found by this explorer (HTTP 404).")) return "missing line: " + text;
+            if (text.includes("Parent transaction was not among those provided")) return "double report: " + text;
+            if (text.includes("explorer fetch for txid")) return "technical line: " + text;
+            if (text.includes("2222222222222222222222222222222222222222222222222222222222222222")) return "raw txid in evidence: " + text;
+            if (text.includes("mock-esplora")) return "request URL in evidence: " + text;
+            return "true";
+        })()"#,
+    )
+    .await?;
+    if verdict != "true" {
+        bail!("prevout fill: the 404's evidence is not the one-line no-URL shape: {verdict}");
+    }
+    let focus = eval_json(
+        &page,
+        "unresolved row focus",
+        r#"String(document.activeElement === document.querySelectorAll('#tx-input-rows .row-grid')[1].querySelectorAll('input')[2])"#,
+    )
+    .await?;
+    if focus != "true" {
+        bail!("prevout fill: the unresolved row's first missing field did not get the focus");
+    }
+    let count = mock_count(&page, &targets.spa_url, "mock count after fetch").await?;
+    if count != 2 {
+        bail!(
+            "prevout fill: the mock explorer counted {count} request(s); the two unresolved rows' txids expected"
+        );
+    }
+
+    // PASTE sub-leg (the second pass): the paste door still fills,
+    // and the verdict keeps the updated/completeness separation.
+    click_id(&page, "tx-fill-method-paste").await?;
+    // The paste action is joined to its textarea: attached
+    // below-right, no gap (the button's top edge on the textarea's
+    // bottom edge, right edges aligned).
+    let linked = eval_json(
+        &page,
+        "paste button joined to the parents textarea",
+        r"(() => {
+            const t = document.getElementById('tx-fill-parents').getBoundingClientRect();
+            const b = document.getElementById('tx-fill-button').getBoundingClientRect();
+            return JSON.stringify({ vseam: Math.round(b.top - t.bottom), halign: Math.round(t.right - b.right) });
+        })()",
+    )
+    .await?;
+    {
+        #[derive(serde::Deserialize)]
+        struct Join {
+            vseam: i64,
+            halign: i64,
+        }
+        let join: Join = serde_json::from_str(&linked)?;
+        if join.vseam.abs() > 2 || join.halign.abs() > 2 {
+            bail!(
+                "paste button join: the button's top edge is {vseam}px from the textarea's bottom edge, right edges {halign}px apart",
+                vseam = join.vseam,
+                halign = join.halign
+            );
+        }
+    }
+    println!(
+        "[ok] button link: the paste action hangs attached below-right of its textarea (no gap)"
+    );
+    set_value(&page, "tx-fill-parents", PARENT).await?;
+    click_id(&page, "tx-fill-button").await?;
+    wait_until_js(
+        &page,
+        "paste refill verdict",
+        r#"(() => {
+            const verdict = document.getElementById('tx-fill-verdict');
+            if (!verdict.textContent.includes('1 input already matched this time. 1 of 2 inputs complete.')) return "verdict " + verdict.textContent;
+            if (!verdict.textContent.includes('Input 0: Already carried this amount and previous output script (Nonstandard).')) return "evidence";
+            if (!verdict.textContent.includes('Input 1: Parent transaction was not among those provided.')) return "missing";
+            return "true";
+        })()"#,
+        Duration::from_secs(30),
+    )
+    .await?;
+    println!(
+        "[ok] re-paste honesty: pasting the same parent again reads '1 input already matched this time' -- never counted as an update"
+    );
+    // The compact report (one border, no duplicated counts): the slot
+    // carries no result-card border, the verdict box is the one
+    // border, the reason is one sentence, and the conclusion's counts
+    // are not repeated in labeled rows.
+    let compact = eval_json(
+        &page,
+        "fill report compact shape",
+        r#"(() => {
+            const slot = document.getElementById('tx-fill-verdict');
+            const verdict = slot.querySelector('.verdict');
+            if (!verdict) return "no verdict";
+            if (getComputedStyle(slot).borderTopWidth !== '0px') return "nested card border " + getComputedStyle(slot).borderTopWidth;
+            if (getComputedStyle(verdict).borderTopWidth === '0px') return "no verdict border";
+            if (!verdict.textContent.includes('Matched by transaction ID and output index.')) return "reason " + verdict.textContent;
+            if (verdict.textContent.includes('Inputs updated this time')) return "duplicate counts";
+            return "true";
+        })()"#,
+    )
+    .await?;
+    if compact != "true" {
+        bail!("prevout fill: the fill report is not the compact one-border shape: {compact}");
+    }
+    // NOTHING-TO-FETCH sub-leg: completing the last row's details by
+    // hand makes the fetch a no-op -- and that is NOT an error: the
+    // verdict renders the informational treatment (calm info badge,
+    // the exact calm copy), never the alarming "Needs attention". The
+    // rows still match the loaded transaction, so the no-op is the
+    // verdict's own conclusion, not the drift refusal. The fetch
+    // method's own controls come back first (the paste sub-leg above
+    // selected paste; the fetch button lives in the fetch body).
+    click_id(&page, "tx-fill-method-fetch").await?;
+    set_row_input(&page, "tx-input-rows", 1, 2, "5000").await?;
+    set_row_input(&page, "tx-input-rows", 1, 3, "51").await?;
+    wait_until_js(
+        &page,
+        "fill availability complete",
+        r#"(() => {
+            if (document.getElementById('tx-fill-bar-message').textContent !== 'All previous output details complete') return "message " + document.getElementById('tx-fill-bar-message').textContent;
+            if (document.getElementById('tx-fill-bar-count').textContent !== '2 of 2 inputs complete') return "count " + document.getElementById('tx-fill-bar-count').textContent;
+            if (document.getElementById('tx-fill-bar-glyph').textContent !== '\u2713') return "glyph " + document.getElementById('tx-fill-bar-glyph').textContent;
+            return "true";
+        })()"#,
+        Duration::from_secs(30),
+    )
+    .await?;
+    click_id(&page, "tx-fetch-button").await?;
+    wait_until_js(
+        &page,
+        "nothing to fetch verdict",
+        r#"(() => {
+            const slot = document.getElementById('tx-fill-verdict');
+            const badge = slot.querySelector('.badge');
+            if (!badge) return "no badge";
+            const heading = slot.querySelector('h3');
+            if (!heading || heading.textContent !== "Fill previous output details") return "heading " + (heading && heading.textContent);
+            if (badge.textContent !== "Info") return "badge " + badge.textContent;
+            if (!badge.className.includes("info")) return "class " + badge.className;
+            if (!slot.textContent.includes("Every input already has its amount and locking script.")) return "copy " + slot.textContent;
+            if (slot.textContent.includes("Nothing to fetch")) return "repetition " + slot.textContent;
+            if (slot.textContent.includes("Needs attention")) return "alarming badge";
+            if (!slot.textContent.includes("Build the transaction when the rows are ready.")) return "next action";
+            return "true";
+        })()"#,
+        Duration::from_secs(30),
+    )
+    .await?;
+    println!(
+        "[ok] nothing to fetch: the completed draft's fetch reads as an informational outcome -- the panel's own heading, a calm Info badge, one concise conclusion"
+    );
+    // Clearing the amount and the script restores the missing details
+    // the stale and drift sub-legs below need; the edit also clears
+    // the verdict.
+    set_row_input(&page, "tx-input-rows", 1, 2, "").await?;
+    set_row_input(&page, "tx-input-rows", 1, 3, "").await?;
+    wait_until_js(
+        &page,
+        "fill availability missing again",
+        r#"(() => {
+            if (document.getElementById('tx-fill-bar-message').textContent !== 'Previous output details missing') return "message " + document.getElementById('tx-fill-bar-message').textContent;
+            if (document.getElementById('tx-fill-bar-count').textContent !== '1 of 2 inputs complete') return "count " + document.getElementById('tx-fill-bar-count').textContent;
+            if (document.getElementById('tx-fill-bar-glyph').textContent !== '\u25cf') return "glyph " + document.getElementById('tx-fill-bar-glyph').textContent;
+            if (!document.getElementById('tx-fill-verdict').hidden) return "verdict shown";
+            return "true";
+        })()"#,
+        Duration::from_secs(30),
+    )
+    .await?;
+    // STALE sub-leg: a slow endpoint holds the round open; an edit
+    // landing inside the window bumps the draft's revision, and the
+    // reply must be DISCARDED with the honest verdict -- never
+    // silently written over the newer draft. The buttons stay dark
+    // for the whole round (the in-flight guard).
+    let slow_base = format!(
+        "{}/mock-esplora-slow",
+        targets.spa_url.trim_end_matches('/')
+    );
+    click_id(&page, "tx-fill-method-fetch").await?;
+    set_value(&page, "tx-fill-endpoint", &slow_base).await?;
+    click_id(&page, "tx-fetch-button").await?;
+    sleep(Duration::from_millis(500)).await;
+    set_row_input(&page, "tx-input-rows", 1, 4, "5").await?;
+    let in_flight = eval_json(
+        &page,
+        "fill buttons disabled in flight",
+        r#"String(document.getElementById('tx-fill-button').disabled && document.getElementById('tx-fetch-button').disabled)"#,
+    )
+    .await?;
+    if in_flight != "true" {
+        bail!("prevout fill: the fill buttons are not disabled while the round is in flight");
+    }
+    wait_until_js(
+        &page,
+        "stale reply verdict",
+        r#"(() => {
+            const verdict = document.getElementById('tx-fill-verdict');
+            if (!verdict.textContent.includes('The draft changed while fetching. Nothing was filled.')) return "verdict " + verdict.textContent;
+            if (!verdict.textContent.includes('Try again.')) return "next action";
+            return "true";
+        })()"#,
+        Duration::from_secs(30),
+    )
+    .await?;
+    let untouched = eval_json(
+        &page,
+        "stale reply wrote nothing",
+        r#"(() => {
+            const fields = document.querySelectorAll('#tx-input-rows .row-grid')[1].querySelectorAll('input');
+            if (fields[4].value !== "5") return "edit lost";
+            if (fields[2].value !== "") return "amount written";
+            if (fields[3].value !== "") return "script written";
+            return "true";
+        })()"#,
+    )
+    .await?;
+    if untouched != "true" {
+        bail!("prevout fill: the stale reply was written over the newer draft");
+    }
+    let enabled = eval_json(
+        &page,
+        "fill buttons back after the round",
+        r#"String(!document.getElementById('tx-fill-button').disabled && !document.getElementById('tx-fetch-button').disabled)"#,
+    )
+    .await?;
+    if enabled != "true" {
+        bail!("prevout fill: the fill buttons never came back after the round resolved");
+    }
+    println!(
+        "[ok] stale reply: the edit inside the round discarded the reply with the honest verdict; nothing was written"
+    );
+    // The rejected verdict's error stays visible when collapsed: the
+    // stale refusal holds an error, so closing the panel swaps the
+    // bar's glyph to the ✕ error mark (never color alone); the state
+    // glyph returns when the bar expands again, the verdict still
+    // sitting in the panel.
+    click_id(&page, "tx-fill-bar").await?;
+    wait_until_js(
+        &page,
+        "error glyph stays visible when collapsed",
+        r#"(() => {
+            const bar = document.getElementById('tx-fill-bar');
+            const panel = document.getElementById('tx-fill-panel');
+            if (bar.getAttribute('aria-expanded') !== 'false') return "aria-expanded " + bar.getAttribute('aria-expanded');
+            if (!panel.hidden) return "panel open";
+            if (document.getElementById('tx-fill-bar-glyph').textContent !== '\u2715') return "glyph " + document.getElementById('tx-fill-bar-glyph').textContent;
+            return "true";
+        })()"#,
+        Duration::from_secs(30),
+    )
+    .await?;
+    // Reopen for the drift leg below: the state glyph is back, the
+    // error summary was the collapsed bar's alone.
+    click_id(&page, "tx-fill-bar").await?;
+    wait_until_js(
+        &page,
+        "state glyph back when expanded",
+        r#"String(document.getElementById('tx-fill-bar-glyph').textContent === '\u25cf' && document.getElementById('tx-fill-bar').getAttribute('aria-expanded') === 'true' && !document.getElementById('tx-fill-panel').hidden)"#,
+        Duration::from_secs(30),
+    )
+    .await?;
+    println!(
+        "[ok] collapsed error summary: the rejected verdict left the ✕ mark on the collapsed bar's glyph; expanding restores the state glyph over the still-visible verdict"
+    );
+    // The drift leg: removing one of the two loaded rows (a) clears
+    // the fill verdict with the rest of the page's derived artifacts,
+    // and (b) makes the next FETCH refuse the whole round BEFORE any
+    // request -- the mock's counter must not move.
+    click_row_remove(&page, "tx-input-rows", 0).await?;
+    wait_until_js(
+        &page,
+        "fill verdict invalidated",
+        r#"(() => {
+            if (!document.getElementById('tx-fill-verdict').hidden) return "verdict shown";
+            if (document.getElementById('tx-fill-bar-message').textContent !== 'Previous output details missing') return "message " + document.getElementById('tx-fill-bar-message').textContent;
+            if (document.getElementById('tx-fill-bar-count').textContent !== '0 of 1 input complete') return "count " + document.getElementById('tx-fill-bar-count').textContent;
+            if (document.getElementById('tx-fill-bar-glyph').textContent !== '\u25cf') return "glyph " + document.getElementById('tx-fill-bar-glyph').textContent;
+            if (document.querySelector('#tx-input-rows .row-grid .row-index').textContent !== 'Input 0') return "stamp";
+            return "true";
+        })()"#,
+        Duration::from_secs(30),
+    )
+    .await?;
+    click_id(&page, "tx-fill-method-fetch").await?;
+    let before = mock_count(&page, &targets.spa_url, "mock count before drift").await?;
+    click_id(&page, "tx-fetch-button").await?;
+    wait_until_js(
+        &page,
+        "drift refusal text",
+        r#"(() => {
+            const verdict = document.getElementById('tx-fill-verdict');
+            if (!verdict.textContent.includes('Loaded transaction: 2 inputs. Current draft: 1. Reload to restore the original inputs.')) return "conclusion " + verdict.textContent;
+            if (!verdict.textContent.includes('No request was sent')) return "evidence";
+            if (!verdict.textContent.includes('Reloading replaces your edits')) return "warning";
+            return "true";
+        })()"#,
+        Duration::from_secs(30),
+    )
+    .await?;
+    let after = mock_count(&page, &targets.spa_url, "mock count after drift").await?;
+    if after != before {
+        bail!(
+            "prevout fill: the drift refusal sent {} request(s); it must send none",
+            after.saturating_sub(before)
+        );
+    }
+    let path = shoot(&page, &targets.artifacts_dir, "30-prevout-fill.png").await?;
+    println!(
+        "[ok] prevout fill: the fetched parent filled input 0's card and the verdict counts the updates in one compact one-border report; the re-pasted parent reads as already matched, not updated; removing a row clears the verdict, re-stamps the remaining row's index, and the refetch refuses naming the drift with ZERO requests ({path:?})"
+    );
+    // The load note is read-only status text, not a draft (the
+    // round-11 finding): its key stays in storage for the restore,
+    // but Saved Data neither counts nor lists it, and the count
+    // names exactly the draft entries the list shows.
+    click_id(&page, "nav-saved-data").await?;
+    wait_until_js(
+        &page,
+        "the load note is kept but not counted",
+        r#"(() => {
+            const note = localStorage.getItem('anvil-ui-1:tx-load-note');
+            if (note === null || !note.includes("Loaded transaction:")) return "note key " + note;
+            const status = document.getElementById('saved-data-status').textContent;
+            if (!status.includes("saved draft")) return "status " + status;
+            const list = document.getElementById('saved-data-keys').textContent;
+            if (list.includes("Loaded transaction note")) return "note listed as a draft";
+            const entries = document.querySelectorAll('#saved-data-keys li li').length;
+            if (!status.startsWith(entries + " saved draft")) return "count " + status + " vs " + entries + " entries";
+            return "true";
+        })()"#,
+        Duration::from_secs(30),
+    )
+    .await?;
+    println!(
+        "[ok] saved-data: the load note stays in storage for the restore but is neither counted nor listed as a draft"
+    );
+    print_console(&mut console);
+
+    profile_gate_legs(&page).await?;
+    print_console(&mut console);
+
+    build_and_balance_legs(&page, &targets.artifacts_dir, &targets.tx_hex).await?;
+    print_console(&mut console);
+
+    seed_generation_legs(&page, &targets.artifacts_dir).await?;
+    seed_workbench_legs(&page, &targets.artifacts_dir).await?;
+    seed_qr_legs(&page, &targets.artifacts_dir, &targets.qr_fixtures).await?;
+    print_console(&mut console);
+
+    derived_key_sign_legs(&page, &targets.artifacts_dir).await?;
+    print_console(&mut console);
+
+    xkey_legs(&page, &targets.artifacts_dir).await?;
+    print_console(&mut console);
+
+    multisig_secret_cell_legs(&page, &targets.artifacts_dir).await?;
+    print_console(&mut console);
+
+    severity_surfaces_legs(&page, &targets.artifacts_dir, &targets.tx_hex).await?;
+    print_console(&mut console);
+
+    row_reorder_legs(&page, &targets.artifacts_dir).await?;
+    print_console(&mut console);
+
+    Ok(())
+}
+
+/// The row-reordering legs (the up/down arrows on the transaction
+/// inputs and outputs): one click moves one row one slot, the WHOLE
+/// row swaps (cells, raw text, incomplete values), the displayed
+/// positions renumber, the persisted draft remaps under the SAME
+/// key so a reload reproduces the reordered rows exactly, the
+/// group's change invalidation fires ONCE per move, focus stays
+/// with the moved row, and the polite live region announces the new
+/// position. A reorder is amount-neutral: the fee display never
+/// moves.
+async fn row_reorder_legs(page: &Page, artifacts_dir: &Path) -> Result<()> {
+    // A fresh draft: clear storage, reload, land on Create/Edit
+    // Transaction.
+    eval_json(page, "clear reorder drafts", "(localStorage.clear(), 'ok')").await?;
+    bounded("reorder clean reload", STEP_TIMEOUT, page.reload()).await?;
+    wait_until_js(
+        page,
+        "reorder boot ready",
+        r#"String(document.body.dataset.boot === 'ready')"#,
+        STEP_TIMEOUT,
+    )
+    .await?;
+    wait_until_js(
+        page,
+        "reorder clean boot",
+        "String(!document.querySelector('.row-grid') && document.getElementById('tx-move-note') !== null)",
+        STEP_TIMEOUT,
+    )
+    .await?;
+    click_id(page, "nav-create-tx").await?;
+
+    // One valid input row (the balance strip computes), three output
+    // rows; the middle one's destination is invalid partial text ON
+    // PURPOSE: a move must carry the incomplete draft along, never
+    // clean or discard it.
+    click_id(page, "tx-add-input").await?;
+    set_row_input(page, "tx-input-rows", 0, 0, INPUT_TXID_STAND_IN).await?;
+    set_row_input(page, "tx-input-rows", 0, 1, "0").await?;
+    set_row_input(page, "tx-input-rows", 0, 2, "90000").await?;
+    set_row_input(page, "tx-input-rows", 0, 3, "51").await?;
+    set_row_input(page, "tx-input-rows", 0, 4, "4294967295").await?;
+    for (destination, amount) in [
+        ("1BgGZ9tcN4rm9KBzDn7KprQz87SZ26SAMH", "1000"),
+        ("not-an-address-yet", "2000"),
+        ("1BgGZ9tcN4rm9KBzDn7KprQz87SZ26SAMH", "3000"),
+    ] {
+        click_id(page, "tx-add-output").await?;
+        let row = row_count(page, "tx-output-rows").await? - 1;
+        set_row_input(page, "tx-output-rows", row, 0, "Address").await?;
+        set_row_input(page, "tx-output-rows", row, 1, destination).await?;
+        set_row_input(page, "tx-output-rows", row, 2, amount).await?;
+    }
+
+    // The disabled matrix at rest: the first row cannot move up, the
+    // last cannot move down, the middle row can move both ways; the
+    // labels name the row's one-based position; the input group's
+    // lone row carries the pair too (both disabled, visible).
+    let matrix = eval_json(
+        page,
+        "move buttons disabled matrix",
+        r#"(() => {
+            const state = (container, row, cls) => {
+                const rows = document.querySelectorAll('#' + container + ' .row-grid');
+                const b = rows[row] && rows[row].querySelector('.' + cls);
+                return b ? b.disabled + '|' + b.getAttribute('aria-label') : 'MISSING';
+            };
+            return JSON.stringify([
+                state('tx-output-rows', 0, 'row-move-up'),
+                state('tx-output-rows', 0, 'row-move-down'),
+                state('tx-output-rows', 1, 'row-move-up'),
+                state('tx-output-rows', 1, 'row-move-down'),
+                state('tx-output-rows', 2, 'row-move-up'),
+                state('tx-output-rows', 2, 'row-move-down'),
+                state('tx-input-rows', 0, 'row-move-up'),
+                state('tx-input-rows', 0, 'row-move-down'),
+            ]);
+        })()"#,
+    )
+    .await?;
+    let want_matrix = r#"["true|Move output 0 up","false|Move output 0 down","false|Move output 1 up","false|Move output 1 down","false|Move output 2 up","true|Move output 2 down","true|Move input 0 up","true|Move input 0 down"]"#;
+    if matrix != want_matrix {
+        bail!("move disabled matrix: {matrix}");
+    }
+    println!(
+        "[ok] move disabled matrix: the impossible arrows disable (visible) with position-named labels"
+    );
+
+    // The narrow-viewport contract: at 320px every action button is a
+    // 44x44 touch target, and the action cluster wraps BENEATH the
+    // fields with the pair together (one flex unit under the row's
+    // stacked cells).
+    apply_view_strict(
+        page,
+        View {
+            width: 320,
+            height: 700,
+            mobile: false,
+        },
+        true,
+    )
+    .await?;
+    let narrow = eval_json(
+        page,
+        "the 320px cluster geometry",
+        r#"(() => {
+            const row = document.querySelector('#tx-output-rows .row-grid');
+            const box = (el) => { const r = el.getBoundingClientRect(); return [r.top, r.bottom, r.left, r.right].map(Math.round); };
+            const field = row.querySelector('.field input');
+            const up = row.querySelector('.row-move-up');
+            const down = row.querySelector('.row-move-down');
+            const ub = box(up);
+            const db = box(down);
+            return JSON.stringify({
+                below_fields: ub[1] > box(field)[1],
+                up_size: [ub[1] - ub[0], ub[3] - ub[2]],
+                down_size: [db[1] - db[0], db[3] - db[2]],
+                together: Math.abs(ub[1] - db[1]) <= 1 && db[0] >= ub[2] - 1,
+            });
+        })()"#,
+    )
+    .await?;
+    if narrow != r#"{"below_fields":true,"up_size":[44,44],"down_size":[44,44],"together":true}"# {
+        bail!("the 320px cluster: {narrow}");
+    }
+    println!(
+        "[ok] 320px cluster: the pair wraps beneath the fields, together, 44x44 touch targets"
+    );
+    apply_view_strict(
+        page,
+        View {
+            width: DESKTOP_WIDTH,
+            height: DESKTOP_HEIGHT,
+            mobile: false,
+        },
+        true,
+    )
+    .await?;
+
+    // The fee display's baseline comes LATER: with the partial
+    // destination present the strip honestly reads unknown, so the
+    // amount-neutrality check runs once the draft is valid.
+
+    // The invalidation counter: the move must signal the group's
+    // change EXACTLY once (the shared invalidation and the save
+    // follow the one event; nothing re-fires it).
+    eval_json(
+        page,
+        "arm the change counter",
+        "(() => { window.__reorderChanges = 0; document.getElementById('tx-output-rows').addEventListener('change', () => { window.__reorderChanges++; }); return 'ok'; })()",
+    )
+    .await?;
+
+    // Move 1: the first output down. The rows swap with ALL values
+    // (the partial destination rides along), the stamps renumber,
+    // one change lands, the announcement reads position 1 of 3 (no
+    // "now last": the row is not last), and focus stays with the
+    // moved row's still-enabled arrow.
+    click_row_move(page, "tx-output-rows", 0, "down").await?;
+    let after = move_state(page, "after move 1").await?;
+    if after.cells
+        != [
+            "Address|not-an-address-yet|2000",
+            "Address|1BgGZ9tcN4rm9KBzDn7KprQz87SZ26SAMH|1000",
+            "Address|1BgGZ9tcN4rm9KBzDn7KprQz87SZ26SAMH|3000",
+        ]
+    {
+        bail!(
+            "after move 1: the rows did not swap with their values: {:?}",
+            after.cells
+        );
+    }
+    if after.stamps != ["Output 0", "Output 1", "Output 2"] {
+        bail!(
+            "after move 1: the stamps did not renumber: {:?}",
+            after.stamps
+        );
+    }
+    if after.changes != 1 {
+        bail!(
+            "after move 1: the group signaled {} changes, expected exactly 1",
+            after.changes
+        );
+    }
+    if after.note != "Output moved to position 1 of 3." {
+        bail!("after move 1: the announcement reads {:?}", after.note);
+    }
+    if !after.focus_is_move || after.focus_disabled || !after.focus_is_down {
+        bail!(
+            "after move 1: focus left the moved row's down arrow ({})",
+            after.focus_class
+        );
+    }
+    println!(
+        "[ok] move output down: the rows swap with their values, the stamps renumber, one change fires, the announcement reads position 1 of 3, focus stays"
+    );
+    shoot(page, artifacts_dir, "41-row-reorder").await?;
+
+    // Move 2: the same row down again. It lands LAST: the
+    // announcement names the slot, the arrow that was just clicked
+    // disables, and focus switches to its opposite arrow.
+    click_row_move(page, "tx-output-rows", 1, "down").await?;
+    let last = move_state(page, "after move 2").await?;
+    if last.cells[2] != "Address|1BgGZ9tcN4rm9KBzDn7KprQz87SZ26SAMH|1000" {
+        bail!("after move 2: the moved row is not last: {:?}", last.cells);
+    }
+    if last.note != "Output moved to position 2 of 3, now last." {
+        bail!("after move 2: the announcement reads {:?}", last.note);
+    }
+    if !last.focus_is_move || !last.focus_is_up || last.focus_disabled {
+        bail!(
+            "after move 2: focus did not switch to the moved row's up arrow ({})",
+            last.focus_class
+        );
+    }
+    let activated_now_disabled = eval_json(
+        page,
+        "the just-disabled down arrow",
+        r#"String(document.querySelectorAll('#tx-output-rows .row-grid')[2].querySelector('.row-move-down').disabled)"#,
+    )
+    .await?;
+    if activated_now_disabled != "true" {
+        bail!("after move 2: the last row's down arrow is not disabled");
+    }
+    println!(
+        "[ok] move output to last: the announcement names the slot, focus switches to the opposite arrow"
+    );
+
+    // Move 3: the reverse (the opposite arrow restores the earlier
+    // order -- no confirmation, immediately reversible).
+    click_row_move(page, "tx-output-rows", 2, "up").await?;
+    let back = move_state(page, "after move 3").await?;
+    if back.cells[1] != "Address|1BgGZ9tcN4rm9KBzDn7KprQz87SZ26SAMH|1000"
+        || back.cells[2] != "Address|1BgGZ9tcN4rm9KBzDn7KprQz87SZ26SAMH|3000"
+    {
+        bail!(
+            "after move 3: the reverse did not restore the order: {:?}",
+            back.cells
+        );
+    }
+    if back.note != "Output moved to position 1 of 3." {
+        bail!("after move 3: the announcement reads {:?}", back.note);
+    }
+    println!("[ok] move output back up: the opposite arrow reverses the swap");
+
+    // The reload reproduces the reordered rows EXACTLY: same order,
+    // the partial destination intact, the stamps renumbered.
+    bounded("reorder reload", STEP_TIMEOUT, page.reload()).await?;
+    wait_until_js(
+        page,
+        "reorder boot ready",
+        r#"String(document.body.dataset.boot === 'ready')"#,
+        STEP_TIMEOUT,
+    )
+    .await?;
+    click_id(page, "nav-create-tx").await?;
+    wait_until_js(
+        page,
+        "reorder rows restored",
+        r#"String(document.querySelectorAll('#tx-output-rows .row-grid').length === 3 && document.querySelectorAll('#tx-output-rows .row-grid')[0].querySelectorAll('input, select')[1].value === 'not-an-address-yet')"#,
+        STEP_TIMEOUT,
+    )
+    .await?;
+    let restored = move_state(page, "after reload").await?;
+    if restored.cells
+        != [
+            "Address|not-an-address-yet|2000",
+            "Address|1BgGZ9tcN4rm9KBzDn7KprQz87SZ26SAMH|1000",
+            "Address|1BgGZ9tcN4rm9KBzDn7KprQz87SZ26SAMH|3000",
+        ]
+    {
+        bail!(
+            "after reload: the reordered draft did not restore: {:?}",
+            restored.cells
+        );
+    }
+    if restored.stamps != ["Output 0", "Output 1", "Output 2"] {
+        bail!("after reload: the stamps read {:?}", restored.stamps);
+    }
+    println!(
+        "[ok] reorder reload: the persisted draft remapped, the reordered rows restore with the partial destination intact"
+    );
+
+    // Amount-neutrality, now on a valid draft: fix the partial
+    // destination (the reloaded draft's FIRST row carries it), read
+    // the strip's fee, build, and the fee display must survive a
+    // reorder untouched.
+    set_row_input(
+        page,
+        "tx-output-rows",
+        0,
+        1,
+        "1BgGZ9tcN4rm9KBzDn7KprQz87SZ26SAMH",
+    )
+    .await?;
+    wait_until_js(
+        page,
+        "reorder strip computed",
+        r#"String(/Estimated fee so far: /.test(document.getElementById('tx-balance-line').textContent))"#,
+        Duration::from_secs(30),
+    )
+    .await?;
+    let fee_before = strip_fee_sats(page, "reorder fee before").await?;
+    click_id(page, "create-tx-action").await?;
+    wait_until_js(
+        page,
+        "reorder build rendered",
+        "String(document.querySelector('#create-tx-result .badge') !== null)",
+        Duration::from_secs(60),
+    )
+    .await?;
+    eval_json(
+        page,
+        "re-arm the change counter",
+        "(() => { window.__reorderChanges = 0; document.getElementById('tx-output-rows').addEventListener('change', () => { window.__reorderChanges++; }); return 'ok'; })()",
+    )
+    .await?;
+    click_row_move(page, "tx-output-rows", 0, "down").await?;
+    let invalidated = eval_json(
+        page,
+        "the move invalidates the stale report",
+        r#"String(window.__reorderChanges === 1 && document.getElementById('create-tx-result').hidden)"#,
+    )
+    .await?;
+    if invalidated != "true" {
+        bail!("the move did not hide the stale report exactly once ({invalidated})");
+    }
+    println!("[ok] reorder invalidation: one change, the stale report hides");
+
+    // Amount-neutrality: the fee display never moved.
+    let fee_after = strip_fee_sats(page, "reorder fee after").await?;
+    if fee_after != fee_before {
+        bail!("the reorder moved the fee display: {fee_before} -> {fee_after}");
+    }
+    println!(
+        "[ok] reorder fee neutrality: the strip's estimated fee stayed {fee_before} sats through the move"
+    );
+
+    // The input group's pair works the same way (the announcement
+    // carries no "now last" note: the inputs have no such slot).
+    click_id(page, "tx-add-input").await?;
+    let second_txid = INPUT_TXID_STAND_IN.replace('1', "2");
+    set_row_input(page, "tx-input-rows", 1, 0, &second_txid).await?;
+    click_row_move(page, "tx-input-rows", 0, "down").await?;
+    let inputs = eval_json(
+        page,
+        "the input move",
+        r#"(() => {
+            const rows = document.querySelectorAll('#tx-input-rows .row-grid');
+            return JSON.stringify({
+                first: rows[0].querySelectorAll('input, select')[0].value,
+                note: document.getElementById('tx-move-note').textContent,
+                focus: document.activeElement.className,
+            });
+        })()"#,
+    )
+    .await?;
+    let want_input = format!(
+        r#"{{"first":"{}","note":"Input moved to position 1 of 2.","focus":"row-move row-move-up"}}"#,
+        second_txid
+    );
+    if inputs != want_input {
+        bail!("the input move: {inputs}, expected {want_input}");
+    }
+    println!(
+        "[ok] move input down: the rows swap, the announcement reads position 1 of 2 (no last-slot note), focus switched to the up arrow"
+    );
+
+    // The stale-note reset, leg 1 (the load/replace flow): the move
+    // above left the note set; pasting the loader's hex is itself an
+    // edit (its own reset clears), and the load's reset empties the
+    // note with the rest of the derived state -- loading a new
+    // transaction never leaves the old announcement standing.
+    set_value(page, "tx-load-hex", PARENT).await?;
+    click_id(page, "tx-load-button").await?;
+    wait_until_js(
+        page,
+        "reorder load rendered",
+        r#"String(document.getElementById('tx-load-note').textContent.includes('Loaded transaction: 1 input, 1 output, version 2.'))"#,
+        STEP_TIMEOUT,
+    )
+    .await?;
+    let note_after_load = eval_json(
+        page,
+        "the load empties the move note",
+        r#"String(document.getElementById('tx-move-note').textContent)"#,
+    )
+    .await?;
+    if !note_after_load.is_empty() {
+        bail!("after the load: the move note still reads {note_after_load:?}");
+    }
+    println!("[ok] load reset: the move note emptied with the replaced draft");
+
+    // Leg 2 (the profile change): the note re-arms with a move (a
+    // second row joins the loaded single-input draft), then the
+    // switch's shared reset empties it; the switch back restores the
+    // flow's baseline profile.
+    click_id(page, "tx-add-input").await?;
+    click_row_move(page, "tx-input-rows", 0, "down").await?;
+    let note_before_switch = eval_json(
+        page,
+        "the move re-arms the note",
+        r#"String(document.getElementById('tx-move-note').textContent)"#,
+    )
+    .await?;
+    if note_before_switch != "Input moved to position 1 of 2." {
+        bail!("before the profile switch: the move note reads {note_before_switch:?}");
+    }
+    switch_profile_confirmed(page, "testnet3").await?;
+    let note_after_switch = eval_json(
+        page,
+        "the profile switch empties the move note",
+        r#"String(document.getElementById('tx-move-note').textContent)"#,
+    )
+    .await?;
+    if !note_after_switch.is_empty() {
+        bail!("after the profile switch: the move note still reads {note_after_switch:?}");
+    }
+    println!("[ok] profile reset: the move note emptied with the invalidated drafts");
+    switch_profile_confirmed(page, "BTC mainnet").await?;
+
+    // Leave no draft behind for the later legs.
+    eval_json(page, "clear reorder drafts", "(localStorage.clear(), 'ok')").await?;
+    bounded("reorder clean exit", STEP_TIMEOUT, page.reload()).await?;
+    Ok(())
+}
+
+/// The reorder legs' one read: the output group's row values, row
+/// stamps, the live region's text, the change counter, and where
+/// focus sits (the move pair's vocabulary: class, kind, direction).
+#[derive(serde::Deserialize)]
+struct MoveState {
+    #[serde(default)]
+    cells: Vec<String>,
+    #[serde(default)]
+    stamps: Vec<String>,
+    #[serde(default)]
+    changes: i64,
+    #[serde(default)]
+    note: String,
+    #[serde(default)]
+    focus_class: String,
+    #[serde(default)]
+    focus_is_move: bool,
+    #[serde(default)]
+    focus_is_up: bool,
+    #[serde(default)]
+    focus_is_down: bool,
+    #[serde(default)]
+    focus_disabled: bool,
+}
+
+async fn move_state(page: &Page, step: &str) -> Result<MoveState> {
+    let raw = eval_json(
+        page,
+        step,
+        r#"(() => {
+            const rows = document.querySelectorAll('#tx-output-rows .row-grid');
+            const cells = Array.from(rows, (row) => Array.from(row.querySelectorAll('input, select'), (c) => c.value).join('|'));
+            const stamps = Array.from(rows, (row) => row.querySelector('.row-index').textContent);
+            const focus = document.activeElement;
+            const cl = focus ? focus.className : '';
+            return JSON.stringify({
+                cells,
+                stamps,
+                changes: window.__reorderChanges === undefined ? -1 : window.__reorderChanges,
+                note: document.getElementById('tx-move-note').textContent,
+                focus_class: cl,
+                focus_is_move: cl.includes('row-move'),
+                focus_is_up: cl.includes('row-move-up'),
+                focus_is_down: cl.includes('row-move-down'),
+                focus_disabled: focus ? focus.disabled === true : false,
+            });
+        })()"#,
+    )
+    .await?;
+    Ok(serde_json::from_str(&raw)?)
+}
+
+/// The severity visual grammar's legs (D-2-5's chromatic identity):
+/// each verdict renders the surface its badge kind's severity picks
+/// (rejected -> error, unknown -> warning, decoded -> info, verified
+/// -> success), no two of the four share a class set, and the
+/// page-level notes ride the grammar's classes: the profile-change
+/// note stays the rail strip, while the transaction load's SUCCESS
+/// is the direct outcome of an explicit user action and renders the
+/// verdict surface (the green tile) -- its refusal stays the error
+/// strip. The existing flows already produce every severity; this
+/// leg asserts the surfaces on them.
+async fn severity_surfaces_legs(page: &Page, artifacts_dir: &Path, tx_hex: &str) -> Result<()> {
+    // The profile-change note: the warning strip (a profile switch
+    // outdates every rendered result). Switch to the profile that is
+    // NOT current (so the change event always fires), assert the
+    // strip's classes, then switch back to Mainnet.
+    let current = eval_json(
+        page,
+        "current chain profile",
+        "document.getElementById('chain-profile').value",
+    )
+    .await?;
+    let other = if current == "Signet" {
+        "BTC mainnet"
+    } else {
+        "signet"
+    };
+    switch_profile_confirmed(page, other).await?;
+    wait_until_js(
+        page,
+        "profile note warning strip",
+        r#"(() => {
+            const note = document.getElementById('profile-note');
+            if (note.hidden) return "note hidden";
+            if (note.className !== "profile-note sev-strip sev-warning") return "classes " + note.className;
+            return "true";
+        })()"#,
+        Duration::from_secs(30),
+    )
+    .await?;
+    switch_profile_confirmed(page, "BTC mainnet").await?;
+    println!("[ok] severity strips: the profile-change note renders the warning strip classes");
+
+    // The transaction load note: a refused load is the error strip,
+    // a loaded transaction the SUCCESS VERDICT SURFACE (the green
+    // tile: the direct outcome of an explicit user action) -- same
+    // grammar, distinct roles.
+    click_id(page, "nav-create-tx").await?;
+    set_value(page, "tx-load-hex", "zz-not-hex").await?;
+    click_id(page, "tx-load-button").await?;
+    wait_until_js(
+        page,
+        "load note error strip",
+        r#"(() => {
+            const note = document.getElementById('tx-load-note');
+            if (note.hidden || note.offsetHeight === 0) return "note hidden";
+            if (note.className !== "load-note sev-strip sev-error") return "classes " + note.className;
+            return "true";
+        })()"#,
+        Duration::from_secs(30),
+    )
+    .await?;
+    set_value(page, "tx-load-hex", tx_hex).await?;
+    click_id(page, "tx-load-button").await?;
+    wait_until_js(
+        page,
+        "load note success tile",
+        r#"(() => {
+            const note = document.getElementById('tx-load-note');
+            if (note.hidden || note.offsetHeight === 0) return "note hidden";
+            if (!note.textContent.startsWith("Loaded transaction:")) return "text " + note.textContent;
+            if (note.className !== "load-note sev-surface sev-success") return "classes " + note.className;
+            return "true";
+        })()"#,
+        Duration::from_secs(30),
+    )
+    .await?;
+    println!(
+        "[ok] severity surfaces: the load note flips the error strip (refusal) and the success verdict tile (loaded), while the profile-change note stays the warning rail strip"
+    );
+
+    // The surfaces, on reports the existing flows already produce,
+    // all on the verify page (every set_value edit resets the page's
+    // action state, so each click re-runs the check). The unsigned
+    // PARENT's validity is unknown (the Unknown badge) -> the warning
+    // surface beside its info-surfaced decode; the signed fixture's
+    // validity is verified -> the success surface; the refused hex is
+    // the render_error path -> the error surface.
+    click_id(page, "nav-verify").await?;
+    set_value(page, "verify-data", PARENT).await?;
+    click_id(page, "verify-action").await?;
+    wait_until_js(
+        page,
+        "unsigned decode + validity surfaces",
+        r#"(() => {
+            const verdict = document.querySelector('#verify-result .verdict');
+            const appended = document.querySelector('#verify-result .report-block .verdict');
+            if (!verdict || !appended) return "verdict missing";
+            if (verdict.className !== "verdict sev-surface sev-info") return "decode classes " + verdict.className;
+            if (appended.className !== "verdict sev-surface sev-warning") return "validity classes " + appended.className;
+            if (verdict.className === appended.className) return "the two verdicts share a class set";
+            const badge = document.querySelector('#verify-result .badge');
+            const badge2 = document.querySelector('#verify-result .report-block .badge');
+            if (badge.className !== "badge sev-badge sev-info") return "decode badge " + badge.className;
+            if (badge2.className !== "badge sev-badge sev-warning") return "validity badge " + badge2.className;
+            return "true";
+        })()"#,
+        Duration::from_secs(30),
+    )
+    .await?;
+    let path = shoot(page, artifacts_dir, "32-severity-surfaces-unsigned.png").await?;
+    println!(
+        "[ok] severity surfaces: the unsigned tx renders the info surface (decode) beside the warning surface (validity unknown) ({path:?})"
+    );
+    set_value(page, "verify-data", tx_hex).await?;
+    click_id(page, "verify-action").await?;
+    wait_until_js(
+        page,
+        "signed decode + validity surfaces",
+        r#"(() => {
+            const verdict = document.querySelector('#verify-result .verdict');
+            const appended = document.querySelector('#verify-result .report-block .verdict');
+            if (!verdict || !appended) return "verdict missing";
+            if (verdict.className !== "verdict sev-surface sev-info") return "decode classes " + verdict.className;
+            if (appended.className !== "verdict sev-surface sev-success") return "validity classes " + appended.className;
+            const badge2 = document.querySelector('#verify-result .report-block .badge');
+            if (badge2.className !== "badge sev-badge sev-success") return "validity badge " + badge2.className;
+            return "true";
+        })()"#,
+        Duration::from_secs(30),
+    )
+    .await?;
+    let path = shoot(page, artifacts_dir, "32b-severity-surfaces-signed.png").await?;
+    println!(
+        "[ok] severity surfaces: the signed fixture renders the info surface (decode) beside the success surface (verified) ({path:?})"
+    );
+    set_value(page, "verify-data", "zz-not-hex").await?;
+    click_id(page, "verify-action").await?;
+    wait_until_js(
+        page,
+        "verify refusal error surface",
+        r#"(() => {
+            const verdict = document.querySelector('#verify-result .verdict');
+            if (!verdict) return "no verdict";
+            if (verdict.className !== "verdict sev-surface sev-error") return "classes " + verdict.className;
+            const badge = document.querySelector('#verify-result .badge');
+            if (badge.className !== "badge sev-badge sev-error") return "badge " + badge.className;
+            return "true";
+        })()"#,
+        Duration::from_secs(30),
+    )
+    .await?;
+    let path = shoot(page, artifacts_dir, "32c-severity-surfaces-refusal.png").await?;
+    println!(
+        "[ok] severity surfaces: the refusal renders the error surface -- four surfaces seen, no shared class set ({path:?})"
+    );
+    Ok(())
+}
+
+/// The populated-draft profile gate (the round-14 finding): a profile
+/// change while any non-secret draft holds content is NOT applied --
+/// the select reverts and the header strip asks, naming the
+/// consequence with the saved-field count; keeping changes nothing;
+/// confirming applies, clears, and refreshes; an empty draft applies
+/// immediately. The gate rides the same listener path a
+/// test-dispatched change takes.
+async fn profile_gate_legs(page: &Page) -> Result<()> {
+    // The mainnet profile stands (the earlier reset leg); populate
+    // one draft so the change is gated.
+    click_id(page, "nav-analysis").await?;
+    set_value(page, "analysis-tx", "profile-gate-draft-sentinel").await?;
+    select_option(page, "chain-profile", "signet").await?;
+    wait_until_js(
+        page,
+        "profile gate shows with the count and the reverted select",
+        r#"(() => {
+            const gate = document.getElementById('profile-gate');
+            if (gate.hidden) return "gate hidden";
+            if (document.getElementById('chain-profile').value !== "Mainnet") return "select not reverted: " + document.getElementById('chain-profile').value;
+            const text = document.getElementById('profile-gate-text').textContent;
+            if (!/^Switching to signet clears the current draft on every page: [1-9]\d* saved fields?\.$/.test(text)) return "text " + text;
+            if (document.getElementById('profile-gate-switch').textContent !== "Switch and clear") return "switch label";
+            if (document.getElementById('profile-gate-keep').textContent !== "Keep current profile") return "keep label";
+            if (document.getElementById('analysis-tx').value === "") return "draft already cleared";
+            return "true";
+        })()"#,
+        Duration::from_secs(30),
+    )
+    .await?;
+    println!(
+        "[ok] profile gate: the populated draft's change reverts the select and names the consequence with the saved-field count"
+    );
+
+    // The live count (the round-15 finding): a draft typed while the
+    // gate shows refreshes the gate's copy with the new count. The
+    // count derives from the same draft inventory the Saved Data page
+    // counts, so the refreshed copy is that source's live number. A
+    // clear first makes the increment deterministic whatever the
+    // earlier legs left in the field.
+    click_id(page, "nav-verify").await?;
+    // The round-21 kind-aware gate: the Data field's persistence rides
+    // the CURRENT kind's own parse, so the increment draft is a real
+    // transaction hex under the Transaction kind (garbage no longer
+    // counts as a draft there).
+    select_option(page, "verify-kind", "Transaction").await?;
+    set_value(page, "verify-data", "").await?;
+    let before = gate_count(page).await?;
+    set_value(page, "verify-data", PARENT).await?;
+    let after = gate_count(page).await?;
+    if after != before + 1 {
+        bail!("profile_gate_live_count: the gate count went {before} -> {after}, expected +1");
+    }
+    wait_until_js(
+        page,
+        "profile gate live count copy",
+        r#"(() => {
+            const gate = document.getElementById('profile-gate');
+            if (gate.hidden) return "gate hidden";
+            if (document.getElementById('chain-profile').value !== "Mainnet") return "select not reverted: " + document.getElementById('chain-profile').value;
+            const text = document.getElementById('profile-gate-text').textContent;
+            if (!/^Switching to signet clears the current draft on every page: [1-9]\d* saved fields?\.$/.test(text)) return "text " + text;
+            return "true";
+        })()"#,
+        Duration::from_secs(30),
+    )
+    .await?;
+    println!(
+        "[ok] profile gate live count: typing a second draft elsewhere refreshed the gate's copy ({before} -> {after}), gate still pending"
+    );
+
+    // Keep: nothing changes -- the draft survives, the profile stands.
+    click_id(page, "profile-gate-keep").await?;
+    let kept = eval_json(
+        page,
+        "profile gate keep",
+        r#"String(document.getElementById('profile-gate').hidden && document.getElementById('chain-profile').value === "Mainnet" && document.getElementById('analysis-tx').value !== "")"#,
+    )
+    .await?;
+    if kept != "true" {
+        bail!("profile_gate_keep: {kept}");
+    }
+    println!("[ok] profile gate keep: nothing changed, the draft survives on the current profile");
+
+    // The draft still holds content: a second change is gated again.
+    select_option(page, "chain-profile", "signet").await?;
+    wait_until_js(
+        page,
+        "profile gate shows again",
+        "String(!document.getElementById('profile-gate').hidden)",
+        Duration::from_secs(30),
+    )
+    .await?;
+    // Confirm: the switch applies, every draft clears, the applied
+    // change's notice shows.
+    click_id(page, "profile-gate-switch").await?;
+    wait_until_js(
+        page,
+        "profile gate confirm applies and clears",
+        r#"(() => {
+            if (document.getElementById('chain-profile').value !== "Signet") return "select " + document.getElementById('chain-profile').value;
+            if (document.getElementById('analysis-tx').value !== "") return "draft not cleared";
+            if (!document.getElementById('profile-gate').hidden) return "gate still open";
+            const note = document.getElementById('profile-note');
+            if (note.hidden || !note.textContent.includes("Results cleared")) return "notice " + note.textContent;
+            return "true";
+        })()"#,
+        Duration::from_secs(30),
+    )
+    .await?;
+    println!("[ok] profile gate confirm: the switch applied and every draft cleared");
+
+    // An empty draft applies immediately: no gate on the way back.
+    select_option(page, "chain-profile", "BTC mainnet").await?;
+    let immediate = eval_json(
+        page,
+        "profile gate empty draft",
+        r#"String(document.getElementById('profile-gate').hidden && document.getElementById('chain-profile').value === "Mainnet" && !document.getElementById('profile-note').hidden)"#,
+    )
+    .await?;
+    if immediate != "true" {
+        bail!("profile_gate_empty_draft: {immediate}");
+    }
+    println!("[ok] profile gate: the empty draft's change applied immediately, no gate");
+
+    // The cleared-results notice dismisses the moment a check
+    // re-computes on the current profile (the round-15 finding): the
+    // notice the empty-draft switch above raised is visible; one
+    // fresh Fee check renders its report and the strip is gone -- no
+    // further profile change involved.
+    click_id(page, "nav-analysis").await?;
+    select_option(page, "analysis-kind", "Fee").await?;
+    set_value(page, "analysis-tx", PARENT).await?;
+    set_value(page, "analysis-prevouts", "100000").await?;
+    click_id(page, "analysis-action").await?;
+    wait_until_js(
+        page,
+        "profile notice dismissed by a fresh check",
+        r#"(() => {
+            const badge = document.querySelector('#analysis-result .badge');
+            if (!badge || badge.textContent !== "Fee known") return "no fresh result: " + (badge ? badge.textContent : "none");
+            if (document.getElementById('profile-note').hidden) return "true";
+            return "notice still visible: " + document.getElementById('profile-note').textContent;
+        })()"#,
+        Duration::from_secs(30),
+    )
+    .await?;
+    println!(
+        "[ok] profile notice: the first successful check on the current profile dismissed the cleared-results strip"
+    );
+    Ok(())
+}
+
+/// The saved-field count the profile gate's copy currently names.
+/// Errors name the copy itself, so a dissolved gate fails the caller
+/// with what the strip actually shows.
+async fn gate_count(page: &Page) -> Result<usize> {
+    let text = eval_json(
+        page,
+        "profile gate count",
+        r#"(() => {
+            const text = document.getElementById('profile-gate-text').textContent;
+            const match = text.match(/(\d+) saved/);
+            return match ? match[1] : text;
+        })()"#,
+    )
+    .await?;
+    text.parse::<usize>()
+        .map_err(|_| anyhow::anyhow!("profile gate count: the gate copy {text:?} names no count"))
+}
+
+/// The Seed Generation workbench (card 12): the staged structure over
+/// a random 24-word draw (masked numbered grid, reveal, the recorded
+/// gate, the passphrase pair, the BIP 84 derivation's shape, the
+/// pagination), the deterministic import path (the published BIP 84
+/// vector's first address from the fixed mnemonic), the custom-path
+/// refusal (D-2-6), and the refresh survival at the entropy stage
+/// (D-2-9: the observations persist, the secrets never do).
+async fn seed_generation_legs(page: &Page, artifacts_dir: &Path) -> Result<()> {
+    // Mainnet stands (the balance legs left it); the BIP 84 vector is
+    // a mainnet address.
+    click_id(page, "nav-seed-gen").await?;
+    let empty = eval_json(
+        page,
+        "seed start empty",
+        r#"(() => {
+            if (document.getElementById('page-seed-gen').hidden) return 'page hidden';
+            if (document.getElementById('seed-entropy-stage').hidden) return 'entropy hidden';
+            if (!document.getElementById('seed-import-stage').hidden) return 'import visible';
+            if (!document.getElementById('seed-words-stage').hidden) return 'words visible';
+            if (!document.getElementById('seed-passphrase-stage').hidden) return 'passphrase visible';
+            if (!document.getElementById('seed-derive-stage').hidden) return 'derive visible';
+            if (!document.getElementById('seed-progress').hidden) return 'progress visible';
+            for (const id of ['seed-seed-empty', 'seed-root-empty', 'seed-derive-empty', 'seed-bip85-empty']) {
+                if (document.getElementById(id).hidden) return id + ' hidden';
+            }
+            if (document.getElementById('seed-seed-empty').textContent !== 'No mnemonic loaded. Generate or import a mnemonic below.') return 'seed empty copy ' + document.getElementById('seed-seed-empty').textContent;
+            const pointed = 'No mnemonic loaded. Generate or import a mnemonic on the Seed tab.';
+            for (const id of ['seed-root-empty', 'seed-derive-empty', 'seed-bip85-empty']) {
+                if (document.getElementById(id).textContent !== pointed) return id + ' copy ' + document.getElementById(id).textContent;
+                if (document.getElementById(id).querySelector('a.seed-empty-link') === null) return id + ' link missing';
+            }
+            if (document.getElementById('seed-context-words').textContent !== 'No mnemonic loaded') return 'strip words ' + document.getElementById('seed-context-words').textContent;
+            if (!document.getElementById('seed-context-passphrase-fact').hidden) return 'strip passphrase shown';
+            if (!document.getElementById('seed-context-fingerprint-fact').hidden) return 'strip fingerprint shown';
+            if (document.getElementById('seed-context-network').textContent !== 'BTC mainnet') return 'strip network';
+            const b = document.getElementById('seed-gen-action');
+            if (b.textContent !== 'Generate mnemonic' || b.disabled) return 'button ' + b.textContent + b.disabled;
+            if (document.getElementById('seed-coin-count').textContent !== '0' || document.getElementById('seed-dice-count').textContent !== '0') return 'counts';
+            return 'true';
+        })()"#,
+    )
+    .await?;
+    if empty != "true" {
+        bail!("seed start-empty: {empty}");
+    }
+    println!(
+        "[ok] seed start-empty: the workbench opens with the shared empty state on all four tabs (the three pointing back at the Seed tab through the link), the unloaded strip, and the generate action (D-2-8)"
+    );
+
+    // Round-18 finding 1: generation with ZERO observations succeeds.
+    // The transcript is empty here (a fresh page), the strength drops
+    // to 12 words, and the generate action must produce a full grid,
+    // not a randomness-source blame.
+    select_option(page, "seed-strength", "12 words (128 bits)").await?;
+    click_id(page, "seed-gen-action").await?;
+    wait_until_js(
+        page,
+        "seed zero-observation generation",
+        r"(() => {
+            const words = [...document.querySelectorAll('#seed-words-grid .seed-word')];
+            if (words.length !== 12) return 'count ' + words.length;
+            if (!words.every((i) => i.type === 'password' && i.value.length > 0 && i.readOnly)) return 'not masked readonly';
+            const badge = document.querySelector('#seed-gen-result .badge');
+            if (!badge || badge.textContent !== 'Checksum valid') return 'badge ' + (badge ? badge.textContent : 'none');
+            const panel = document.getElementById('seed-gen-result');
+            if (panel.textContent.includes('randomness source')) return 'source blame ' + panel.textContent.slice(0, 200);
+            if (!panel.textContent.includes('No supplemental observations')) return 'supplement note';
+            return 'true';
+        })()",
+        Duration::from_secs(30),
+    )
+    .await?;
+    println!(
+        "[ok] seed zero-observation generation: a 12-word mnemonic generates from the empty transcript, no error, no blame"
+    );
+
+    // Round-18 finding 1, the record-then-clear path: one observation
+    // recorded, the transcript cleared again, and generation succeeds
+    // at 24 words as if nothing had been typed.
+    click_id(page, "seed-die-1").await?;
+    wait_until_js(
+        page,
+        "seed one observation recorded",
+        r#"String(document.getElementById('seed-dice-count').textContent === '1' && !document.getElementById('seed-obs-clear').hidden && document.getElementById('seed-words-grid').children.length === 0)"#,
+        Duration::from_secs(30),
+    )
+    .await?;
+    click_id(page, "seed-obs-clear").await?;
+    wait_until_js(
+        page,
+        "seed transcript cleared",
+        r#"String(document.getElementById('seed-transcript').value === '' && document.getElementById('seed-dice-count').textContent === '0' && document.getElementById('seed-obs-clear').hidden && document.getElementById('seed-progress').hidden)"#,
+        Duration::from_secs(30),
+    )
+    .await?;
+    select_option(page, "seed-strength", "24 words (256 bits)").await?;
+    click_id(page, "seed-gen-action").await?;
+    wait_until_js(
+        page,
+        "seed generate after clearing",
+        r"(() => {
+            const words = [...document.querySelectorAll('#seed-words-grid .seed-word')];
+            if (words.length !== 24) return 'count ' + words.length;
+            if (!words.every((i) => i.type === 'password' && i.value.length > 0 && i.readOnly)) return 'not masked readonly';
+            const badge = document.querySelector('#seed-gen-result .badge');
+            if (!badge || badge.textContent !== 'Checksum valid') return 'badge ' + (badge ? badge.textContent : 'none');
+            const panel = document.getElementById('seed-gen-result');
+            if (panel.textContent.includes('randomness source')) return 'source blame ' + panel.textContent.slice(0, 200);
+            return 'true';
+        })()",
+        Duration::from_secs(30),
+    )
+    .await?;
+    println!(
+        "[ok] seed generate after clearing: recording then clearing the observations leaves a working 24-word generation"
+    );
+
+    // 24-word strength, then 3 dice throws typed through the counters:
+    // the live progress line carries the door's own centipoints (3 x
+    // 258 centipoints floored = 775 => ~7.8 bits rounded) against the
+    // strength's 256-bit reference.
+    select_option(page, "seed-strength", "24 words (256 bits)").await?;
+    for _ in 0..3 {
+        click_id(page, "seed-die-4").await?;
+    }
+    wait_until_js(
+        page,
+        "seed progress line",
+        r#"String(document.getElementById('seed-progress').textContent === '3 rolls \u00b7 ~7.8 theoretical bits of a 256-bit reference' && !document.getElementById('seed-progress').hidden && document.getElementById('seed-dice-count').textContent === '3' && !document.getElementById('seed-obs-clear').hidden)"#,
+        Duration::from_secs(30),
+    )
+    .await?;
+    let path = shoot(page, artifacts_dir, "32-seed-entropy.png").await?;
+    println!(
+        "[ok] seed entropy: 3 dice throws read '3 rolls \u{b7} ~7.8 theoretical bits of a 256-bit reference' from the door's centipoints ({path:?})"
+    );
+
+    // Generate: 24 numbered words render MASKED, the verdict reports
+    // the checksum, and -- THE GATELESS FLOW -- the workbench derives
+    // from the words immediately: the passphrase editor stands open at
+    // its empty default, the strip names 24 words / Empty / the
+    // fingerprint, and the Root Keys tab shows the cards with NO
+    // passphrase confirm ever clicked.
+    click_id(page, "seed-gen-action").await?;
+    wait_until_js(
+        page,
+        "seed words grid",
+        r"(() => {
+            const words = [...document.querySelectorAll('#seed-words-grid .seed-word')];
+            if (words.length !== 24) return 'count ' + words.length;
+            if (!words.every((i) => i.type === 'password' && i.value.length > 0 && i.readOnly)) return 'not masked readonly';
+            const nums = [...document.querySelectorAll('#seed-words-grid .seed-word-num')].map((e) => e.textContent);
+            for (let i = 0; i < 24; i++) if (nums[i] !== String(i + 1)) return 'numbering ' + nums.join(',');
+            if (document.getElementById('seed-words-warning').textContent !== 'These words ARE the wallet. Anyone who sees them can take everything. Write them on paper. Anvil never stores them.') return 'warning';
+            if (document.getElementById('seed-passphrase-stage').hidden) return 'passphrase editor hidden';
+            if (document.getElementById('seed-derive-stage').hidden) return 'derive stage hidden';
+            for (const id of ['seed-seed-empty', 'seed-root-empty', 'seed-derive-empty', 'seed-bip85-empty']) {
+                if (!document.getElementById(id).hidden) return id + ' shown';
+            }
+            if (document.getElementById('seed-context-words').textContent !== '24 words') return 'strip words ' + document.getElementById('seed-context-words').textContent;
+            if (document.getElementById('seed-context-passphrase').textContent !== 'Empty') return 'strip passphrase ' + document.getElementById('seed-context-passphrase').textContent;
+            if (document.getElementById('seed-context-passphrase-fact').hidden) return 'strip passphrase fact hidden';
+            if (document.getElementById('seed-context-fingerprint').textContent === '-') return 'strip fingerprint unset';
+            const b = document.getElementById('seed-gen-action');
+            if (b.textContent !== 'Apply passphrase' || b.disabled) return 'button ' + b.textContent + b.disabled;
+            const badge = document.querySelector('#seed-gen-result .badge');
+            if (!badge || badge.textContent !== 'Checksum valid') return 'badge ' + (badge ? badge.textContent : 'none');
+            return 'true';
+        })()",
+        Duration::from_secs(30),
+    )
+    .await?;
+    // The Root Keys tab renders the derived cards WITHOUT the
+    // passphrase confirm: the tabs are views of one seed context.
+    click_id(page, "seed-tab-root-keys").await?;
+    let gateless = eval_json(
+        page,
+        "seed root keys without a confirm",
+        r#"String(!document.getElementById('seed-root-cards').hidden && document.getElementById('seed-root-empty').hidden && document.getElementById('seed-root-xprv').value.startsWith('xprv') && document.getElementById('seed-root-xprv').type === 'password' && !document.getElementById('seed-clear-session').hidden)"#,
+    )
+    .await?;
+    if gateless != "true" {
+        bail!("seed root keys without a confirm: {gateless}");
+    }
+    click_id(page, "seed-tab-seed").await?;
+    let path = shoot(page, artifacts_dir, "33-seed-words.png").await?;
+    println!(
+        "[ok] seed words: 24 numbered words render masked behind the reveal, the checksum verdict shows, and the tabs derive at the empty passphrase with no confirm -- the Root Keys cards stand ({path:?})"
+    );
+
+    // Reveal toggles both ways.
+    click_id(page, "seed-reveal").await?;
+    let revealed = eval_json(
+        page,
+        "seed reveal",
+        r#"String([...document.querySelectorAll('#seed-words-grid .seed-word')].every((i) => i.type === 'text' && i.value.length > 0) && document.getElementById('seed-reveal').textContent === 'Hide mnemonic')"#,
+    )
+    .await?;
+    if revealed != "true" {
+        bail!("seed reveal: {revealed}");
+    }
+    click_id(page, "seed-reveal").await?;
+    wait_until_js(
+        page,
+        "seed re-mask",
+        r#"String([...document.querySelectorAll('#seed-words-grid .seed-word')].every((i) => i.type === 'password') && document.getElementById('seed-reveal').textContent === 'Reveal mnemonic')"#,
+        Duration::from_secs(30),
+    )
+    .await?;
+    println!("[ok] seed reveal: the grid unmasks and masks again");
+
+    // Round-17 finding 1: a revealed mnemonic does not survive the
+    // navigation. Reveal, leave the seed page, return: every word is
+    // masked again, the reveal control reads "Reveal mnemonic", and
+    // the workbench's stage frontier is exactly where it was.
+    click_id(page, "seed-reveal").await?;
+    click_id(page, "nav-open-wallet").await?;
+    click_id(page, "nav-seed-gen").await?;
+    let remasked = eval_json(
+        page,
+        "seed reveal dies with the navigation",
+        r"(() => {
+            const words = [...document.querySelectorAll('#seed-words-grid .seed-word')];
+            if (words.length !== 24) return 'count ' + words.length;
+            if (!words.every((i) => i.type === 'password' && i.value.length > 0)) return 'not masked';
+            if (document.getElementById('seed-reveal').textContent !== 'Reveal mnemonic') return 'label ' + document.getElementById('seed-reveal').textContent;
+            if (document.getElementById('seed-words-stage').hidden) return 'frontier: words stage hidden';
+            if (document.getElementById('seed-passphrase-stage').hidden) return 'frontier: passphrase editor hidden';
+            if (document.getElementById('seed-recorded').checked) return 'frontier: recorded checked';
+            const b = document.getElementById('seed-gen-action');
+            if (b.textContent !== 'Apply passphrase' || b.disabled) return 'button ' + b.textContent + b.disabled;
+            return 'true';
+        })()",
+    )
+    .await?;
+    if remasked != "true" {
+        bail!("seed reveal survives navigation: {remasked}");
+    }
+    println!(
+        "[ok] seed reveal re-mask on navigation: the words are masked again, the label reset, and the workbench's state unchanged"
+    );
+
+    // Round-17 finding 1, the tab's visibility: hiding the tab fires
+    // the visibilitychange re-mask the same way. The synthetic
+    // override is the only way a driver can hide a tab; the listener
+    // reads document.hidden on the same path the browser event takes.
+    click_id(page, "seed-reveal").await?;
+    let tab_hidden = eval_json(
+        page,
+        "seed re-mask on visibilitychange",
+        r"(() => {
+            Object.defineProperty(document, 'hidden', {configurable: true, get: () => true});
+            document.dispatchEvent(new Event('visibilitychange'));
+            const masked = [...document.querySelectorAll('#seed-words-grid .seed-word')].every((i) => i.type === 'password')
+                && document.getElementById('seed-reveal').textContent === 'Reveal mnemonic';
+            Object.defineProperty(document, 'hidden', {configurable: true, get: () => false});
+            return String(masked);
+        })()",
+    )
+    .await?;
+    if tab_hidden != "true" {
+        bail!("seed re-mask on visibilitychange: {tab_hidden}");
+    }
+    println!(
+        "[ok] seed re-mask on visibilitychange: hiding the tab drops the reveal, the session survives"
+    );
+
+    // The recorded acknowledgment: the words' stage keeps the backup
+    // checkbox; it teaches and records the user's tick, and gates
+    // nothing -- the tabs already derive from the words.
+    click_id(page, "seed-recorded").await?;
+    let recorded = eval_json(
+        page,
+        "seed recorded acknowledgment",
+        r#"String(document.getElementById('seed-recorded').checked && !document.getElementById('seed-passphrase-stage').hidden && document.getElementById('seed-gen-action').textContent === 'Apply passphrase')"#,
+    )
+    .await?;
+    if recorded != "true" {
+        bail!("seed recorded acknowledgment: {recorded}");
+    }
+    println!(
+        "[ok] seed recorded acknowledgment: the backup tick stands in the words' stage and gates nothing"
+    );
+
+    // The passphrase pair's mismatch refuses on APPLY (D-2-6): the
+    // verdict names it, the confirmation field gets the focus, both
+    // fields keep their text, and the applied passphrase (what every
+    // tab derives at) is untouched.
+    set_value(page, "seed-passphrase", "one").await?;
+    set_value(page, "seed-passphrase-confirm", "two").await?;
+    click_id(page, "seed-gen-action").await?;
+    let mismatch = eval_json(
+        page,
+        "seed passphrase mismatch",
+        r"(() => {
+            const panel = document.getElementById('seed-gen-result');
+            if (panel.hidden || !panel.textContent.includes('The passphrase and its confirmation do not match.')) return 'verdict ' + panel.textContent;
+            if (document.activeElement !== document.getElementById('seed-passphrase-confirm')) return 'focus';
+            if (document.getElementById('seed-passphrase').value !== 'one' || document.getElementById('seed-passphrase-confirm').value !== 'two') return 'preserved';
+            if (document.getElementById('seed-passphrase-applied').value !== '') return 'the refused draft reached the applied value';
+            return 'true';
+        })()",
+    )
+    .await?;
+    if mismatch != "true" {
+        bail!("seed passphrase mismatch: {mismatch}");
+    }
+    println!(
+        "[ok] seed passphrase mismatch: the apply's refusal focuses the confirmation and preserves both fields"
+    );
+
+    // The empty passphrase applies unchanged: no re-derive, no notice,
+    // no tab jump -- the apply that changes nothing stays silent.
+    set_value(page, "seed-passphrase", "").await?;
+    set_value(page, "seed-passphrase-confirm", "").await?;
+    click_id(page, "seed-gen-action").await?;
+    let silent = eval_json(
+        page,
+        "seed apply without a change stays silent",
+        r#"(() => {
+            if (!document.getElementById('seed-passphrase-notice').hidden) return 'notice shown';
+            if (document.getElementById('seed-context-passphrase').textContent !== 'Empty') return 'strip passphrase ' + document.getElementById('seed-context-passphrase').textContent;
+            if (document.getElementById('seed-panel-seed').hidden) return 'the view jumped';
+            if (document.getElementById('seed-context-fingerprint').textContent === '-') return 'fingerprint not set';
+            return 'true';
+        })()"#,
+    )
+    .await?;
+    if silent != "true" {
+        bail!("seed apply without a change: {silent}");
+    }
+    println!(
+        "[ok] seed apply unchanged: the empty passphrase commits silently, no notice, no tab jump"
+    );
+
+    // Derive the RANDOM mnemonic on the default BIP 84 path, from the
+    // derivation tab's own action: the structure asserts (masked xprv
+    // with its own reveal, visible xpub with the PATH-SPECIFIC
+    // exposure sentence (round-17 finding 4), the fingerprint rows
+    // labeled with their exact scopes, the first address row, the
+    // protocol index in evidence, the pagination offered).
+    click_id(page, "seed-tab-derivation").await?;
+    click_id(page, "seed-derive-action").await?;
+    wait_until_js(
+        page,
+        "seed derive random",
+        r#"(() => {
+            const xprv = document.getElementById('seed-xprv');
+            if (xprv.type !== 'password' || xprv.value.length < 100) return 'xprv masked ' + xprv.type + ' ' + xprv.value.length;
+            const xpub = document.getElementById('seed-xpub');
+            if (xpub.type !== 'text' || !xpub.value.startsWith('xpub')) return 'xpub ' + xpub.value.slice(0, 8);
+            if (!document.getElementById('seed-keys').textContent.includes("This xpub exposes every address in m/84'/0'/0'/0 (and only those).")) return 'xpub scope ' + document.getElementById('seed-xpub-hint').textContent;
+            if (document.getElementById('seed-xprv-name').textContent !== "Extended private key (xprv) at m/84'/0'/0'/0") return 'xprv label ' + document.getElementById('seed-xprv-name').textContent;
+            const panel = document.getElementById('seed-gen-result');
+            if (!panel.textContent.includes('Master key fingerprint')) return 'master fingerprint label';
+            if (!panel.textContent.includes("Key fingerprint at m/84'/0'/0'/0")) return 'node fingerprint label ' + panel.textContent.slice(0, 200);
+            if (!panel.textContent.includes('bc1q')) return 'no bc1q address';
+            const first = document.querySelector('#seed-addresses .seed-address-row');
+            if (!first || first.querySelector('.seed-address-label').textContent !== 'Address 1') return 'first row';
+            if (!first.textContent.includes('Protocol index 0')) return 'first evidence';
+            if (document.getElementById('seed-more').hidden) return 'show more hidden';
+            if (document.getElementById('seed-derive-action').textContent !== 'Verify first address') return 'button';
+            if (first.querySelector('input.seed-row-wif') === null) return 'no row WIF';
+            if (first.querySelector('input.seed-row-wif').type !== 'password') return 'row WIF not masked';
+            return 'true';
+        })()"#,
+        Duration::from_secs(30),
+    )
+    .await?;
+    // The xprv's reveal works and re-masks.
+    click_id(page, "seed-xprv-reveal").await?;
+    let xprv_shown = eval_json(
+        page,
+        "seed xprv reveal",
+        r#"String(document.getElementById('seed-xprv').type === 'text' && document.getElementById('seed-xprv').value.startsWith('xprv') && document.getElementById('seed-xprv-reveal').textContent === 'Hide xprv')"#,
+    )
+    .await?;
+    if xprv_shown != "true" {
+        bail!("seed xprv reveal: {xprv_shown}");
+    }
+    click_id(page, "seed-xprv-reveal").await?;
+    wait_until_js(
+        page,
+        "seed xprv re-mask",
+        r#"String(document.getElementById('seed-xprv').type === 'password' && document.getElementById('seed-xprv-reveal').textContent === 'Reveal xprv')"#,
+        Duration::from_secs(30),
+    )
+    .await?;
+    println!(
+        "[ok] seed derive: the random draw's xprv renders masked with its own reveal, the xpub visible with its path-specific exposure scope and the fingerprints labeled by scope"
+    );
+
+    // Pagination: <= 20 per click, visible labels from Address 1, the
+    // protocol indexes in the evidence details.
+    click_id(page, "seed-more").await?;
+    wait_until_js(
+        page,
+        "seed pagination",
+        r"(() => {
+            const rows = [...document.querySelectorAll('#seed-addresses .seed-address-row')];
+            if (rows.length !== 21) return 'rows ' + rows.length;
+            const labels = rows.map((r) => r.querySelector('.seed-address-label').textContent);
+            if (labels[20] !== 'Address 21') return 'last label ' + labels[20];
+            if (!rows[1].textContent.includes('Protocol index 1')) return 'second evidence';
+            if (!rows[20].textContent.includes('Protocol index 20')) return 'last evidence';
+            return 'true';
+        })()",
+        Duration::from_secs(30),
+    )
+    .await?;
+    println!(
+        "[ok] seed pagination: one click lists Address 2..21 with the protocol indexes 1..20 in the evidence"
+    );
+
+    // IMPORT entry mode (the deterministic leg): the classic BIP 39
+    // test phrase derives the PUBLISHED BIP 84 vector's first address
+    // under BTC mainnet, no passphrase.
+    click_id(page, "seed-mode-import").await?;
+    let import_mode = eval_json(
+        page,
+        "seed import mode",
+        r#"String(document.getElementById('seed-entropy-stage').hidden && !document.getElementById('seed-import-stage').hidden && document.getElementById('seed-words-stage').hidden && document.getElementById('seed-gen-action').disabled && document.getElementById('seed-gen-action').textContent === 'Apply passphrase' && !document.querySelector('#seed-words-grid input'))"#,
+    )
+    .await?;
+    if import_mode != "true" {
+        bail!("seed import mode: {import_mode}");
+    }
+    set_value(
+        page,
+        "seed-import-words",
+        "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about",
+    )
+    .await?;
+    wait_until_js(
+        page,
+        "seed import checksum",
+        r"(() => {
+            const slot = document.getElementById('seed-import-verdict');
+            if (slot.hidden) return 'verdict hidden';
+            const badge = slot.querySelector('.badge');
+            if (!badge || badge.textContent !== 'Checksum valid') return 'badge ' + (badge ? badge.textContent : 'none');
+            if (document.getElementById('seed-passphrase-stage').hidden) return 'passphrase editor did not open';
+            if (document.getElementById('seed-gen-action').textContent !== 'Apply passphrase' || document.getElementById('seed-gen-action').disabled) return 'button';
+            return 'true';
+        })()",
+        Duration::from_secs(30),
+    )
+    .await?;
+    println!(
+        "[ok] seed import: the typed phrase's checksum verifies live and the workbench derives from it, no confirm step"
+    );
+    click_id(page, "seed-tab-derivation").await?;
+    click_id(page, "seed-derive-action").await?;
+    let vector_address = "bc1qcr8te4kr609gcawutmrza0j4xv80jy8z306fyu";
+    wait_until_js(
+        page,
+        "seed import derive",
+        &format!(
+            r#"String(!document.getElementById('seed-keys').hidden && [...document.querySelectorAll('#seed-addresses .seed-address-row')].length === 1 && document.querySelector('#seed-addresses .seed-address-row').textContent.includes('Protocol index 0') && document.querySelector('#seed-addresses .seed-address-row code').textContent === '{vector_address}')"#,
+        ),
+        Duration::from_secs(30),
+    )
+    .await?;
+    let first_address = row_value(page, "seed-gen-result", "First address")
+        .await?
+        .context("missing First address row")?;
+    if first_address != vector_address {
+        bail!(
+            "seed import derive: the first address row shows {first_address:?}, the published BIP 84 vector expects {vector_address:?}"
+        );
+    }
+    let path = shoot(page, artifacts_dir, "34-seed-import-vector.png").await?;
+    println!(
+        "[ok] seed import derive: the fixed phrase derives the published BIP 84 vector's first address {vector_address} on BTC mainnet ({path:?})"
+    );
+
+    // The derived xprv is a secret: it must not reach storage.
+    let xprv = field_value(page, "seed-xprv").await?;
+    if !xprv.starts_with("xprv") {
+        bail!("seed xprv exclusion: the xprv field holds a non-xprv value");
+    }
+    let needle = serde_json::to_string(&xprv)?;
+    let excluded = eval_json(
+        page,
+        "seed xprv exclusion",
+        &format!("String(!JSON.stringify(localStorage).includes({needle}))"),
+    )
+    .await?;
+    if excluded != "true" {
+        bail!("seed xprv exclusion: the derived xprv reached storage");
+    }
+    println!("[ok] seed xprv exclusion: the derived xprv is in no storage key");
+
+    // Round-17 finding 3: a FAILED import check offers "Review words",
+    // the phrase expands into numbered masked single-word fields, and
+    // the unknown word is named on its own row. Fixing the row fixes
+    // the phrase (the rows are the source while the review is open);
+    // the import then passes. The review's words are secrets: they
+    // reach no storage key either.
+    set_value(
+        page,
+        "seed-import-words",
+        "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon aboutt",
+    )
+    .await?;
+    wait_until_js(
+        page,
+        "seed import unknown-word verdict",
+        r#"(() => {
+            const slot = document.getElementById('seed-import-verdict');
+            if (slot.hidden) return 'verdict hidden';
+            const badge = slot.querySelector('.badge');
+            if (!badge || badge.textContent !== 'Not a valid mnemonic') return 'badge ' + (badge ? badge.textContent : 'none');
+            if (!slot.textContent.includes('are not in the BIP 39 English word list')) return 'conclusion ' + slot.textContent.slice(0, 200);
+            if (document.getElementById('seed-review-words').hidden) return 'review offer hidden';
+            if (!document.getElementById('seed-passphrase-stage').hidden) return 'passphrase stage open';
+            return 'true';
+        })()"#,
+        Duration::from_secs(30),
+    )
+    .await?;
+    click_id(page, "seed-review-words").await?;
+    let review = eval_json(
+        page,
+        "seed import review rows",
+        r"(() => {
+            const rows = [...document.querySelectorAll('#seed-word-review .seed-review-row')];
+            if (rows.length !== 12) return 'rows ' + rows.length;
+            const inputs = rows.map((r) => r.querySelector('input.seed-review-word'));
+            if (!inputs.every((i) => i.type === 'password' && i.value.length > 0)) return 'not masked';
+            const nums = rows.map((r) => r.querySelector('.seed-word-num').textContent);
+            for (let i = 0; i < 12; i++) if (nums[i] !== String(i + 1)) return 'numbering ' + nums.join(',');
+            if (rows[11].querySelector('.seed-review-state').textContent !== 'not in the BIP 39 word list') return 'row 12 state ' + rows[11].querySelector('.seed-review-state').textContent;
+            if (!rows.slice(0, 11).every((r) => r.querySelector('.seed-review-state').textContent === '')) return 'a known word was named';
+            if (rows[0].querySelector('button.seed-review-reveal').textContent !== 'Reveal') return 'reveal label';
+            return 'true';
+        })()",
+    )
+    .await?;
+    if review != "true" {
+        bail!("seed import review rows: {review}");
+    }
+    println!(
+        "[ok] seed import review: the failed check names the unknown word on its own row, every other row silent"
+    );
+    // Fix the word on its row: the main masked field re-joins the
+    // rows, the verdict turns valid, and the import passes.
+    let fixed = eval_json(
+        page,
+        "seed import review fix",
+        r"(() => {
+            const rows = [...document.querySelectorAll('#seed-word-review .seed-review-row')];
+            const input = rows[11].querySelector('input.seed-review-word');
+            input.value = 'about';
+            input.dispatchEvent(new Event('input', {bubbles: true}));
+            const slot = document.getElementById('seed-import-verdict');
+            const badge = slot.querySelector('.badge');
+            const words = document.getElementById('seed-import-words').value.trim().split(/\s+/);
+            const joined = words.join(' ');
+            if (!badge || badge.textContent !== 'Checksum valid') return 'badge ' + (badge ? badge.textContent : 'none') + ' ' + joined.slice(-12);
+            if (words.length !== 12 || joined !== 'abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about') return 'phrase ' + joined;
+            if (document.getElementById('seed-passphrase-stage').hidden) return 'passphrase stage';
+            if (rows[11].querySelector('.seed-review-state').textContent !== '') return 'state not cleared';
+            if (!JSON.stringify(localStorage).includes('aboutt')) {} else return 'the misspelled word reached storage';
+            return 'true';
+        })()",
+    )
+    .await?;
+    if fixed != "true" {
+        bail!("seed import review fix: {fixed}");
+    }
+    println!(
+        "[ok] seed import review fix: the corrected row re-joins the phrase, the checksum verdict passes, nothing reached storage"
+    );
+
+    // Round-17 finding 2, the account-level custom path: m/84'/0'/0'
+    // is a valid BIP 32 path ending at an account node, so the page
+    // renders the ACCOUNT KEYS (xprv masked, xpub with its exact
+    // scope, both fingerprints) with the account note and no
+    // addresses.
+    select_option(page, "seed-path-preset", "Custom path").await?;
+    set_value(page, "seed-path-custom", "m/84'/0'/0'").await?;
+    // The review-fix legs above edited the words; the workbench
+    // derives from whatever words are valid NOW -- no confirm runs.
+    click_id(page, "seed-tab-derivation").await?;
+    click_id(page, "seed-derive-action").await?;
+    wait_until_js(
+        page,
+        "seed custom account keys",
+        r#"String(!document.getElementById('seed-keys').hidden
+            && document.getElementById('seed-xprv').type === 'password'
+            && document.getElementById('seed-xprv').value.startsWith('xprv')
+            && document.getElementById('seed-xpub').value.startsWith('xpub')
+            && document.getElementById('seed-xprv-name').textContent === "Extended private key (xprv) at m/84'/0'/0'"
+            && document.getElementById('seed-keys').textContent.includes('Account level:')
+            && document.querySelectorAll('#seed-addresses .seed-address-row').length === 0
+            && document.getElementById('seed-more').hidden
+            && document.getElementById('seed-gen-result').textContent.includes("This xpub exposes every address in every chain under m/84'/0'/0' (and only those)."))"#,
+        Duration::from_secs(30),
+    )
+    .await?;
+    let path = shoot(page, artifacts_dir, "34a-seed-custom-account.png").await?;
+    println!(
+        "[ok] seed custom account keys: m/84'/0'/0' renders the xprv/xpub/fingerprints at that node, the account note, and no addresses ({path:?})"
+    );
+
+    // Round-17 finding 2, a custom ADDRESS CHAIN: m/44'/0'/0'/0 (the
+    // BIP 44 chain, typed by hand) lists p2pkh addresses like a
+    // preset does.
+    set_value(page, "seed-path-custom", "m/44'/0'/0'/0").await?;
+    click_id(page, "seed-derive-action").await?;
+    wait_until_js(
+        page,
+        "seed custom address chain",
+        r#"(() => {
+            const first = document.querySelector('#seed-addresses .seed-address-row');
+            if (!first) return 'no rows';
+            const address = first.querySelector('code').textContent;
+            if (!address.startsWith('1')) return 'not p2pkh mainnet ' + address;
+            if (document.getElementById('seed-more').hidden) return 'show more hidden';
+            if (!document.getElementById('seed-account-note').hidden) return 'account note shown';
+            if (!document.getElementById('seed-gen-result').textContent.includes("This xpub exposes every address in m/44'/0'/0'/0 (and only those).")) return 'xpub scope';
+            return 'true';
+        })()"#,
+        Duration::from_secs(30),
+    )
+    .await?;
+    println!(
+        "[ok] seed custom address chain: the hand-typed BIP 44 chain lists its p2pkh addresses with the path-specific xpub scope"
+    );
+
+    // Round-17 finding 2, the refusals stay exhaustive and named: a
+    // MALFORMED path refuses as a shape, keeping the text and focusing
+    // the field (D-2-6); a valid path with no standard purpose
+    // derives its keys but refuses to list addresses it cannot name
+    // the form of.
+    set_value(page, "seed-path-custom", "m/84'/0'/x").await?;
+    click_id(page, "seed-derive-action").await?;
+    let refused = eval_json(
+        page,
+        "seed custom path refusal",
+        r#"(() => {
+            const panel = document.getElementById('seed-gen-result');
+            if (panel.hidden) return 'panel hidden';
+            if (!panel.textContent.includes('is not a valid BIP 32 path')) return 'shape ' + panel.textContent;
+            if (document.activeElement !== document.getElementById('seed-path-custom')) return 'focus';
+            if (document.getElementById('seed-path-custom').value !== "m/84'/0'/x") return 'preserved';
+            return 'true';
+        })()"#,
+    )
+    .await?;
+    if refused != "true" {
+        bail!("seed custom path refusal: {refused}");
+    }
+    println!(
+        "[ok] seed custom path: the malformed path names the syntax, keeps the text, and focuses the field"
+    );
+    set_value(page, "seed-path-custom", "m/48'/0'/0'/0").await?;
+    click_id(page, "seed-derive-action").await?;
+    let purpose_refused = eval_json(
+        page,
+        "seed custom chain without a standard purpose",
+        r#"(() => {
+            const panel = document.getElementById('seed-gen-result');
+            if (panel.hidden) return 'panel hidden';
+            if (!panel.textContent.includes('must start with a standard purpose')) return 'purpose ' + panel.textContent;
+            return 'true';
+        })()"#,
+    )
+    .await?;
+    if purpose_refused != "true" {
+        bail!("seed custom chain without a standard purpose: {purpose_refused}");
+    }
+    println!(
+        "[ok] seed custom chain without a standard purpose: address listing refuses, naming the address-kind reason"
+    );
+
+    // Round-17 finding 5: the published BIP 84 regression vector
+    // belongs to the 12-word phrase (eleven "abandon" + "about")
+    // above. A separate valid 24-word import vector: the official
+    // BIP 39 test vector for all-zero 256-bit entropy ("abandon" x23
+    // + "art", the trezor-crypto published set; the same vector
+    // anvil-wasm/src/seed/tests.rs pins as OFFICIAL_VECTORS_24[0]).
+    // Its first BIP 84 address was cross-computed with the
+    // independent Python BIP 32 reference recorded there.
+    select_option(page, "seed-path-preset", "BIP 84 (native segwit)").await?;
+    set_value(
+        page,
+        "seed-import-words",
+        "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon art",
+    )
+    .await?;
+    click_id(page, "seed-tab-derivation").await?;
+    click_id(page, "seed-derive-action").await?;
+    let vector24_address = "bc1qzmtrqsfuaf6l6kkcsseumq26ukaphfj9skkug6";
+    wait_until_js(
+        page,
+        "seed import 24-word vector",
+        &format!(
+            r#"String(!document.getElementById('seed-keys').hidden && document.querySelector('#seed-addresses .seed-address-row code').textContent === '{vector24_address}')"#
+        ),
+        Duration::from_secs(30),
+    )
+    .await?;
+    let first_address = row_value(page, "seed-gen-result", "First address")
+        .await?
+        .context("missing First address row")?;
+    if first_address != vector24_address {
+        bail!(
+            "seed import 24-word vector: the first address row shows {first_address:?}, the cross-computed BIP 84 address expects {vector24_address:?}"
+        );
+    }
+    println!(
+        "[ok] seed import 24-word vector: the official all-zero 256-bit phrase derives its first BIP 84 address {vector24_address}"
+    );
+
+    // Refresh survival (D-2-9): back in generate mode, the entropy
+    // stage's choices and observations survive; the words, the
+    // passphrase, and the xprv do not, and the workbench lands back
+    // at its first stage. The Seed tab is chosen explicitly before
+    // the screenshot (the tab choice itself persists, its own leg
+    // below pins that).
+    click_id(page, "seed-mode-generate").await?;
+    bounded("seed refresh", STEP_TIMEOUT, page.reload()).await?;
+    click_id(page, "nav-seed-gen").await?;
+    click_id(page, "seed-tab-seed").await?;
+    wait_until_js(
+        page,
+        "seed refresh entropy stage",
+        r"(() => {
+            const p = (id) => document.getElementById(id).value;
+            if (p('seed-strength') !== '256') return 'strength ' + p('seed-strength');
+            if (p('seed-transcript') !== '4,4,4') return 'transcript ' + p('seed-transcript');
+            if (document.getElementById('seed-dice-count').textContent !== '3') return 'dice count';
+            if (document.getElementById('seed-progress').textContent !== '3 rolls \u00b7 ~7.8 theoretical bits of a 256-bit reference') return 'progress ' + document.getElementById('seed-progress').textContent;
+            if (!document.getElementById('seed-words-stage').hidden || document.querySelector('#seed-words-grid input')) return 'words survived';
+            if (p('seed-import-words') !== '' || p('seed-passphrase') !== '' || p('seed-xprv') !== '') return 'a secret survived';
+            if (p('seed-passphrase-applied') !== '') return 'the applied passphrase survived';
+            if (!document.getElementById('seed-passphrase-stage').hidden || !document.getElementById('seed-derive-stage').hidden) return 'stages leaked';
+            if (document.getElementById('seed-context-words').textContent !== 'No mnemonic loaded') return 'strip words ' + document.getElementById('seed-context-words').textContent;
+            const b = document.getElementById('seed-gen-action');
+            if (b.textContent !== 'Generate mnemonic' || b.disabled) return 'button ' + b.textContent;
+            return 'true';
+        })()",
+        STEP_TIMEOUT,
+    )
+    .await?;
+    let path = shoot(page, artifacts_dir, "35-seed-refresh.png").await?;
+    println!(
+        "[ok] seed refresh: the strength and the 3 observations survive, the words and every secret are gone, the workbench lands back at the empty state ({path:?})"
+    );
+    Ok(())
+}
+
+/// The four-tab workbench's legs (the gateless redesign): the entropy
+/// reveal beside the mnemonic, the tab bar's persistence and gating,
+/// the Root Keys tab's cards against the official vectors, the BIP 85
+/// tab's applications against the engine's published vectors, the
+/// persistent warning card, and the armed Clear session control. The
+/// fixture mnemonic is the classic BIP 39 "abandon x11 about" phrase,
+/// mainnet, no passphrase; the expected outputs are the values the
+/// engine's own suites pin (anvil-wasm/src/seed).
+async fn seed_workbench_legs(page: &Page, artifacts_dir: &Path) -> Result<()> {
+    const WORDS: &str = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
+    const SEED_HEX: &str = "5eb00bbddcf069084889a8ab9155568165f5c453ccb85e70811aaed6f6da5fc19a5ac40b389cd370d086206dec8aa6c43daea6690f20ad3d8d48b2d2ce9e38e4";
+    const ROOT_XPRV: &str = "xprv9s21ZrQH143K3GJpoapnV8SFfukcVBSfeCficPSGfubmSFDxo1kuHnLisriDvSnRRuL2Qrg5ggqHKNVpxR86QEC8w35uxmGoggxtQTPvfUu";
+    const ROOT_FINGERPRINT: &str = "73c5da0a";
+    const Y49_YPRV: &str = "yprvAHwhK6RbpuS3dgCYHM5jc2ZvEKd7Bi61u9FVhYMpgMSuZS613T1xxQeKTffhrHY79hZ5PsskBjcc6C2V7DrnsMsNaGDaWev3GLRQRgV7hxF";
+    const Z84_ZPRV: &str = "zprvAdG4iTXWBoARxkkzNpNh8r6Qag3irQB8PzEMkAFeTRXxHpbF9z4QgEvBRmfvqWvGp42t42nvgGpNgYSJA9iefm1yYNZKEm7z6qUWCroSQnE";
+    const BIP85_CHILD12: &str =
+        "prosper short ramp prepare exchange stove life snack client enough purpose fold";
+    const BIP85_HEX32: &str = "e477d4694160a384b28ee2f72b54edcf0822fd6e1ee1780447455cdbed8f8c45";
+    const BIP85_WIF: &str = "L5ZHSrU5auKHKJuK4KnyJM85gERCxjRnBTBe7ZTBdFmSCUjPNArr";
+    // The fixture phrase's published BIP 84 first address (the same
+    // vector the engine's suites pin): the apply leg's before/after.
+    const VECTOR_ADDRESS: &str = "bc1qcr8te4kr609gcawutmrza0j4xv80jy8z306fyu";
+
+    // -- The other tabs gate on the session honestly: with no valid
+    // mnemonic (the previous function's reload left none), BIP 85
+    // shows its PERSISTENT warning card plus the shared empty state,
+    // the controls hidden, the derive disabled. This runs FIRST, while
+    // the session is still unloaded; the entropy leg below generates.
+    click_id(page, "seed-tab-bip85").await?;
+    let gated = eval_json(
+        page,
+        "seed bip85 gated without a session",
+        r#"(() => {
+            if (document.getElementById('seed-panel-bip85').hidden) return 'panel hidden';
+            if (document.getElementById('seed-bip85-warning').hidden) return 'warning card missing';
+            if (!document.getElementById('seed-bip85-warning').textContent.includes('Each child wallet is a full, independent wallet.')) return 'warning copy';
+            if (document.getElementById('seed-bip85-empty').hidden) return 'empty hidden';
+            if (document.getElementById('seed-bip85-empty').textContent !== 'No mnemonic loaded. Generate or import a mnemonic on the Seed tab.') return 'empty copy ' + document.getElementById('seed-bip85-empty').textContent;
+            if (document.getElementById('seed-bip85-empty').querySelector('a.seed-empty-link') === null) return 'empty link missing';
+            if (!document.getElementById('seed-bip85-controls').hidden) return 'controls visible';
+            if (!document.getElementById('seed-bip85-derive').disabled) return 'derive enabled';
+            return 'true';
+        })()"#,
+    )
+    .await?;
+    if gated != "true" {
+        bail!("seed bip85 gated: {gated}");
+    }
+    let path = shoot(page, artifacts_dir, "38-seed-bip85-empty.png").await?;
+    println!(
+        "[ok] seed bip85 gate: with no mnemonic loaded the warning card still stands, the shared empty state points at the Seed tab, the controls stay hidden, the derive stays disabled ({path:?})"
+    );
+
+    // -- The entropy reveal (the iancoleman parity): a 4-byte hex
+    // paste supplements the draw, the progress line names the bytes,
+    // and the reveal block shows the mixed entropy (masked, 16 bytes
+    // for a 12-word draw) plus the supplemental sources' canonical
+    // form, which is fully determined by the paste.
+    click_id(page, "nav-seed-gen").await?;
+    // The transcript's earlier legs' dice throws persist (a
+    // preference, restored at boot); the canonical-form pin below is
+    // the paste ALONE, so clear the transcript first.
+    click_id(page, "seed-obs-clear").await?;
+    let opened = eval_json(
+        page,
+        "seed details open",
+        r#"String(document.getElementById('seed-additional-entropy').open = true)"#,
+    )
+    .await?;
+    if opened != "true" {
+        bail!("seed details open: {opened}");
+    }
+    set_value(page, "seed-hex-paste", "aabbccdd").await?;
+    wait_until_js(
+        page,
+        "seed paste progress",
+        r#"String(document.getElementById('seed-progress').textContent.includes('4 bytes pasted') && !document.getElementById('seed-progress').hidden)"#,
+        Duration::from_secs(30),
+    )
+    .await?;
+    select_option(page, "seed-strength", "12 words (128 bits)").await?;
+    click_id(page, "seed-gen-action").await?;
+    wait_until_js(
+        page,
+        "seed entropy reveal",
+        r#"(() => {
+            const block = document.getElementById('seed-entropy-reveal-block');
+            if (block.hidden) return 'block hidden';
+            const entropy = document.getElementById('seed-entropy-hex');
+            if (entropy.type !== 'password') return 'entropy not masked';
+            if (!/^[0-9a-f]{32}$/.test(entropy.value)) return 'entropy ' + entropy.value.slice(0, 20);
+            const row = document.getElementById('seed-supplemental-row');
+            if (row.hidden) return 'supplemental row hidden';
+            const supplemental = document.getElementById('seed-supplemental-hex');
+            if (supplemental.type !== 'password') return 'supplemental not masked';
+            if (supplemental.value !== '626974636f696e2d616e76696c2f656e74726f70792f7631020004aabbccdd') return 'canonical ' + supplemental.value;
+            if (document.getElementById('seed-entropy-reveal').textContent !== 'Reveal entropy') return 'reveal label';
+            return 'true';
+        })()"#,
+        Duration::from_secs(30),
+    )
+    .await?;
+    click_id(page, "seed-entropy-reveal").await?;
+    let revealed = eval_json(
+        page,
+        "seed entropy reveal toggles both",
+        r#"String(document.getElementById('seed-entropy-hex').type === 'text' && document.getElementById('seed-supplemental-hex').type === 'text' && document.getElementById('seed-entropy-reveal').textContent === 'Hide entropy')"#,
+    )
+    .await?;
+    if revealed != "true" {
+        bail!("seed entropy reveal toggle: {revealed}");
+    }
+    // The reveal dies with a tab switch (the navigation rule).
+    click_id(page, "seed-tab-root-keys").await?;
+    click_id(page, "seed-tab-seed").await?;
+    let remasked = eval_json(
+        page,
+        "seed entropy re-mask on tab switch",
+        r#"String(document.getElementById('seed-entropy-hex').type === 'password' && document.getElementById('seed-supplemental-hex').type === 'password' && document.getElementById('seed-entropy-reveal').textContent === 'Reveal entropy')"#,
+    )
+    .await?;
+    if remasked != "true" {
+        bail!("seed entropy re-mask: {remasked}");
+    }
+    let path = shoot(page, artifacts_dir, "37-seed-entropy-reveal.png").await?;
+    println!(
+        "[ok] seed entropy reveal: the mixed entropy and the canonical supplemental form render masked beside the mnemonic, reveal together, and re-mask on a tab switch ({path:?})"
+    );
+
+    // -- The tab choice persists across a reload (D-2-9): BIP 85 was
+    // chosen above; after a reload it is active again, and the empty
+    // state proves nothing secret crossed storage.
+    // The entropy legs above ended on the Seed tab (the re-mask
+    // check's last switch); the persistence pin re-selects BIP 85 so
+    // the stored tab is the one the reload must restore.
+    click_id(page, "seed-tab-bip85").await?;
+    bounded("seed tab reload", STEP_TIMEOUT, page.reload()).await?;
+    click_id(page, "nav-seed-gen").await?;
+    let restored = eval_json(
+        page,
+        "seed tab restored",
+        r#"String(!document.getElementById('seed-panel-bip85').hidden && document.getElementById('seed-tab-bip85').getAttribute('aria-selected') === 'true' && document.getElementById('seed-panel-seed').hidden)"#,
+    )
+    .await?;
+    if restored != "true" {
+        bail!("seed tab restored: {restored}");
+    }
+    println!("[ok] seed tab persistence: the BIP 85 tab survives the reload as the chosen tab");
+
+    // -- A stored value that names no shipped panel restores the Seed
+    // tab (the gate at the restore).
+    let seeded = eval_json(
+        page,
+        "seed tab seed bogus",
+        r#"String((localStorage.setItem('anvil-ui-1:seed-tab', 'seed-panel-nope'), 'true'))"#,
+    )
+    .await?;
+    if seeded != "true" {
+        bail!("seed tab seed bogus: {seeded}");
+    }
+    bounded("seed tab bogus reload", STEP_TIMEOUT, page.reload()).await?;
+    // The wasm's boot runs the restore (the bogus value's fallback and
+    // its storage rewrite); the click waits for that booted state (the
+    // boot lock refuses nav clicks during the boot window).
+    wait_until_js(
+        page,
+        "seed tab bogus boot",
+        r#"String(!document.getElementById('seed-panel-seed').hidden && document.getElementById('seed-panel-bip85').hidden && localStorage.getItem('anvil-ui-1:seed-tab') === 'seed-panel-seed')"#,
+        STEP_TIMEOUT,
+    )
+    .await?;
+    click_id(page, "nav-seed-gen").await?;
+    let fell_back = eval_json(
+        page,
+        "seed tab bogus falls back",
+        r#"String(!document.getElementById('seed-panel-seed').hidden && document.getElementById('seed-panel-bip85').hidden && localStorage.getItem('anvil-ui-1:seed-tab') === 'seed-panel-seed')"#,
+    )
+    .await?;
+    if fell_back != "true" {
+        bail!("seed tab bogus fallback: {fell_back}");
+    }
+    println!("[ok] seed tab gate: an unknown stored tab restores the Seed tab");
+
+    // -- The session: import the fixture phrase and confirm. The
+    // workbench opens the Root Keys tab on the confirm.
+    click_id(page, "seed-mode-import").await?;
+    set_value(page, "seed-import-words", WORDS).await?;
+    wait_until_js(
+        page,
+        "workbench import checksum",
+        r"String(document.querySelector('#seed-import-verdict .badge')?.textContent === 'Checksum valid')",
+        Duration::from_secs(30),
+    )
+    .await?;
+    click_id(page, "seed-tab-root-keys").await?;
+    wait_until_js(
+        page,
+        "workbench root keys open",
+        r#"(() => {
+            if (document.getElementById('seed-panel-root-keys').hidden) return 'root keys tab did not open';
+            if (document.getElementById('seed-tab-root-keys').getAttribute('aria-selected') !== 'true') return 'tab state';
+            if (document.getElementById('seed-root-cards').hidden) return 'cards hidden';
+            if (document.getElementById('seed-root-empty').hidden === false) return 'empty shown';
+            if (document.getElementById('seed-context-words').textContent !== '12 words') return 'strip words ' + document.getElementById('seed-context-words').textContent;
+            if (document.getElementById('seed-context-passphrase').textContent !== 'Empty') return 'strip passphrase ' + document.getElementById('seed-context-passphrase').textContent;
+            if (document.getElementById('seed-passphrase-edit').textContent !== 'Edit') return 'edit control';
+            return 'true';
+        })()"#,
+        Duration::from_secs(30),
+    )
+    .await?;
+    println!(
+        "[ok] workbench session: the valid import derives with no confirm step; the Root Keys tab shows the cards, the strip names 12 words and an Empty passphrase with its Edit control"
+    );
+
+    // -- The Root Keys tab's cards against the official vectors: the
+    // BIP 39 seed hex (the official vector's exact 64 bytes), the
+    // root key pair, the context strip's fingerprint, and the
+    // extended-key encoding card (zprv at BIP 84's account, yprv at
+    // BIP 49's -- the SAME key re-serialized, the prefix changed).
+    let root_cards = eval_json(
+        page,
+        "workbench root key cards",
+        &format!(
+            r#"(() => {{
+                const seedhex = document.getElementById('seed-seedhex');
+                if (seedhex.type !== 'password') return 'seedhex not masked';
+                if (seedhex.value !== '{SEED_HEX}') return 'seedhex ' + seedhex.value.slice(0, 16);
+                const xprv = document.getElementById('seed-root-xprv');
+                if (xprv.type !== 'password') return 'xprv not masked';
+                if (xprv.value !== '{ROOT_XPRV}') return 'xprv ' + xprv.value.slice(0, 16);
+                const xpub = document.getElementById('seed-root-xpub');
+                if (!xpub.value.startsWith('xpub')) return 'xpub ' + xpub.value.slice(0, 8);
+                if (document.getElementById('seed-context-fingerprint').textContent !== '{ROOT_FINGERPRINT}') return 'strip fingerprint ' + document.getElementById('seed-context-fingerprint').textContent;
+                if (document.getElementById('seed-context-words').textContent !== '12 words') return 'strip words';
+                if (document.getElementById('seed-context-passphrase').textContent !== 'Empty') return 'strip passphrase ' + document.getElementById('seed-context-passphrase').textContent;
+                if (document.getElementById('seed-context-network').textContent !== 'BTC mainnet') return 'strip network';
+                const priv = document.getElementById('seed-encode-priv');
+                if (priv.type !== 'password') return 'encode priv not masked';
+                if (document.getElementById('seed-encode-path').value !== "m/44'/0'/0'") return 'encode path ' + document.getElementById('seed-encode-path').value;
+                return 'true';
+            }})()"#,
+        ),
+    )
+    .await?;
+    if root_cards != "true" {
+        bail!("workbench root key cards: {root_cards}");
+    }
+    // The encoding card re-serializes the SAME account under the
+    // chosen scheme's registered prefix (the door's own versions).
+    select_option(page, "seed-encode-scheme", "zprv/zpub (BIP 84 account)").await?;
+    let zcard = eval_json(
+        page,
+        "workbench encode zprv",
+        &format!(
+            r#"(() => {{
+                const priv = document.getElementById('seed-encode-priv');
+                if (priv.type !== 'password') return 'not masked';
+                if (priv.value !== '{Z84_ZPRV}') return 'zprv ' + priv.value.slice(0, 16);
+                if (!document.getElementById('seed-encode-pub').value.startsWith('zpub')) return 'zpub';
+                if (!document.getElementById('seed-encode-priv-name').textContent.includes('(zprv)')) return 'priv name ' + document.getElementById('seed-encode-priv-name').textContent;
+                return 'true';
+            }})()"#,
+        ),
+    )
+    .await?;
+    if zcard != "true" {
+        bail!("workbench encode zprv: {zcard}");
+    }
+    select_option(page, "seed-encode-scheme", "yprv/ypub (BIP 49 account)").await?;
+    let ycard = eval_json(
+        page,
+        "workbench encode yprv",
+        &format!(
+            r#"String(document.getElementById('seed-encode-priv').value === '{Y49_YPRV}' && document.getElementById('seed-encode-priv').type === 'password' && document.getElementById('seed-encode-path').value === "m/49'/0'/0'")"#,
+        ),
+    )
+    .await?;
+    if ycard != "true" {
+        bail!("workbench encode yprv: {ycard}");
+    }
+    // The card's reveal works and re-masks on a tab switch.
+    click_id(page, "seed-encode-priv-reveal").await?;
+    let yrevealed = eval_json(
+        page,
+        "workbench encode reveal",
+        &format!(
+            r#"String(document.getElementById('seed-encode-priv').type === 'text' && document.getElementById('seed-encode-priv').value === '{Y49_YPRV}')"#,
+        ),
+    )
+    .await?;
+    if yrevealed != "true" {
+        bail!("workbench encode reveal: {yrevealed}");
+    }
+    click_id(page, "seed-tab-bip85").await?;
+    click_id(page, "seed-tab-root-keys").await?;
+    let yremasked = eval_json(
+        page,
+        "workbench encode re-mask",
+        r#"String(document.getElementById('seed-encode-priv').type === 'password' && document.getElementById('seed-encode-priv-reveal').textContent === 'Reveal key')"#,
+    )
+    .await?;
+    if yremasked != "true" {
+        bail!("workbench encode re-mask: {yremasked}");
+    }
+    let path = shoot(page, artifacts_dir, "39-seed-root-keys.png").await?;
+    println!(
+        "[ok] workbench root keys: the BIP 39 seed hex matches the official vector, the root key pair renders masked, the strip names the fingerprint, and the encoding card re-serializes the same account as zprv and yprv ({path:?})"
+    );
+
+    // -- The root tab's secrets reach no storage key (the REAL values,
+    // not just the sweep's sentinel).
+    let excluded = eval_json(
+        page,
+        "workbench root secrets excluded",
+        &format!(
+            r#"String(!JSON.stringify(localStorage).includes('{}') && !JSON.stringify(localStorage).includes('{}') && !JSON.stringify(localStorage).includes('{}'))"#,
+            SEED_HEX, ROOT_XPRV, Y49_YPRV,
+        ),
+    )
+    .await?;
+    if excluded != "true" {
+        bail!("workbench root secrets excluded: {excluded}");
+    }
+    println!(
+        "[ok] workbench root secrets excluded: the seed hex, the root xprv, and the yprv are in no storage key"
+    );
+
+    // -- BIP 85, the mnemonic application: the fixture phrase's
+    // master key derives the published 12-word child at index 0, the
+    // live path line names the exact path, the output renders masked
+    // with its reveal, and a second derive REPLACES the output.
+    click_id(page, "seed-tab-bip85").await?;
+    let controls = eval_json(
+        page,
+        "workbench bip85 controls",
+        r#"String(document.getElementById('seed-bip85-empty').hidden && !document.getElementById('seed-bip85-controls').hidden && !document.getElementById('seed-bip85-derive').disabled && !document.getElementById('seed-bip85-words-field').hidden && document.getElementById('seed-bip85-bytes-field').hidden)"#,
+    )
+    .await?;
+    if controls != "true" {
+        bail!("workbench bip85 controls: {controls}");
+    }
+    let path_line = eval_json(
+        page,
+        "workbench bip85 path line",
+        r#"String(document.getElementById('seed-bip85-path').value === "m/83696968'/39'/0'/12'/0'")"#,
+    )
+    .await?;
+    if path_line != "true" {
+        bail!("workbench bip85 path line: {path_line}");
+    }
+    click_id(page, "seed-bip85-derive").await?;
+    wait_until_js(
+        page,
+        "workbench bip85 mnemonic child",
+        &format!(
+            r#"(() => {{
+                const block = document.getElementById('seed-bip85-out-block');
+                if (block.hidden) return 'block hidden';
+                const out = document.getElementById('seed-bip85-output');
+                if (out.type !== 'password') return 'not masked';
+                if (out.value !== '{BIP85_CHILD12}') return 'child ' + out.value.slice(0, 20);
+                if (document.getElementById('seed-bip85-reveal').textContent !== 'Reveal') return 'reveal label';
+                if (!document.getElementById('seed-bip85-path').value.includes("39'/0'/12'/0'")) return 'path ' + document.getElementById('seed-bip85-path').value;
+                return 'true';
+            }})()"#,
+        ),
+        Duration::from_secs(30),
+    )
+    .await?;
+    click_id(page, "seed-bip85-reveal").await?;
+    let shown = eval_json(
+        page,
+        "workbench bip85 child reveal",
+        &format!(
+            r#"String(document.getElementById('seed-bip85-output').type === 'text' && document.getElementById('seed-bip85-output').value === '{BIP85_CHILD12}')"#,
+        ),
+    )
+    .await?;
+    if shown != "true" {
+        bail!("workbench bip85 child reveal: {shown}");
+    }
+    // The second derive REPLACES: index 1's child takes the slot, and
+    // a fresh slot renders masked again.
+    set_value(page, "seed-bip85-index", "1").await?;
+    wait_until_js(
+        page,
+        "workbench bip85 slot cleared on the parameter edit",
+        r#"String(document.getElementById('seed-bip85-out-block').hidden && document.getElementById('seed-bip85-output').value === '' && document.getElementById('seed-bip85-path').value.endsWith("/1'"))"#,
+        Duration::from_secs(30),
+    )
+    .await?;
+    click_id(page, "seed-bip85-derive").await?;
+    let replaced = eval_json(
+        page,
+        "workbench bip85 second derive replaces",
+        &format!(
+            r#"(() => {{
+                const out = document.getElementById('seed-bip85-output');
+                if (out.type !== 'password') return 'not masked';
+                if (out.value === '{BIP85_CHILD12}') return 'the first child survived';
+                if (out.value.split(' ').length !== 12) return 'not a 12-word child';
+                return 'true';
+            }})()"#,
+        ),
+    )
+    .await?;
+    if replaced != "true" {
+        bail!("workbench bip85 replace: {replaced}");
+    }
+    let path = shoot(page, artifacts_dir, "40-seed-bip85-child.png").await?;
+    println!(
+        "[ok] workbench bip85 mnemonic: the published 12-word child derives masked, reveals on the control, and a second derive REPLACES the slot ({path:?})"
+    );
+
+    // -- BIP 85, the hex application: 32 bytes at index 0 match the
+    // engine's published vector exactly.
+    select_option(page, "seed-bip85-app", "Hex (128169')").await?;
+    set_value(page, "seed-bip85-index", "0").await?;
+    click_id(page, "seed-bip85-derive").await?;
+    wait_until_js(
+        page,
+        "workbench bip85 hex child",
+        &format!(
+            r#"String(document.getElementById('seed-bip85-output').type === 'password' && document.getElementById('seed-bip85-output').value === '{BIP85_HEX32}' && document.getElementById('seed-bip85-path').value === "m/83696968'/128169'/32'/0'")"#,
+        ),
+        Duration::from_secs(30),
+    )
+    .await?;
+    println!(
+        "[ok] workbench bip85 hex: the 32-byte child at index 0 matches the engine's vector, path m/83696968'/128169'/32'/0'"
+    );
+
+    // -- BIP 85, the WIF application: index 0 matches the engine's
+    // published WIF.
+    select_option(page, "seed-bip85-app", "WIF (2')").await?;
+    click_id(page, "seed-bip85-derive").await?;
+    wait_until_js(
+        page,
+        "workbench bip85 wif child",
+        &format!(
+            r#"String(document.getElementById('seed-bip85-output').type === 'password' && document.getElementById('seed-bip85-output').value === '{BIP85_WIF}' && document.getElementById('seed-bip85-path').value === "m/83696968'/2'/0'")"#,
+        ),
+        Duration::from_secs(30),
+    )
+    .await?;
+    println!("[ok] workbench bip85 wif: the WIF child at index 0 matches the engine's vector");
+
+    // -- BIP 85, the xprv and base64 applications: structural pins
+    // (the xprv's prefix, the base64 length).
+    select_option(page, "seed-bip85-app", "Extended private key (32')").await?;
+    click_id(page, "seed-bip85-derive").await?;
+    wait_until_js(
+        page,
+        "workbench bip85 xprv child",
+        r#"String(document.getElementById('seed-bip85-output').type === 'password' && document.getElementById('seed-bip85-output').value.startsWith('xprv') && document.getElementById('seed-bip85-path').value === "m/83696968'/32'/0'")"#,
+        Duration::from_secs(30),
+    )
+    .await?;
+    select_option(page, "seed-bip85-app", "Base64 password (707764')").await?;
+    click_id(page, "seed-bip85-derive").await?;
+    wait_until_js(
+        page,
+        "workbench bip85 base64 child",
+        r#"String(document.getElementById('seed-bip85-output').type === 'password' && document.getElementById('seed-bip85-output').value.length === 20 && document.getElementById('seed-bip85-path').value.startsWith("m/83696968'/707764'/20'/0'"))"#,
+        Duration::from_secs(30),
+    )
+    .await?;
+    println!(
+        "[ok] workbench bip85 xprv and base64: the extended-key child renders as an xprv, the password child renders at 20 characters, both masked"
+    );
+
+    // -- Nothing here changed the active seed: the strip's fingerprint
+    // and the Root Keys tab's cards are exactly the session's.
+    let unchanged = eval_json(
+        page,
+        "workbench bip85 leaves the seed alone",
+        &format!(
+            r#"(() => {{
+                if (document.getElementById('seed-context-fingerprint').textContent !== '{ROOT_FINGERPRINT}') return 'fingerprint changed';
+                const tab = document.getElementById('seed-tab-root-keys');
+                tab.click();
+                if (document.getElementById('seed-root-xprv').value !== '{ROOT_XPRV}') return 'root xprv changed';
+                return 'true';
+            }})()"#,
+        ),
+    )
+    .await?;
+    if unchanged != "true" {
+        bail!("workbench bip85 leaves the seed alone: {unchanged}");
+    }
+    println!(
+        "[ok] workbench bip85 isolation: after five children the fingerprint and the root key are unchanged; the children changed nothing upstream"
+    );
+
+    // -- The explicit passphrase apply: the derive runs first (the
+    // vector pins hold at the empty passphrase), a draft edit
+    // re-derives NOTHING per keystroke, and the Apply commit swaps the
+    // applied value, replaces every rendered artifact at the same
+    // parameters, and raises the amber notice -- which survives the
+    // tab switches until dismissed.
+    click_id(page, "seed-tab-derivation").await?;
+    click_id(page, "seed-derive-action").await?;
+    wait_until_js(
+        page,
+        "workbench derive at the empty passphrase",
+        &format!(
+            r#"String(!document.getElementById('seed-keys').hidden && document.querySelector('#seed-addresses .seed-address-row code').textContent === '{VECTOR_ADDRESS}')"#,
+        ),
+        Duration::from_secs(30),
+    )
+    .await?;
+    println!(
+        "[ok] workbench apply prep: the derivation lists the published BIP 84 first address at the empty passphrase"
+    );
+    click_id(page, "seed-tab-seed").await?;
+    set_value(page, "seed-passphrase", "treasure").await?;
+    let draft_only = eval_json(
+        page,
+        "workbench passphrase draft does not re-derive",
+        &format!(
+            r#"(() => {{
+                if (document.getElementById('seed-context-passphrase').textContent !== 'Empty') return 'strip moved per keystroke ' + document.getElementById('seed-context-passphrase').textContent;
+                if (!document.getElementById('seed-passphrase-notice').hidden) return 'notice shown per keystroke';
+                if (document.getElementById('seed-passphrase-applied').value !== '') return 'applied moved per keystroke';
+                if (document.getElementById('seed-root-xprv').value !== '{ROOT_XPRV}') return 'root keys re-derived per keystroke';
+                return 'true';
+            }})()"#,
+        ),
+    )
+    .await?;
+    if draft_only != "true" {
+        bail!("workbench passphrase draft: {draft_only}");
+    }
+    println!(
+        "[ok] workbench passphrase draft: typing re-derives nothing -- the strip, the applied value, and the root keys hold at the empty passphrase"
+    );
+    set_value(page, "seed-passphrase-confirm", "treasure").await?;
+    // The BIP 85 slot still holds the base64 child from the five-app
+    // sweep; the apply must REPLACE it (the value travels into the
+    // assertion as a JSON string literal, its characters are not a
+    // fixed shape).
+    let child_before = field_value(page, "seed-bip85-output").await?;
+    let child_needle = serde_json::to_string(&child_before)?;
+    click_id(page, "seed-gen-action").await?;
+    wait_until_js(
+        page,
+        "workbench passphrase apply",
+        &format!(
+            r#"(() => {{
+                const notice = document.getElementById('seed-passphrase-notice');
+                if (notice.hidden) return 'notice hidden';
+                if (!notice.textContent.includes('Your keys have changed. Changing the BIP 39 passphrase produces a different wallet. All root keys, addresses, and BIP 85 outputs have been recalculated.')) return 'notice copy ' + notice.textContent;
+                if (document.getElementById('seed-context-passphrase').textContent !== 'Set') return 'strip passphrase ' + document.getElementById('seed-context-passphrase').textContent;
+                if (document.getElementById('seed-passphrase-applied').value !== 'treasure') return 'applied ' + document.getElementById('seed-passphrase-applied').value;
+                if (document.getElementById('seed-root-xprv').value === '{ROOT_XPRV}') return 'root keys not re-derived';
+                if (document.getElementById('seed-root-xprv').type !== 'password') return 'root xprv not masked';
+                if (document.getElementById('seed-bip85-output').value === {child_needle}) return 'bip85 child not replaced';
+                return 'true';
+            }})()"#,
+        ),
+        Duration::from_secs(30),
+    )
+    .await?;
+    // The derivation rows replace at the SAME parameters (the first
+    // row's protocol index stays, the address does not).
+    click_id(page, "seed-tab-derivation").await?;
+    let rederived = eval_json(
+        page,
+        "workbench apply re-derives the derivation",
+        &format!(
+            r#"(() => {{
+                const row = document.querySelector('#seed-addresses .seed-address-row');
+                if (!row) return 'rows lost';
+                if (row.getAttribute('data-index') !== '0') return 'index changed ' + row.getAttribute('data-index');
+                if (row.querySelector('code').textContent === '{VECTOR_ADDRESS}') return 'the address kept the empty-passphrase value';
+                if (document.getElementById('seed-derive-action').textContent !== 'Verify first address') return 'button ' + document.getElementById('seed-derive-action').textContent;
+                return 'true';
+            }})()"#,
+        ),
+    )
+    .await?;
+    if rederived != "true" {
+        bail!("workbench apply re-derives the derivation: {rederived}");
+    }
+    // The notice survives the tab switches; the Dismiss retires it.
+    click_id(page, "seed-tab-bip85").await?;
+    let survived = eval_json(
+        page,
+        "workbench notice survives the tab switch",
+        r#"String(!document.getElementById('seed-passphrase-notice').hidden)"#,
+    )
+    .await?;
+    if survived != "true" {
+        bail!("workbench notice survives: {survived}");
+    }
+    click_id(page, "seed-tab-root-keys").await?;
+    let survived = eval_json(
+        page,
+        "workbench notice survives the second switch",
+        r#"String(!document.getElementById('seed-passphrase-notice').hidden)"#,
+    )
+    .await?;
+    if survived != "true" {
+        bail!("workbench notice survives: {survived}");
+    }
+    // The strip's [Edit] jumps to the passphrase editor on the Seed tab.
+    click_id(page, "seed-passphrase-edit").await?;
+    let edit_jump = eval_json(
+        page,
+        "workbench strip edit jumps to the editor",
+        r#"String(!document.getElementById('seed-panel-seed').hidden && document.getElementById('seed-tab-seed').getAttribute('aria-selected') === 'true' && document.activeElement === document.getElementById('seed-passphrase'))"#,
+    )
+    .await?;
+    if edit_jump != "true" {
+        bail!("workbench strip edit jump: {edit_jump}");
+    }
+    click_id(page, "seed-notice-dismiss").await?;
+    let dismissed = eval_json(
+        page,
+        "workbench notice dismissed",
+        r#"String(document.getElementById('seed-passphrase-notice').hidden)"#,
+    )
+    .await?;
+    if dismissed != "true" {
+        bail!("workbench notice dismiss: {dismissed}");
+    }
+    let path = shoot(page, artifacts_dir, "40a-seed-passphrase-apply.png").await?;
+    println!(
+        "[ok] workbench passphrase apply: the draft re-derives nothing, the Apply commit replaces the root keys, the derivation rows and the BIP 85 child at the same parameters, the amber notice names the change and survives the tab switches, [Edit] jumps to the editor, Dismiss retires it ({path:?})"
+    );
+
+    // -- The armed Clear session: the first click arms (the label
+    // names the consequence), a seed edit disarms, and the confirmed
+    // second click drops the words, the passphrase, the flag, and
+    // every derived artifact -- the tabs fall back to their honest
+    // empty states while the warning card stays.
+    click_id(page, "seed-tab-seed").await?;
+    click_id(page, "seed-clear-session").await?;
+    let armed = eval_json(
+        page,
+        "workbench clear armed",
+        r#"String(document.getElementById('seed-clear-session').textContent.startsWith('Really clear?') && document.getElementById('seed-import-words').value.startsWith('abandon'))"#,
+    )
+    .await?;
+    if armed != "true" {
+        bail!("workbench clear armed: {armed}");
+    }
+    // Any seed edit disarms; the next click arms again (the safe
+    // default), and only the confirmed second click clears.
+    set_value(page, "seed-hex-paste", "").await?;
+    let disarmed = eval_json(
+        page,
+        "workbench clear disarmed by an edit",
+        r#"String(document.getElementById('seed-clear-session').textContent === 'Clear session' && document.getElementById('seed-import-words').value.startsWith('abandon'))"#,
+    )
+    .await?;
+    if disarmed != "true" {
+        bail!("workbench clear disarmed: {disarmed}");
+    }
+    click_id(page, "seed-clear-session").await?;
+    click_id(page, "seed-clear-session").await?;
+    let cleared = eval_json(
+        page,
+        "workbench clear confirmed",
+        r#"(() => {
+            if (document.getElementById('seed-import-words').value !== '') return 'words survived';
+            if (document.getElementById('seed-passphrase').value !== '') return 'passphrase survived';
+            if (document.getElementById('seed-passphrase-applied').value !== '') return 'applied survived';
+            if (document.getElementById('seed-words-grid').children.length !== 0) return 'grid survived';
+            if (!document.getElementById('seed-entropy-reveal-block').hidden) return 'entropy block stuck';
+            if (document.getElementById('seed-context-words').textContent !== 'No mnemonic loaded') return 'strip words';
+            if (!document.getElementById('seed-context-passphrase-fact').hidden) return 'strip passphrase stuck';
+            if (!document.getElementById('seed-context-fingerprint-fact').hidden) return 'strip fingerprint stuck';
+            if (!document.getElementById('seed-clear-session').hidden) return 'clear button stuck visible';
+            return 'true';
+        })()"#,
+    )
+    .await?;
+    if cleared != "true" {
+        bail!("workbench clear confirmed: {cleared}");
+    }
+    // The other tabs' empty states are back; the BIP 85 warning is
+    // persistent and still stands.
+    click_id(page, "seed-tab-bip85").await?;
+    let empty_again = eval_json(
+        page,
+        "workbench clear empties the tabs",
+        r#"String(!document.getElementById('seed-bip85-empty').hidden && document.getElementById('seed-bip85-controls').hidden && !document.getElementById('seed-bip85-warning').hidden)"#,
+    )
+    .await?;
+    if empty_again != "true" {
+        bail!("workbench clear empties: {empty_again}");
+    }
+    let path = shoot(page, artifacts_dir, "41-seed-clear-session.png").await?;
+    println!(
+        "[ok] workbench clear session: the armed control names the consequence, an edit disarms, the confirmed click drops every word, key and child, and the tabs fall back to their empty states ({path:?})"
+    );
+
+    Ok(())
+}
+
+/// The Seed QR lane's legs: the paste import (the 4-letter payload
+/// loads the SAME seed as the full words, the paste field clears,
+/// the fingerprints agree), the reveal card's lifecycle (masked
+/// until shown, the inline SVG present when shown, the page-leave
+/// auto re-mask), the variant re-render, the image import (the
+/// fixture QR PNG through a DataTransfer), and the honest refusals
+/// (a QR-less image, a malformed paste, a multi-part UR).
+async fn seed_qr_legs(page: &Page, artifacts_dir: &Path, fixtures: &QrFixtureBytes) -> Result<()> {
+    // The SamSigner golden vector (the engine tests' fixture; the
+    // fixture PNG carries its 4-letter words form).
+    const WORDS: &str = "obscure bone gas open exotic abuse virus bunker shuffle nasty ship dash";
+    const ABBREVIATED: &str = "obsc bone gas open exot abuse virus bunk shuf nast ship dash";
+
+    // -- The paste import: the 4-letter payload loads the SAME seed
+    // the full words hold.
+    click_id(page, "nav-seed-gen").await?;
+    click_id(page, "seed-tab-seed").await?;
+    click_id(page, "seed-mode-import").await?;
+    set_value(page, "seed-qr-import-payload", ABBREVIATED).await?;
+    click_id(page, "seed-qr-import-load").await?;
+    let pasted = eval_json(
+        page,
+        "seed qr paste import",
+        &format!(
+            r#"(() => {{
+                if (document.getElementById('seed-import-words').value !== '{WORDS}') return 'words ' + document.getElementById('seed-import-words').value.slice(0, 20);
+                if (document.getElementById('seed-qr-import-payload').value !== '') return 'payload not cleared';
+                if (!document.getElementById('seed-qr-import-verdict').textContent.includes('Seed QR loaded')) return 'qr verdict';
+                if (document.querySelector('#seed-import-verdict .badge')?.textContent !== 'Checksum valid') return 'words verdict';
+                return 'true';
+            }})()"#
+        ),
+    )
+    .await?;
+    if pasted != "true" {
+        bail!("seed qr paste import: {pasted}");
+    }
+    println!(
+        "[ok] seed qr paste import: the 4-letter payload loads the SAME 12 words the full phrase holds, the paste field clears (one copy of the secret), and the words' own verdict shows Checksum valid"
+    );
+
+    // -- The same-seed fingerprint: the typed full words and the
+    // paste-loaded phrase derive the SAME master fingerprint. The
+    // strip's fingerprint is a span (textContent, not a value).
+    let fingerprint_qr = eval_json(
+        page,
+        "reading the paste-loaded fingerprint",
+        r#"String(document.getElementById('seed-context-fingerprint').textContent)"#,
+    )
+    .await?;
+    click_id(page, "seed-clear-session").await?;
+    click_id(page, "seed-clear-session").await?;
+    set_value(page, "seed-import-words", WORDS).await?;
+    let fingerprint_full = eval_json(
+        page,
+        "reading the typed fingerprint",
+        r#"String(document.getElementById('seed-context-fingerprint').textContent)"#,
+    )
+    .await?;
+    if fingerprint_full != fingerprint_qr {
+        bail!("seed qr same seed: {fingerprint_full} vs {fingerprint_qr}");
+    }
+    println!(
+        "[ok] seed qr same seed: the paste-loaded phrase and the typed phrase derive the same master fingerprint ({fingerprint_qr})"
+    );
+
+    // -- The reveal card: masked until shown, the inline SVG present
+    // when shown, Hide clears it, and the page-leave auto re-mask
+    // clears it again.
+    click_id(page, "seed-tab-seed").await?;
+    let masked = eval_json(
+        page,
+        "seed qr card masked by default",
+        r#"String(document.getElementById('seed-qr-figure').hidden && document.getElementById('seed-qr-figure').textContent === '' && document.getElementById('seed-qr-reveal').textContent === 'Show Seed QR')"#,
+    )
+    .await?;
+    if masked != "true" {
+        bail!("seed qr masked: {masked}");
+    }
+    click_id(page, "seed-qr-reveal").await?;
+    let revealed = eval_json(
+        page,
+        "seed qr reveal",
+        r#"(() => {
+            const figure = document.getElementById('seed-qr-figure');
+            if (figure.hidden) return 'figure hidden';
+            const svg = figure.querySelector('svg.seed-qr-svg');
+            if (svg === null) return 'svg missing';
+            if ((svg.querySelector('path')?.getAttribute('d') ?? '').length < 100) return 'path empty';
+            if (document.getElementById('seed-qr-reveal').textContent !== 'Hide Seed QR') return 'label';
+            return 'true';
+        })()"#,
+    )
+    .await?;
+    if revealed != "true" {
+        bail!("seed qr reveal: {revealed}");
+    }
+    let path = shoot(page, artifacts_dir, "42-seed-qr-reveal.png").await?;
+    click_id(page, "nav-verify").await?;
+    click_id(page, "nav-seed-gen").await?;
+    let remasked = eval_json(
+        page,
+        "seed qr re-mask on page leave",
+        r#"String(document.getElementById('seed-qr-figure').hidden && document.getElementById('seed-qr-figure').textContent === '' && document.getElementById('seed-qr-reveal').textContent === 'Show Seed QR')"#,
+    )
+    .await?;
+    if remasked != "true" {
+        bail!("seed qr re-mask: {remasked}");
+    }
+    println!(
+        "[ok] seed qr reveal: the QR renders as an inline SVG behind the explicit reveal, Hide clears it, and the page-leave auto re-mask clears it again ({path:?})"
+    );
+
+    // -- The variant switch re-renders the matrix while revealed.
+    click_id(page, "seed-qr-reveal").await?;
+    select_option(
+        page,
+        "seed-qr-variant",
+        "Canonical compact (entropy + checksum)",
+    )
+    .await?;
+    let variant_switched = eval_json(
+        page,
+        "seed qr variant re-render",
+        r#"(() => {
+            const svg = document.querySelector('#seed-qr-figure svg.seed-qr-svg');
+            if (svg === null) return 'svg missing';
+            const side = Number(svg.getAttribute('viewBox').split(' ')[2]);
+            if (!(side >= 21 && side <= 177)) return 'side ' + side;
+            return 'true';
+        })()"#,
+    )
+    .await?;
+    if variant_switched != "true" {
+        bail!("seed qr variant: {variant_switched}");
+    }
+    click_id(page, "seed-qr-reveal").await?;
+    println!(
+        "[ok] seed qr variant: switching the payload form re-renders the matrix while the reveal holds (the canonical compact form renders its own matrix)"
+    );
+
+    // -- The image import: the fixture QR PNG (handed to the file
+    // input through a DataTransfer) loads the same words.
+    let injected = eval_json(
+        page,
+        "seed qr image injection",
+        &format!(
+            r#"(() => {{
+                const bytes = Uint8Array.from(atob('{}'), (c) => c.charCodeAt(0));
+                const file = new File([bytes], 'seed-qr.png', {{ type: 'image/png' }});
+                const transfer = new DataTransfer();
+                transfer.items.add(file);
+                const input = document.getElementById('seed-qr-import-file');
+                input.files = transfer.files;
+                input.dispatchEvent(new Event('change', {{ bubbles: true }}));
+                return String(input.files.length === 1);
+            }})()"#,
+            fixtures.seed_qr
+        ),
+    )
+    .await?;
+    if injected != "true" {
+        bail!("seed qr image injection: {injected}");
+    }
+    wait_until_js(
+        page,
+        "seed qr image import",
+        &format!(
+            r#"(() => {{
+                const words = document.getElementById('seed-import-words').value;
+                const verdict = document.getElementById('seed-qr-import-verdict').textContent;
+                if (words === '{WORDS}' && verdict.includes('Seed QR loaded')) return 'true';
+                return 'words=' + JSON.stringify(words.slice(0, 30)) + ' verdict=' + verdict.slice(0, 140);
+            }})()"#,
+        ),
+        Duration::from_secs(30),
+    )
+    .await?;
+    let image_fingerprint = eval_json(
+        page,
+        "reading the image-loaded fingerprint",
+        r#"String(document.getElementById('seed-context-fingerprint').textContent)"#,
+    )
+    .await?;
+    if image_fingerprint != fingerprint_full {
+        bail!("seed qr image same seed: {image_fingerprint} vs {fingerprint_full}");
+    }
+    let path = shoot(page, artifacts_dir, "43-seed-qr-image-import.png").await?;
+    println!(
+        "[ok] seed qr image import: the fixture QR PNG loads the SAME seed through the image decode door (the words and the fingerprint match), read in-session only ({path:?})"
+    );
+
+    // -- The QR-less control image: the honest refusal (no QR
+    // pattern in the plane).
+    let injected = eval_json(
+        page,
+        "seed qr control injection",
+        &format!(
+            r#"(() => {{
+                const bytes = Uint8Array.from(atob('{}'), (c) => c.charCodeAt(0));
+                const file = new File([bytes], 'no-qr.png', {{ type: 'image/png' }});
+                const transfer = new DataTransfer();
+                transfer.items.add(file);
+                const input = document.getElementById('seed-qr-import-file');
+                input.files = transfer.files;
+                input.dispatchEvent(new Event('change', {{ bubbles: true }}));
+                return String(input.files.length === 1);
+            }})()"#,
+            fixtures.control
+        ),
+    )
+    .await?;
+    if injected != "true" {
+        bail!("seed qr control injection: {injected}");
+    }
+    wait_until_js(
+        page,
+        "seed qr control refusal",
+        r#"String(document.getElementById('seed-qr-import-verdict').textContent.includes('No QR code found in this image.'))"#,
+        Duration::from_secs(30),
+    )
+    .await?;
+    // The refused upload left the session untouched.
+    let untouched = eval_json(
+        page,
+        "seed qr control refusal leaves the session",
+        &format!(
+            r#"String(document.getElementById('seed-import-words').value === '{WORDS}' && document.getElementById('seed-context-fingerprint').textContent === '{fingerprint_full}')"#,
+        ),
+    )
+    .await?;
+    if untouched != "true" {
+        bail!("seed qr control refusal: {untouched}");
+    }
+    println!(
+        "[ok] seed qr control image: the QR-less PNG renders the honest 'No QR code found in this image.' refusal and the loaded session stays untouched"
+    );
+
+    // -- The malformed paste: the composed honest refusal, the paste
+    // field focused, the entered data preserved. The payload must be
+    // malformed under EVERY form: 27 bytes is no entropy-only length
+    // (16/20/24/28/32) and no canonical compact length (+1), the
+    // text is no valid words or numeric form, and the prefix is no
+    // ur:seed/ payload.
+    click_id(page, "seed-clear-session").await?;
+    click_id(page, "seed-clear-session").await?;
+    set_value(page, "seed-qr-import-payload", "not a qr payload, honestly").await?;
+    click_id(page, "seed-qr-import-load").await?;
+    let malformed = eval_json(
+        page,
+        "seed qr malformed paste refusal",
+        r#"(() => {
+            const verdict = document.getElementById('seed-qr-import-verdict').textContent;
+            if (!verdict.includes('not a Seed QR this tool understands')) return 'refusal ' + verdict.slice(0, 80);
+            if (document.getElementById('seed-qr-import-payload').value !== 'not a qr payload, honestly') return 'payload not preserved';
+            return 'true';
+        })()"#,
+    )
+    .await?;
+    if malformed != "true" {
+        bail!("seed qr malformed paste: {malformed}");
+    }
+    println!(
+        "[ok] seed qr malformed paste: the composed refusal names every form it tried and the entered payload stays in place"
+    );
+
+    // -- The multi-part UR: the honest limitation sentence.
+    set_value(
+        page,
+        "seed-qr-import-payload",
+        "ur:seed/12-3/lpadbbcsiecyvdidatkpfeghihjtcxiabdfevlms",
+    )
+    .await?;
+    click_id(page, "seed-qr-import-load").await?;
+    let multi = eval_json(
+        page,
+        "seed qr multi-part refusal",
+        r#"String(document.getElementById('seed-qr-import-verdict').textContent.includes('Multi-part QRs are not supported - use a single-part QR.'))"#,
+    )
+    .await?;
+    if multi != "true" {
+        bail!("seed qr multi-part: {multi}");
+    }
+    println!(
+        "[ok] seed qr multi-part UR: the honest limitation sentence names the unsupported protocol instead of a silent failure"
+    );
+
+    Ok(())
+}
+
+/// The round-21 finding 2: the derived-key signing handoff. The
+/// abandon vector derives its BIP 84 chain on Seed Generation, "Send
+/// this key to Sign" carries the leaf xprv + full path + address +
+/// profile into the Sign page's session-only fields, the provenance
+/// panel shows, the deliberate confirm gates the signing, a fixture
+/// transaction signs and verifies from the carried key, and the carry
+/// dies with the refresh and with a profile change (session-only,
+/// never stored).
+async fn derived_key_sign_legs(page: &Page, artifacts_dir: &Path) -> Result<()> {
+    const WORDS: &str = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
+    const VECTOR_ADDRESS: &str = "bc1qcr8te4kr609gcawutmrza0j4xv80jy8z306fyu";
+    const LEAF_PUBKEY: &str = "0330d54fd0dd420a6e5f8d3624f5f3482cae350f79d5f0753bf5beef9c2d91af3c";
+    const LEAF_PREVOUT_SCRIPT: &str = "0014c0cebcd6c3d3ca8c75dc5ec62ebe55330ef910e2";
+    // The SECOND leaf (m/84'/0'/0'/0/1): the BIP 84 vector's next
+    // address, its compressed pubkey, and the p2wpkh prevout script
+    // the second signature verifies against (OP_0 + the key's
+    // hash160). Same provenance discipline as the constants above.
+    const LEAF2_ADDRESS: &str = "bc1qnjg0jd8228aq7egyzacy8cys3knf9xvrerkf9g";
+    const LEAF2_PUBKEY: &str = "03e775fd51f0dfb8cd865d9ff1cca2a158cf651fe997fdc9fee9c1d3b5e995ea77";
+    const LEAF2_PREVOUT_SCRIPT: &str = "00149c90f934ea51fa0f6504177043e0908da6929983";
+    // One input spending the leaf's own p2wpkh prevout (5000 sats),
+    // one 4000-sat OP_TRUE output: the spend the carried leaf signs.
+    const SPEND_TX: &str = "020000000111111111111111111111111111111111111111111111111111111111111111110000000000ffffffff01a00f000000000000015100000000";
+    // Mainnet stands (the seed legs left it); the vector is mainnet.
+    async fn import_and_derive(page: &Page, words: &str) -> Result<()> {
+        // The boot waits FIRST: a caller may arrive straight after a
+        // reload (the session-only leg does), and a nav click landed
+        // before the wasm wires its listeners is silently lost -- the
+        // static elements all exist, so only the boot flag proves the
+        // wiring is up (the reorder leg's own post-reload pattern).
+        wait_until_js(
+            page,
+            "derived handoff boot ready",
+            r"String(document.body.dataset.boot === 'ready')",
+            Duration::from_secs(30),
+        )
+        .await?;
+        click_id(page, "nav-seed-gen").await?;
+        click_id(page, "seed-mode-import").await?;
+        set_value(page, "seed-import-words", words).await?;
+        wait_until_js(
+            page,
+            "derived handoff import checksum",
+            r"String(document.querySelector('#seed-import-verdict .badge')?.textContent === 'Checksum valid')",
+            Duration::from_secs(30),
+        )
+        .await?;
+        // No confirm step: the valid import derives immediately.
+        click_id(page, "seed-tab-derivation").await?;
+        click_id(page, "seed-derive-action").await?;
+        wait_until_js(
+            page,
+            "derived handoff derive",
+            &format!(
+                r"String(!document.getElementById('seed-keys').hidden && !document.getElementById('seed-send-to-sign').hidden && document.querySelector('#seed-addresses .seed-address-row code').textContent === '{VECTOR_ADDRESS}')"
+            ),
+            Duration::from_secs(30),
+        )
+        .await
+    }
+    import_and_derive(page, WORDS).await?;
+    // The secondary handoff: the carry + the derived-key mode land on
+    // Sign, the provenance shows, the confirm starts unticked.
+    click_id(page, "seed-send-to-sign").await?;
+    wait_until_js(
+        page,
+        "derived handoff landed",
+        r#"(() => {
+            if (document.getElementById('page-sign').hidden) return 'sign page hidden';
+            if (!document.getElementById('sign-key-mode-derived').checked) return 'mode not derived';
+            const wif = document.getElementById('sign-wif');
+            if (!wif.closest('label').hidden) return 'wif field visible';
+            if (wif.value !== '') return 'wif field not empty';
+            const panel = document.getElementById('sign-derived-panel');
+            if (panel.hidden) return 'panel hidden';
+            if (document.getElementById('sign-derived-path').textContent !== "m/84'/0'/0'/0/0") return 'path ' + document.getElementById('sign-derived-path').textContent;
+            if (document.getElementById('sign-derived-address').textContent !== 'bc1qcr8te4kr609gcawutmrza0j4xv80jy8z306fyu') return 'address';
+            if (document.getElementById('sign-derived-profile').textContent !== 'Mainnet') return 'profile';
+            if (document.getElementById('sign-carry-xprv').value.length < 100) return 'carry empty';
+            const hint = document.getElementById('sign-derived-confirm').closest('label.field').querySelector('.hint').textContent;
+            if (!hint.includes('I understand this key can spend: review the address and path')) return 'confirm label ' + hint;
+            if (!panel.textContent.includes('a refresh drops it') || !panel.textContent.includes('changing the chain profile clears it')) return 'scope copy';
+            if (document.getElementById('sign-derived-confirm').checked) return 'confirm pre-ticked';
+            return 'true';
+        })()"#,
+        Duration::from_secs(30),
+    )
+    .await?;
+    let path = shoot(page, artifacts_dir, "36-derived-key-handoff.png").await?;
+    println!(
+        "[ok] derived handoff: Send this key to Sign carries the leaf into the Sign page's session-only fields; the provenance shows, the WIF field stays empty, the confirm starts unticked ({path:?})"
+    );
+    // The fixture transaction + the leaf's own prevout: the artifact
+    // edit resets the page, and the session carry SURVIVES it (the
+    // carry is the signing input, not a derived artifact); the
+    // provenance stays shown through the edit.
+    set_value(page, "sign-artifact", SPEND_TX).await?;
+    wait_until_js(
+        page,
+        "derived carry survives the artifact edit",
+        r"(() => {
+            if (document.getElementById('sign-carry-xprv').value.length < 100) return 'carry lost';
+            if (document.getElementById('sign-derived-panel').hidden) return 'panel hidden';
+            if (document.getElementById('sign-derived-address').textContent !== 'bc1qcr8te4kr609gcawutmrza0j4xv80jy8z306fyu') return 'address';
+            return 'true';
+        })()",
+        Duration::from_secs(30),
+    )
+    .await?;
+    set_value(page, "sign-prevout-sats", "5000").await?;
+    set_value(page, "sign-prevout-script", LEAF_PREVOUT_SCRIPT).await?;
+    click_id(page, "sign-action").await?;
+    wait_until_js(
+        page,
+        "derived authorization review",
+        r"String(!document.getElementById('sign-result').hidden && document.getElementById('sign-result').textContent.includes('Authorization review') && !document.getElementById('sign-derived-panel').hidden)",
+        Duration::from_secs(30),
+    )
+    .await?;
+    println!(
+        "[ok] derived authorization review: the review renders over the shown provenance (what will be signed + which key signs)"
+    );
+    // The deliberate confirm gates the SIGN step: without the tick,
+    // the refusal names it and the confirm takes the focus; the state
+    // stays at the review.
+    click_id(page, "sign-action").await?;
+    wait_until_js(
+        page,
+        "derived confirm gate refusal",
+        r"(() => {
+            const panel = document.getElementById('sign-result');
+            if (panel.hidden) return 'panel hidden';
+            if (!panel.textContent.includes('deliberate confirmation')) return 'verdict ' + panel.textContent.slice(0, 160);
+            if (document.activeElement !== document.getElementById('sign-derived-confirm')) return 'focus';
+            if (document.getElementById('sign-action').textContent !== 'Sign transaction') return 'state ' + document.getElementById('sign-action').textContent;
+            return 'true';
+        })()",
+        Duration::from_secs(30),
+    )
+    .await?;
+    println!(
+        "[ok] derived confirm gate: signing refuses until the deliberate confirmation is ticked, the confirm focused"
+    );
+    // Ticking the confirm is an edit: the shared invalidation resets
+    // the page's state, so the review runs again before the signing
+    // consumes the carried key.
+    click_id(page, "sign-derived-confirm").await?;
+    click_id(page, "sign-action").await?;
+    wait_until_js(
+        page,
+        "derived re-review after the confirm",
+        r"String(!document.getElementById('sign-result').hidden && document.getElementById('sign-result').textContent.includes('Authorization review'))",
+        Duration::from_secs(30),
+    )
+    .await?;
+    click_id(page, "sign-action").await?;
+    wait_until_js(
+        page,
+        "derived signature verifies",
+        r"(() => {
+            const panel = document.getElementById('sign-result');
+            if (panel.hidden) return 'panel hidden';
+            const badge = panel.querySelector('.badge');
+            if (!badge || badge.textContent !== 'Signature valid' || !badge.className.includes('sev-success')) return 'badge ' + (badge ? badge.textContent : 'none');
+            return 'true';
+        })()",
+        Duration::from_secs(30),
+    )
+    .await?;
+    let pubkey = row_value(page, "sign-result", "Public key")
+        .await?
+        .context("missing the signature's public key row")?;
+    if pubkey != LEAF_PUBKEY {
+        bail!(
+            "derived signature key: the signature's public key {pubkey:?} is not the carried leaf's {LEAF_PUBKEY:?}"
+        );
+    }
+    if row_value(page, "sign-result", "Transaction with signature")
+        .await?
+        .is_none()
+    {
+        bail!(
+            "derived assembly: the assembled-transaction row is missing (the prevout must match the leaf's own script)"
+        );
+    }
+    let path = shoot(page, artifacts_dir, "36a-derived-key-signed.png").await?;
+    println!(
+        "[ok] derived signature: the carried leaf signed the fixture, the signature verifies, the public key is the leaf's, and the spend assembles ({path:?})"
+    );
+    // Two successive DIFFERENT leaves without a reload (the stale
+    // confirmation regression): back on Seed Generation the start
+    // index moves to 1, the derivation runs again, and the SECOND
+    // handoff must arrive with the deliberate confirmation UNTICKED
+    // and the first signature's review invalidated -- the first
+    // leaf's tick was the first leaf's acknowledgment, and the user
+    // never confirmed this new key.
+    click_id(page, "nav-seed-gen").await?;
+    click_id(page, "seed-tab-derivation").await?;
+    set_value(page, "seed-start-index", "1").await?;
+    click_id(page, "seed-derive-action").await?;
+    wait_until_js(
+        page,
+        "second leaf derived",
+        &format!(
+            r"String(!document.getElementById('seed-keys').hidden && document.querySelector('#seed-addresses .seed-address-row code').textContent === '{LEAF2_ADDRESS}')",
+        ),
+        Duration::from_secs(30),
+    )
+    .await?;
+    // The second handoff: the provenance updates to the NEW leaf and
+    // the confirm is RESET -- the regression's exact assertion.
+    click_id(page, "seed-send-to-sign").await?;
+    wait_until_js(
+        page,
+        "second handoff resets the confirm",
+        &format!(
+            r#"(() => {{
+            if (document.getElementById('page-sign').hidden) return 'sign page hidden';
+            if (!document.getElementById('sign-key-mode-derived').checked) return 'mode not derived';
+            if (document.getElementById('sign-derived-path').textContent !== "m/84'/0'/0'/0/1") return 'path ' + document.getElementById('sign-derived-path').textContent;
+            if (document.getElementById('sign-derived-address').textContent !== '{LEAF2_ADDRESS}') return 'address';
+            if (document.getElementById('sign-carry-xprv').value.length < 100) return 'carry empty';
+            if (document.getElementById('sign-derived-confirm').checked) return 'confirm survived the second handoff';
+            if (!document.getElementById('sign-result').hidden) return 'stale review survived';
+            if (document.getElementById('sign-action').textContent !== 'Review authorization') return 'state ' + document.getElementById('sign-action').textContent;
+            return 'true';
+        }})()"#,
+        ),
+        Duration::from_secs(30),
+    )
+    .await?;
+    println!(
+        "[ok] second handoff resets the confirm: the carry overwrote to the new leaf, the deliberate confirmation is unticked again, and the first review is invalidated"
+    );
+    // Signing refuses until the box is ticked AGAIN for the new key:
+    // review runs first, the sign attempt focuses the confirm.
+    set_value(page, "sign-artifact", SPEND_TX).await?;
+    set_value(page, "sign-prevout-sats", "5000").await?;
+    set_value(page, "sign-prevout-script", LEAF2_PREVOUT_SCRIPT).await?;
+    click_id(page, "sign-action").await?;
+    wait_until_js(
+        page,
+        "second leaf review",
+        r"String(!document.getElementById('sign-result').hidden && document.getElementById('sign-result').textContent.includes('Authorization review'))",
+        Duration::from_secs(30),
+    )
+    .await?;
+    click_id(page, "sign-action").await?;
+    wait_until_js(
+        page,
+        "second leaf confirm gate refusal",
+        r"(() => {
+            const panel = document.getElementById('sign-result');
+            if (panel.hidden) return 'panel hidden';
+            if (!panel.textContent.includes('deliberate confirmation')) return 'verdict ' + panel.textContent.slice(0, 160);
+            if (document.activeElement !== document.getElementById('sign-derived-confirm')) return 'focus';
+            return 'true';
+        })()",
+        Duration::from_secs(30),
+    )
+    .await?;
+    println!(
+        "[ok] second leaf confirm gate: signing refuses until the box is ticked again for the new key, the confirm focused"
+    );
+    // Re-confirm and sign: the signature must verify with the SECOND
+    // leaf's pubkey (a first-leaf signature would fail this prevout).
+    click_id(page, "sign-derived-confirm").await?;
+    click_id(page, "sign-action").await?;
+    wait_until_js(
+        page,
+        "second leaf re-review after the confirm",
+        r"String(!document.getElementById('sign-result').hidden && document.getElementById('sign-result').textContent.includes('Authorization review'))",
+        Duration::from_secs(30),
+    )
+    .await?;
+    click_id(page, "sign-action").await?;
+    wait_until_js(
+        page,
+        "second leaf signature verifies",
+        r"(() => {
+            const panel = document.getElementById('sign-result');
+            if (panel.hidden) return 'panel hidden';
+            const badge = panel.querySelector('.badge');
+            if (!badge || badge.textContent !== 'Signature valid' || !badge.className.includes('sev-success')) return 'badge ' + (badge ? badge.textContent : 'none');
+            return 'true';
+        })()",
+        Duration::from_secs(30),
+    )
+    .await?;
+    let pubkey2 = row_value(page, "sign-result", "Public key")
+        .await?
+        .context("missing the second signature's public key row")?;
+    if pubkey2 != LEAF2_PUBKEY {
+        bail!(
+            "second leaf signature key: the signature's public key {pubkey2:?} is not the second leaf's {LEAF2_PUBKEY:?}"
+        );
+    }
+    if pubkey2 == LEAF_PUBKEY {
+        bail!("second leaf signature key: the signature used the FIRST leaf's key");
+    }
+    let path = shoot(page, artifacts_dir, "36b-derived-key-resigned.png").await?;
+    println!(
+        "[ok] second leaf signature: after re-confirmation the signature verifies with the SECOND leaf's public key ({path:?})"
+    );
+    // The start index rides persistence (D-2-9): restored to 0 so the
+    // reload-based legs below derive the vector's FIRST address
+    // again.
+    click_id(page, "nav-seed-gen").await?;
+    set_value(page, "seed-start-index", "0").await?;
+    // Session-only: the refresh drops the carry, the mode falls back
+    // to WIF, and the carried xprv is in no storage key.
+    let carried_xprv = field_value(page, "sign-carry-xprv").await?;
+    if !carried_xprv.starts_with("xprv") {
+        bail!("derived carry capture: the carry field holds no xprv");
+    }
+    let xprv_needle = serde_json::to_string(&carried_xprv)?;
+    bounded("derived carry refresh", STEP_TIMEOUT, page.reload()).await?;
+    wait_until_js(
+        page,
+        "derived refresh boot marker",
+        "String(document.querySelectorAll('#chain-profile option').length === 6)",
+        STEP_TIMEOUT,
+    )
+    .await?;
+    wait_until_js(
+        page,
+        "derived carry dies with the refresh",
+        &format!(
+            r"(() => {{
+                const panel = document.getElementById('sign-derived-panel');
+                if (!document.getElementById('sign-key-mode-wif').checked) return 'mode not wif';
+                if (document.getElementById('sign-carry-xprv').value !== '') return 'carry survived';
+                if (!panel.hidden) return 'panel shown';
+                if (document.getElementById('sign-wif').closest('label').hidden) return 'wif field hidden';
+                if (JSON.stringify(localStorage).includes({xprv_needle})) return 'the carry reached storage';
+                return 'true';
+            }})()"
+        ),
+        Duration::from_secs(30),
+    )
+    .await?;
+    println!(
+        "[ok] derived carry session-only: the refresh dropped the carry and the mode, nothing reached storage"
+    );
+    // The profile change invalidates the carried key through the
+    // standard invalidation (every form resets, the carry with it).
+    import_and_derive(page, WORDS).await?;
+    click_id(page, "seed-send-to-sign").await?;
+    wait_until_js(
+        page,
+        "derived re-carry landed",
+        r"String(document.getElementById('sign-key-mode-derived').checked && document.getElementById('sign-carry-xprv').value.length > 100)",
+        Duration::from_secs(30),
+    )
+    .await?;
+    switch_profile_confirmed(page, "signet").await?;
+    wait_until_js(
+        page,
+        "derived carry invalidated by the profile change",
+        r"(() => {
+            const panel = document.getElementById('sign-derived-panel');
+            if (!document.getElementById('sign-key-mode-wif').checked) return 'mode not wif';
+            if (document.getElementById('sign-carry-xprv').value !== '' || document.getElementById('sign-carry-profile').value !== '') return 'carry survived';
+            if (!panel.hidden) return 'panel shown';
+            return 'true';
+        })()",
+        Duration::from_secs(30),
+    )
+    .await?;
+    println!(
+        "[ok] derived carry invalidated: the profile change cleared the carried key with the rest of the session state"
+    );
+    // Mainnet stands again (the xkey legs that follow expect it).
+    switch_profile_confirmed(page, "BTC mainnet").await?;
+    Ok(())
+}
+
+/// Round-18 finding 2: the New Address page's extended-key entry. The
+/// legs parse the published BIP 32 vector's keys (scope honestly
+/// named, the private input masked), derive the published chain from
+/// both kinds (an xprv child and a non-hardened child from an xpub),
+/// refuse the hardened-from-xpub path with the boundary's own
+/// sentence, and pin the xprv fields' exclusion from storage.
+async fn xkey_legs(page: &Page, artifacts_dir: &Path) -> Result<()> {
+    // Mainnet stands (the seed legs left it); the BIP 32 vector is a
+    // mainnet chain.
+    click_id(page, "nav-new-address").await?;
+    click_id(page, "new-address-mode-xkey").await?;
+    let mode = eval_json(
+        page,
+        "xkey entry mode",
+        r"(() => {
+            const intro = document.querySelector('#page-new-address .empty');
+            if (!intro || !intro.textContent.includes('This page derives addresses from keys you supply.')) return 'intro ' + (intro ? intro.textContent.slice(0, 120) : 'missing');
+            if (!intro || !intro.textContent.includes('Fresh wallets and mnemonics are generated on the Seed Generation page.')) return 'intro generation';
+            if (!document.getElementById('new-pubkey-field').hidden) return 'pubkey field not hidden';
+            if (document.getElementById('xkey-entry').hidden) return 'xkey block hidden';
+            if (!document.getElementById('xkey-derive-stage').hidden) return 'stage visible';
+            const b = document.getElementById('new-address-action');
+            if (b.textContent !== 'Derive child keys' || !b.disabled) return 'button ' + b.textContent + b.disabled;
+            return 'true';
+        })()",
+    )
+    .await?;
+    if mode != "true" {
+        bail!("xkey entry mode: {mode}");
+    }
+    println!(
+        "[ok] xkey entry mode: the extended-key block swaps in, the derive stage waits behind a parsed key, the primary disables (D-2-7)"
+    );
+
+    // Parse the published master xprv: the verdict names the PRIVATE
+    // scope (depth 0, the master fingerprint present, the provenance
+    // sentence), the field stays masked, no watch-only note.
+    set_value(page, "new-xprv", V1_XPRV).await?;
+    wait_until_js(
+        page,
+        "xkey parse private verdict",
+        r"(() => {
+            const slot = document.getElementById('new-xkey-verdict');
+            if (slot.hidden) return 'verdict hidden';
+            const badge = slot.querySelector('.badge');
+            if (!badge || badge.textContent !== 'Opened locally') return 'badge ' + (badge ? badge.textContent : 'none');
+            const text = slot.textContent;
+            if (!text.includes('PRIVATE')) return 'kind ' + text.slice(0, 200);
+            if (!text.includes('Master key fingerprint')) return 'master fingerprint';
+            if (!text.includes('BIP 32 does not encode the derivation path')) return 'provenance';
+            if (text.includes('watch-only')) return 'watch note leaked';
+            if (document.getElementById('new-xprv').type !== 'password') return 'field not masked';
+            if (document.getElementById('xkey-derive-stage').hidden) return 'stage hidden';
+            const b = document.getElementById('new-address-action');
+            if (b.textContent !== 'Derive child keys' || b.disabled) return 'button';
+            return 'true';
+        })()",
+        Duration::from_secs(30),
+    )
+    .await?;
+    let path = shoot(page, artifacts_dir, "36-xkey-parse-xprv.png").await?;
+    println!(
+        "[ok] xkey parse xprv: the private scope opens live, the key hex masked, the master fingerprint present at depth 0, the provenance sentence honest ({path:?})"
+    );
+
+    // Derive the published chain from the xprv: paste the published
+    // m/0'/1/2' chain key and derive its child at the non-hardened
+    // step "2" -- the published m/0'/1/2'/2 node -- whose first leaf's
+    // address is the captured protocol index 0.
+    set_value(page, "new-xprv", V1_M_0P_1_2P).await?;
+    set_value(page, "xkey-path", "2").await?;
+    click_id(page, "new-address-action").await?;
+    wait_until_js(
+        page,
+        "xkey derive from xprv",
+        r"(() => {
+            const xprv = document.getElementById('xkey-child-xprv');
+            if (xprv.type !== 'password' || xprv.value.length < 100) return 'child xprv masked ' + xprv.type + ' ' + xprv.value.length;
+            if (document.getElementById('xkey-child-xprv-field').hidden) return 'private row hidden';
+            const xpub = document.getElementById('xkey-child-xpub');
+            if (xpub.type !== 'text' || !xpub.value.startsWith('xpub')) return 'child xpub ' + xpub.value.slice(0, 8);
+            const first = document.querySelector('#xkey-addresses .seed-address-row');
+            if (!first) return 'no rows';
+            if (first.querySelector('.seed-address-label').textContent !== 'Address 1') return 'first label';
+            if (!first.textContent.includes('Protocol index 0')) return 'first evidence';
+            const panel = document.getElementById('new-address-result');
+            if (!panel.textContent.includes('Derived child key')) return 'panel ' + panel.textContent.slice(0, 120);
+            return 'true';
+        })()",
+        Duration::from_secs(30),
+    )
+    .await?;
+    let child_xprv = field_value(page, "xkey-child-xprv").await?;
+    if child_xprv != V1_M_0P_1_2P_2 {
+        bail!(
+            "xkey derive from xprv: the child xprv is {}, the published vector expects {}",
+            &child_xprv[..24],
+            &V1_M_0P_1_2P_2[..24]
+        );
+    }
+    let child_xpub = field_value(page, "xkey-child-xpub").await?;
+    if child_xpub != V1_M_0P_1_2P_2_XPUB {
+        bail!(
+            "xkey derive from xprv: the child xpub is {child_xpub:?}, the published vector expects the m/0'/1/2'/2 ext pub"
+        );
+    }
+    let address = eval_json(
+        page,
+        "xkey first leaf address",
+        r"document.querySelector('#xkey-addresses .seed-address-row code').textContent",
+    )
+    .await?;
+    if address != V1_LEAF_P2WPKH {
+        bail!(
+            "xkey derive from xprv: the first leaf shows {address:?}, the captured protocol index 0 expects {V1_LEAF_P2WPKH}"
+        );
+    }
+    let pubkey = eval_json(
+        page,
+        "xkey first leaf pubkey",
+        &format!(
+            r"String(document.querySelector('#xkey-addresses .seed-address-row').textContent.includes('{}'))",
+            V1_LEAF_PUBKEY
+        ),
+    )
+    .await?;
+    if pubkey != "true" {
+        bail!("xkey derive from xprv: the first leaf's evidence lacks the leaf public key");
+    }
+    println!(
+        "[ok] xkey derive from xprv: the published chain derives exactly (child xprv/xpub and the leaf's address), the xprv masked with its reveal"
+    );
+
+    // The reveal works and re-masks.
+    click_id(page, "xkey-child-xprv-reveal").await?;
+    let revealed = eval_json(
+        page,
+        "xkey child reveal",
+        r"String(document.getElementById('xkey-child-xprv').type === 'text' && document.getElementById('xkey-child-xprv-reveal').textContent === 'Hide xprv')",
+    )
+    .await?;
+    if revealed != "true" {
+        bail!("xkey child reveal: {revealed}");
+    }
+    click_id(page, "xkey-child-xprv-reveal").await?;
+    wait_until_js(
+        page,
+        "xkey child re-mask",
+        r"String(document.getElementById('xkey-child-xprv').type === 'password' && document.getElementById('xkey-child-xprv-reveal').textContent === 'Reveal xprv')",
+        Duration::from_secs(30),
+    )
+    .await?;
+    println!("[ok] xkey child reveal: the derived xprv unmasks and masks again");
+
+    // Both xprv fields are secrets: the pasted parent and the derived
+    // child reach no storage key (the structural exclusion, D-2-9).
+    let excluded = eval_json(
+        page,
+        "xkey xprv exclusion",
+        &format!(
+            "String(!JSON.stringify(localStorage).includes({}) && !JSON.stringify(localStorage).includes({}))",
+            serde_json::to_string(V1_M_0P_1_2P_2)?,
+            serde_json::to_string(V1_XPRV)?,
+        ),
+    )
+    .await?;
+    if excluded != "true" {
+        bail!("xkey xprv exclusion: a pasted or derived xprv reached storage");
+    }
+    println!(
+        "[ok] xkey xprv exclusion: the pasted xprv and the derived child xprv are in no storage key"
+    );
+
+    // Parse the published chain XPUB instead: the watch-only labeling
+    // appears, and the derive refuses a hardened path with the
+    // boundary's own sentence.
+    set_value(page, "new-xprv", "").await?;
+    set_value(page, "new-xpub", V1_M_0P_1_2P_XPUB).await?;
+    wait_until_js(
+        page,
+        "xkey parse public verdict",
+        r"(() => {
+            const slot = document.getElementById('new-xkey-verdict');
+            if (slot.hidden) return 'verdict hidden';
+            if (!slot.textContent.includes('watch-only: this page cannot spend from an xpub')) return 'watch label ' + slot.textContent.slice(0, 200);
+            if (document.getElementById('xkey-watch-note').hidden) return 'watch note hidden';
+            if (document.getElementById('xkey-child-xprv-field').hidden === false && document.getElementById('xkey-keys').hidden === false) return 'private row visible before derive';
+            return 'true';
+        })()",
+        Duration::from_secs(30),
+    )
+    .await?;
+    println!("[ok] xkey parse xpub: the watch-only labeling names the spending boundary");
+
+    set_value(page, "xkey-path", "0'").await?;
+    click_id(page, "new-address-action").await?;
+    let refused = eval_json(
+        page,
+        "xkey hardened from xpub refusal",
+        r#"(() => {
+            const panel = document.getElementById('new-address-result');
+            if (panel.hidden) return 'panel hidden';
+            if (!panel.textContent.includes('a public key cannot derive hardened children')) return 'boundary ' + panel.textContent.slice(0, 250);
+            if (!panel.textContent.includes('security boundary')) return 'boundary naming';
+            if (document.activeElement !== document.getElementById('xkey-path')) return 'focus';
+            if (document.getElementById('xkey-path').value !== "0'") return 'preserved';
+            if (document.getElementById('xkey-keys').hidden) {} else if (document.getElementById('xkey-child-xprv').value !== '') return 'stale child xprv';
+            return 'true';
+        })()"#,
+    )
+    .await?;
+    if refused != "true" {
+        bail!("xkey hardened from xpub refusal: {refused}");
+    }
+    println!(
+        "[ok] xkey hardened from xpub: the refusal names the security boundary, focuses the path, keeps the text"
+    );
+
+    // The non-hardened child from the XPUB derives the SAME published
+    // node and leaf the xprv leg produced (watch-only: no child xprv).
+    set_value(page, "xkey-path", "2").await?;
+    click_id(page, "new-address-action").await?;
+    wait_until_js(
+        page,
+        "xkey derive from xpub",
+        r"(() => {
+            const xpub = document.getElementById('xkey-child-xpub');
+            if (xpub.type !== 'text' || !xpub.value.startsWith('xpub')) return 'child xpub';
+            if (document.getElementById('xkey-watch-note').hidden) return 'watch note gone';
+            const first = document.querySelector('#xkey-addresses .seed-address-row');
+            if (!first) return 'no rows';
+            if (!first.textContent.includes('Protocol index 0')) return 'first evidence';
+            return 'true';
+        })()",
+        Duration::from_secs(30),
+    )
+    .await?;
+    let child_xpub = field_value(page, "xkey-child-xpub").await?;
+    if child_xpub != V1_M_0P_1_2P_2_XPUB {
+        bail!(
+            "xkey derive from xpub: the child xpub is {child_xpub:?}, the published vector expects the m/0'/1/2'/2 ext pub"
+        );
+    }
+    let private_row_hidden = eval_json(
+        page,
+        "xpub parent has no child xprv row",
+        r"String(document.getElementById('xkey-child-xprv-field').hidden && document.getElementById('xkey-child-xprv').value === '')",
+    )
+    .await?;
+    if private_row_hidden != "true" {
+        bail!("xkey derive from xpub: the child xprv row must be absent for a public parent");
+    }
+    let address = eval_json(
+        page,
+        "xkey pub-derived leaf address",
+        r"document.querySelector('#xkey-addresses .seed-address-row code').textContent",
+    )
+    .await?;
+    if address != V1_LEAF_P2WPKH {
+        bail!(
+            "xkey derive from xpub: the first leaf shows {address:?}, the same protocol index 0 the xprv leg derived expects {V1_LEAF_P2WPKH}"
+        );
+    }
+    let path = shoot(page, artifacts_dir, "36a-xkey-derive-xpub.png").await?;
+    println!(
+        "[ok] xkey derive from xpub: the non-hardened child derives the SAME published node and leaf, watch-only, no child xprv row ({path:?})"
+    );
+
+    // Pagination reuses the seed pattern: one click lists the next 20
+    // leaves with visible labels and protocol indexes.
+    click_id(page, "xkey-more").await?;
+    wait_until_js(
+        page,
+        "xkey pagination",
+        r"(() => {
+            const rows = [...document.querySelectorAll('#xkey-addresses .seed-address-row')];
+            if (rows.length !== 21) return 'rows ' + rows.length;
+            const labels = rows.map((r) => r.querySelector('.seed-address-label').textContent);
+            if (labels[20] !== 'Address 21') return 'last label ' + labels[20];
+            if (!rows[1].textContent.includes('Protocol index 1')) return 'second evidence';
+            if (!rows[20].textContent.includes('Protocol index 20')) return 'last evidence';
+            return 'true';
+        })()",
+        Duration::from_secs(30),
+    )
+    .await?;
+    println!(
+        "[ok] xkey pagination: one click lists Address 2..21 with the protocol indexes 1..20 in the evidence"
+    );
+
+    // An edit clears everything derived from the key (the shared
+    // invalidation plus the page's own artifact clear).
+    set_value(page, "xkey-path", "2/").await?;
+    let cleared = eval_json(
+        page,
+        "xkey edit invalidates",
+        r"(() => {
+            if (document.getElementById('xkey-keys').hidden === false) return 'keys stayed';
+            if (document.querySelectorAll('#xkey-addresses .seed-address-row').length !== 0) return 'rows stayed';
+            const panel = document.getElementById('new-address-result');
+            if (!panel.hidden) return 'result stayed';
+            return 'true';
+        })()",
+    )
+    .await?;
+    if cleared != "true" {
+        bail!("xkey edit invalidates: {cleared}");
+    }
+    println!(
+        "[ok] xkey edit invalidates: a path edit clears the child keys, the rows, and the result"
+    );
+
+    // The account node: an xprv parent deriving a HARDENED path renders
+    // the keys and the account note, no addresses (the seed page's
+    // account-level pattern).
+    set_value(page, "new-xpub", "").await?;
+    set_value(page, "new-xprv", V1_XPRV).await?;
+    set_value(page, "xkey-path", "0'").await?;
+    click_id(page, "new-address-action").await?;
+    wait_until_js(
+        page,
+        "xkey account node keys",
+        r"(() => {
+            if (document.getElementById('xkey-keys').hidden) return 'keys hidden';
+            if (document.getElementById('xkey-child-xprv').type !== 'password' || document.getElementById('xkey-child-xprv').value.length < 100) return 'child xprv';
+            if (document.getElementById('xkey-account-note').hidden) return 'account note hidden';
+            if (document.querySelectorAll('#xkey-addresses .seed-address-row').length !== 0) return 'rows leaked';
+            if (!document.getElementById('xkey-more').hidden) return 'pagination leaked';
+            const b = document.getElementById('new-address-action');
+            if (b.textContent !== 'Done') return 'button ' + b.textContent;
+            return 'true';
+        })()",
+        Duration::from_secs(30),
+    )
+    .await?;
+    println!(
+        "[ok] xkey account node: the hardened path renders the child keys and the account note, no addresses, no pagination"
+    );
+
+    // Navigation re-masks the derived child xprv (the round-17 rule).
+    click_id(page, "xkey-child-xprv-reveal").await?;
+    click_id(page, "nav-open-wallet").await?;
+    click_id(page, "nav-new-address").await?;
+    let remasked = eval_json(
+        page,
+        "xkey re-mask on navigation",
+        r"String(document.getElementById('xkey-child-xprv').type === 'password' && document.getElementById('xkey-child-xprv-reveal').textContent === 'Reveal xprv' && document.getElementById('xkey-child-xprv').value.length >= 100)",
+    )
+    .await?;
+    if remasked != "true" {
+        bail!("xkey re-mask on navigation: {remasked}");
+    }
+    println!("[ok] xkey re-mask on navigation: the derived xprv masks again, the session survives");
+
+    // The round-19 secret-persistence legs: the xpub field's draft
+    // persists ONLY when it parsed as an extended PUBLIC key. The
+    // mistake first: clear the private field, paste the published
+    // master xprv into the PUBLIC field. The live verdict names the
+    // mistake (never the key), the primary stays disabled, and no
+    // storage key forms.
+    set_value(page, "new-xprv", "").await?;
+    set_value(page, "new-xpub", V1_XPRV).await?;
+    wait_until_js(
+        page,
+        "xprv into xpub refusal",
+        r"(() => {
+            const slot = document.getElementById('new-xkey-verdict');
+            if (slot.hidden) return 'verdict hidden';
+            if (!slot.textContent.includes('This is an extended PRIVATE key, not an xpub.')) return 'conclusion ' + slot.textContent.slice(0, 160);
+            if (!slot.textContent.includes('Paste it in the private field above, or use Seed Generation to make a fresh wallet.')) return 'next action';
+            if (slot.textContent.includes('xprv9s21')) return 'the key is echoed';
+            if (!document.getElementById('new-address-action').disabled) return 'button enabled';
+            if (!document.getElementById('xkey-derive-stage').hidden) return 'stage visible';
+            return 'true';
+        })()",
+        Duration::from_secs(30),
+    )
+    .await?;
+    let path = shoot(page, artifacts_dir, "36b-xprv-into-xpub-refusal.png").await?;
+    println!(
+        "[ok] xprv into xpub refusal: the pasted xprv names its mistake live (private field or Seed Generation), the button stays disabled ({path:?})"
+    );
+
+    // The reload purges: no key under new-xpub, the raw xprv in no
+    // storage key at all, and the field comes back empty -- a secret
+    // paste survives nothing. Re-pasting shows the same live refusal
+    // (the parse boundary, not a one-time filter).
+    bounded("xprv into xpub reload", STEP_TIMEOUT, page.reload()).await?;
+    wait_until_js(
+        page,
+        "xprv into xpub reload boot",
+        "String(document.querySelectorAll('#chain-profile option').length === 6)",
+        STEP_TIMEOUT,
+    )
+    .await?;
+    let purged = eval_json(
+        page,
+        "xprv into xpub storage purge",
+        &format!(
+            "String(document.getElementById('new-xpub').value === '' && localStorage.getItem('anvil-ui-1:new-xpub') === null && !JSON.stringify(localStorage).includes({}))",
+            serde_json::to_string(V1_XPRV)?,
+        ),
+    )
+    .await?;
+    if purged != "true" {
+        bail!("xprv into xpub storage purge: {purged}");
+    }
+    click_id(page, "new-address-mode-xkey").await?;
+    set_value(page, "new-xpub", V1_XPRV).await?;
+    wait_until_js(
+        page,
+        "xprv into xpub refusal again",
+        r"String(document.getElementById('new-xkey-verdict').textContent.includes('This is an extended PRIVATE key, not an xpub.'))",
+        Duration::from_secs(30),
+    )
+    .await?;
+    println!(
+        "[ok] xprv into xpub reload: nothing in storage under new-xpub and the refusal renders again on re-paste"
+    );
+
+    // The valid xpub persists: the published chain xpub parses
+    // watch-only, the storage key holds exactly the pasted text, and
+    // a reload restores both the field and the verdict.
+    set_value(page, "new-xpub", V1_M_0P_1_2P_XPUB).await?;
+    wait_until_js(
+        page,
+        "valid xpub parsed watch-only",
+        r"(() => {
+            const slot = document.getElementById('new-xkey-verdict');
+            if (slot.hidden) return 'verdict hidden';
+            if (!slot.textContent.includes('watch-only')) return 'watch ' + slot.textContent.slice(0, 160);
+            if (document.getElementById('new-address-action').disabled) return 'button disabled';
+            return 'true';
+        })()",
+        Duration::from_secs(30),
+    )
+    .await?;
+    let xpub_needle = serde_json::to_string(V1_M_0P_1_2P_XPUB)?;
+    let stored = eval_json(
+        page,
+        "valid xpub stored",
+        &format!("String(localStorage.getItem('anvil-ui-1:new-xpub') === {xpub_needle})"),
+    )
+    .await?;
+    if stored != "true" {
+        bail!("valid xpub stored: {stored}");
+    }
+    bounded("valid xpub reload", STEP_TIMEOUT, page.reload()).await?;
+    wait_until_js(
+        page,
+        "valid xpub reload boot",
+        "String(document.querySelectorAll('#chain-profile option').length === 6)",
+        STEP_TIMEOUT,
+    )
+    .await?;
+    click_id(page, "new-address-mode-xkey").await?;
+    wait_until_js(
+        page,
+        "valid xpub restored",
+        &format!(
+            r"String(document.getElementById('new-xpub').value === {xpub_needle} && localStorage.getItem('anvil-ui-1:new-xpub') === {xpub_needle} && document.getElementById('new-xkey-verdict').textContent.includes('watch-only'))"
+        ),
+        Duration::from_secs(30),
+    )
+    .await?;
+    println!(
+        "[ok] xpub persists: the valid xpub survives the reload with its storage key and the watch-only verdict"
+    );
+    Ok(())
+}
+
+/// The round-20 row-cell gate over the multisig participants' rows
+/// (D-2-9's parse boundary extended to row cells): a WIF pasted into
+/// a participant cell renders the live helping refusal and reaches NO
+/// storage key (the reload comes back empty), a mnemonic phrase is
+/// refused the same way, and mixed valid/invalid rows reload with
+/// their positions preserved. Fixtures are published canon: the
+/// secret-key-1 WIF (anvil-keys' own suite), the BIP 32 vector 1
+/// leaf's compressed pubkey, and BIP 39's vector-1 words.
+async fn multisig_secret_cell_legs(page: &Page, artifacts_dir: &Path) -> Result<()> {
+    const GROUP_KEY: &str = "anvil-ui-1:multisig-key-rows";
+    const WIF: &str = "KwDiBf89QgGbjEhKnhXJuH7LrciVrZi3qYjgd9M7rFU73sVHnoWn";
+    const MNEMONIC: &str = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
+    let wif_needle = serde_json::to_string(WIF)?;
+    let mnemonic_needle = serde_json::to_string(MNEMONIC)?;
+    click_id(page, "nav-multisig").await?;
+    click_id(page, "multisig-add-key").await?;
+    set_row_input(page, "multisig-key-rows", 0, 0, WIF).await?;
+    // The live refusal: the helping verdict renders with the mandate's
+    // copy, names the row, and the text stays for correcting (D-2-6).
+    wait_until_js(
+        page,
+        "wif_cell_refusal_live",
+        r"(() => {
+            const panel = document.getElementById('multisig-result');
+            if (panel.hidden) return 'panel hidden';
+            const text = panel.textContent;
+            if (!text.includes('This looks like a PRIVATE key')) return 'conclusion ' + text.slice(0, 160);
+            if (!text.includes('Multisig participants are PUBLIC keys: your private key must never be entered or stored here.')) return 'reason';
+            if (!text.includes('Get the participant')) return 'next action';
+            if (!text.includes('Participant key row 0')) return 'field row';
+            return 'true';
+        })()",
+        Duration::from_secs(30),
+    )
+    .await?;
+    let preserved = row_input_value(page, "multisig-key-rows", 0, 0).await?;
+    if preserved != WIF {
+        bail!("wif_cell_text_preserved: the cell holds {preserved:?}");
+    }
+    let path = shoot(
+        page,
+        artifacts_dir,
+        "40-wif-in-participant-cell-refusal.png",
+    )
+    .await?;
+    println!(
+        "[ok] wif_cell_refusal_live: the pasted WIF names its mistake live, the text kept for correcting ({path:?})"
+    );
+    // Nothing under the group's key: the parse gate refused the cell,
+    // and an all-refused group stores no key at all.
+    let stored = eval_json(
+        page,
+        "wif_cell_storage_absent",
+        &format!(
+            "String(localStorage.getItem('{GROUP_KEY}') === null && !JSON.stringify(localStorage).includes({wif_needle}))"
+        ),
+    )
+    .await?;
+    if stored != "true" {
+        bail!("wif_cell_storage_absent: {stored}");
+    }
+    println!("[ok] wif_cell_storage_absent: no storage key holds the WIF");
+    // The reload: no rows restore (the group stored nothing), the WIF
+    // is in no storage key and re-appears nowhere visible.
+    bounded("wif_cell_reload", STEP_TIMEOUT, page.reload()).await?;
+    wait_until_js(
+        page,
+        "wif_cell_reload_boot",
+        "String(document.querySelectorAll('#chain-profile option').length === 6)",
+        STEP_TIMEOUT,
+    )
+    .await?;
+    wait_until_js(
+        page,
+        "wif_cell_reload_empty",
+        &format!(
+            r"String(document.querySelector('#multisig-key-rows .row-grid input') === null && !JSON.stringify(localStorage).includes({wif_needle}) && localStorage.getItem('{GROUP_KEY}') === null)"
+        ),
+        Duration::from_secs(30),
+    )
+    .await?;
+    println!(
+        "[ok] wif_cell_reload_empty: the reload restores no participant rows and the WIF is in no storage key"
+    );
+    // Mixed rows: valid, WIF, valid. The WIF's refusal renders again;
+    // the group key stores only the parsed-valid cells with the
+    // middle cell empty, so the reload keeps every row's position.
+    click_id(page, "multisig-add-key").await?;
+    click_id(page, "multisig-add-key").await?;
+    click_id(page, "multisig-add-key").await?;
+    set_row_input(page, "multisig-key-rows", 0, 0, V1_LEAF_PUBKEY).await?;
+    set_row_input(page, "multisig-key-rows", 1, 0, WIF).await?;
+    set_row_input(page, "multisig-key-rows", 2, 0, V1_LEAF_PUBKEY).await?;
+    let refused = eval_json(
+        page,
+        "mixed_rows_wif_refused_again",
+        "String(!document.getElementById('multisig-result').hidden && document.getElementById('multisig-result').textContent.includes('This looks like a PRIVATE key'))",
+    )
+    .await?;
+    if refused != "true" {
+        bail!("mixed_rows_wif_refused_again: {refused}");
+    }
+    bounded("mixed_rows_reload", STEP_TIMEOUT, page.reload()).await?;
+    wait_until_js(
+        page,
+        "mixed_rows_reload_boot",
+        "String(document.querySelectorAll('#chain-profile option').length === 6)",
+        STEP_TIMEOUT,
+    )
+    .await?;
+    wait_until_js(
+        page,
+        "mixed_rows_positions_preserved",
+        &format!(
+            r"(() => {{
+                const rows = document.querySelectorAll('#multisig-key-rows .row-grid');
+                if (rows.length !== 3) return 'row count ' + rows.length;
+                const cells = [...rows].map(row => row.querySelector('input').value);
+                if (cells[0] !== {leaf_pubkey:?} || cells[2] !== {leaf_pubkey:?}) return 'valid cells ' + JSON.stringify(cells);
+                if (cells[1] !== '') return 'middle cell ' + cells[1];
+                const stored = localStorage.getItem('{GROUP_KEY}') ?? '';
+                if (stored.includes({wif_needle})) return 'the WIF stored';
+                if (!stored) return 'no group key';
+                return 'true';
+            }})()",
+            leaf_pubkey = V1_LEAF_PUBKEY,
+        ),
+        Duration::from_secs(30),
+    )
+    .await?;
+    println!(
+        "[ok] mixed_rows_positions_preserved: the group key holds only the parsed-valid cells, the refused middle row reloads empty in place"
+    );
+    // The mnemonic paste: refused live, stored nowhere.
+    set_row_input(page, "multisig-key-rows", 1, 0, MNEMONIC).await?;
+    wait_until_js(
+        page,
+        "mnemonic_cell_refused",
+        &format!(
+            r"String(!document.getElementById('multisig-result').hidden && document.getElementById('multisig-result').textContent.includes('This looks like a PRIVATE key') && !JSON.stringify(localStorage).includes({mnemonic_needle}))"
+        ),
+        Duration::from_secs(30),
+    )
+    .await?;
+    println!(
+        "[ok] mnemonic_cell_refused: the phrase names its mistake live and reaches no storage key"
+    );
+    Ok(())
+}
+
+/// The editor's live teaching lines, on the build draft's fixture
+/// input row: the sequence field's BIP 68 / BIP 125 decomposition,
+/// the lock time field's classification of its current value (0, a
+/// height, a timestamp, and the version-1 warning), and the version
+/// select's labeled options. Every string is the engine's own render
+/// (build::locks), pinned exactly.
+async fn editor_teaching_legs(page: &Page) -> Result<()> {
+    let row_note = |index: usize| {
+        format!(
+            r#"String(document.querySelectorAll('#tx-input-rows .row-grid')[{index}].querySelector('.row-note').textContent)"#
+        )
+    };
+    let final_note = "0xFFFFFFFF = final (the legacy final marker): no relative lock, replace-by-fee not signaled.";
+    let height_note = "0x00000005 = a relative height lock: 5 blocks; it signals replace-by-fee.";
+    let assert_note = |step: &str, got: String, want: &str| -> Result<()> {
+        if got != want {
+            bail!("{step}: the note reads {got:?}, expected {want:?}");
+        }
+        Ok(())
+    };
+    assert_note(
+        "sequence decomposition: the fixture row's final marker",
+        eval_json(page, "sequence final note", &row_note(0)).await?,
+        final_note,
+    )?;
+    println!("[ok] sequence decomposition: the final marker renders its full line");
+
+    // A height lock that signals replace-by-fee; the fixture row is
+    // restored so the build legs below keep their draft.
+    set_row_input(page, "tx-input-rows", 0, 4, "5").await?;
+    assert_note(
+        "sequence decomposition: a height lock",
+        eval_json(page, "sequence height note", &row_note(0)).await?,
+        height_note,
+    )?;
+    println!("[ok] sequence decomposition: a height lock renders its type and value");
+    set_row_input(page, "tx-input-rows", 0, 4, "4294967295").await?;
+    assert_note(
+        "sequence decomposition: the final marker restored",
+        eval_json(page, "sequence final note again", &row_note(0)).await?,
+        final_note,
+    )?;
+
+    // The lock time classification: zero, a height, a timestamp.
+    let lock_note = r#"String(document.getElementById('tx-locktime-note').textContent)"#;
+    set_value(page, "tx-locktime", "0").await?;
+    assert_note(
+        "lock time: zero",
+        eval_json(page, "lock note zero", lock_note).await?,
+        "0 = no lock (spendable as soon as valid).",
+    )?;
+    println!("[ok] lock time: zero renders the no-lock line");
+    set_value(page, "tx-locktime", "980979").await?;
+    assert_note(
+        "lock time: a block height",
+        eval_json(page, "lock note height", lock_note).await?,
+        "980,979 = a block height (spendable from that block). While every input's sequence is final (0xFFFFFFFF), the lock time is ignored.",
+    )?;
+    println!("[ok] lock time: a height renders the height line");
+    set_value(page, "tx-locktime", "1700000000").await?;
+    assert_note(
+        "lock time: a timestamp",
+        eval_json(page, "lock note time", lock_note).await?,
+        "1,700,000,000 = a Unix timestamp (spendable from that median-past-time). While every input's sequence is final (0xFFFFFFFF), the lock time is ignored.",
+    )?;
+    println!("[ok] lock time: a timestamp renders the timestamp line");
+
+    // The version-1 warning: the same non-zero height under version 1
+    // names the missing semantics in the same line.
+    set_value(page, "tx-locktime", "980979").await?;
+    select_option(page, "tx-version", "1 - the original semantics").await?;
+    assert_note(
+        "lock time: the version-1 warning",
+        eval_json(page, "lock note v1 warning", lock_note).await?,
+        "980,979 = a block height (spendable from that block). Version 1 does not use BIP 65 or BIP 68 semantics: a lock time needs version 2. While every input's sequence is final (0xFFFFFFFF), the lock time is ignored.",
+    )?;
+    println!("[ok] lock time: version 1 with a lock time renders the warning verdict");
+
+    // The version select's options carry the three labels, not bare
+    // numbers.
+    let labels = eval_json(
+        page,
+        "version option labels",
+        r#"Array.from(document.querySelectorAll('#tx-version option')).map((o) => o.text).join('|')"#,
+    )
+    .await?;
+    let want_labels = "1 - the original semantics|2 - BIP 68 (per-input relative locks) and BIP 65 (lock time) semantics|3 - experimental (rare)";
+    if labels != want_labels {
+        bail!("version labels: {labels:?}, expected {want_labels:?}");
+    }
+    println!("[ok] version: the select's options carry the three labeled semantics");
+
+    // The draft continues below at version 2 with no lock time.
+    select_option(
+        page,
+        "tx-version",
+        "2 - BIP 68 (per-input relative locks) and BIP 65 (lock time) semantics",
+    )
+    .await?;
+    set_value(page, "tx-locktime", "0").await?;
+    assert_note(
+        "lock time: the draft restored",
+        eval_json(page, "lock note restored", lock_note).await?,
+        "0 = no lock (spendable as soon as valid).",
+    )?;
+    Ok(())
+}
+
+/// The build report's dual-unit fee figure, the balance strip's states
+/// (positive, zero, negative, and the two disabled-confirm reasons),
+/// and the change output's confirm flow (round-13). One leg under
+/// Mainnet after the fill legs. The fixtures are exact: a 1-input,
+/// 1-output P2PKH draft's unsigned vsize is read back from the built
+/// report, and the strip's expected remainder is derived from it
+/// (fee = 3 sat/vByte, the dust-policy floor the strip names), so the
+/// assertions pin the relationship, not a hand-computed constant.
+async fn build_and_balance_legs(
+    page: &Page,
+    artifacts_dir: &Path,
+    fixture_tx_hex: &str,
+) -> Result<()> {
+    // Mainnet: the change-address fixture is a mainnet P2PKH address.
+    // The switch invalidates the fill draft; these legs build fresh.
+    switch_profile_confirmed(page, "BTC mainnet").await?;
+    click_id(page, "nav-create-tx").await?;
+    let empty = eval_json(
+        page,
+        "balance strip unknown on empty draft",
+        r#"String(document.getElementById('tx-balance-line').textContent === 'Remaining: unknown (fill input details first)' && document.getElementById('tx-balance-action').hidden && document.getElementById('tx-balance-review').hidden)"#,
+    )
+    .await?;
+    if empty != "true" {
+        bail!(
+            "balance strip: the empty draft's strip reads {:?}, expected the unknown line with no actions",
+            eval_json(
+                page,
+                "strip text",
+                "document.getElementById('tx-balance-line').textContent"
+            )
+            .await?
+        );
+    }
+    // One input row (90,000 sats) and one payment output (89,000 sats):
+    // a positive remainder of exactly 1,000 sats before the fee.
+    click_id(page, "tx-add-input").await?;
+    set_row_input(page, "tx-input-rows", 0, 0, INPUT_TXID_STAND_IN).await?;
+    set_row_input(page, "tx-input-rows", 0, 1, "0").await?;
+    set_row_input(page, "tx-input-rows", 0, 2, "90000").await?;
+    set_row_input(page, "tx-input-rows", 0, 3, "51").await?;
+    set_row_input(page, "tx-input-rows", 0, 4, "4294967295").await?;
+    // The editor's teaching lines (the lock-time and sequence
+    // orders), on this fixture row; the draft continues below with
+    // the same facts these legs leave behind.
+    editor_teaching_legs(page).await?;
+    click_id(page, "tx-add-output").await?;
+    set_row_input(page, "tx-output-rows", 0, 0, "Address").await?;
+    set_row_input(
+        page,
+        "tx-output-rows",
+        0,
+        1,
+        "1BgGZ9tcN4rm9KBzDn7KprQz87SZ26SAMH",
+    )
+    .await?;
+    set_row_input(page, "tx-output-rows", 0, 2, "89000").await?;
+    wait_until_js(
+        page,
+        "balance strip positive",
+        r#"String(/^Remaining: \d[\d,]* sats \(unassigned\) \u00b7 Estimated fee so far: \d[\d,]* sats$/.test(document.getElementById('tx-balance-line').textContent) && !document.getElementById('tx-balance-action').hidden)"#,
+        Duration::from_secs(30),
+    )
+    .await?;
+    println!(
+        "[ok] balance strip: the positive draft reads unassigned with the change action offered"
+    );
+
+    // Build: the report's fee figure carries BOTH units, and the size
+    // is labeled estimated (the signed transaction is larger).
+    click_id(page, "create-tx-action").await?;
+    wait_until_js(
+        page,
+        "build report rendered",
+        "String(document.querySelector('#create-tx-result .badge') !== null)",
+        Duration::from_secs(60),
+    )
+    .await?;
+    let fee_row = row_value(page, "create-tx-result", "Fee")
+        .await?
+        .unwrap_or_else(|| "(no Fee row)".into());
+    if !(fee_row.starts_with("1,000 sats (") && fee_row.contains("sats/vByte, estimated size")) {
+        bail!("build fee figure: {fee_row:?} is not the dual-unit estimated form");
+    }
+    let vsize: u64 = row_value(page, "create-tx-result", "Estimated size (vbytes)")
+        .await?
+        .context("missing vsize row")?
+        .parse()
+        .context("vsize row is not a number")?;
+    let expected_remainder = 1_000u64 - 3 * vsize;
+    let strip = eval_json(
+        page,
+        "balance strip exact remainder",
+        "document.getElementById('tx-balance-line').textContent",
+    )
+    .await?;
+    // The visible reconciliation (the round-14 finding): the fee the
+    // remainder already subtracts rides the same line.
+    let want = format!(
+        "Remaining: {expected_remainder} sats (unassigned) \u{b7} Estimated fee so far: {} sats",
+        3 * vsize
+    );
+    if strip != want {
+        bail!("balance strip: {strip:?}, expected {want:?} (fee = 3 sat/vByte x {vsize} vB)");
+    }
+    println!("[ok] build report fee dual-unit: {fee_row}");
+
+    // The change flow: the editor opens with the confirm disabled until
+    // the address exists, the amount preview and the fee estimate
+    // (including the new output's size) name their assumption, and the
+    // confirm adds a tagged Address output at the calculated amount.
+    click_id(page, "tx-balance-action").await?;
+    let editor_open = eval_json(
+        page,
+        "change editor opened",
+        r#"String(!document.getElementById('tx-change-editor').hidden && document.getElementById('tx-balance-action').hidden && document.getElementById('tx-change-confirm').disabled && document.getElementById('tx-change-note').textContent.includes('Enter the change address first.'))"#,
+    )
+    .await?;
+    if editor_open != "true" {
+        bail!("change editor: did not open with the disabled confirm and the address-first note");
+    }
+    set_value(
+        page,
+        "tx-change-address",
+        "1BgGZ9tcN4rm9KBzDn7KprQz87SZ26SAMH",
+    )
+    .await?;
+    wait_until_js(
+        page,
+        "change plan addable",
+        r#"(() => {
+            const note = document.getElementById('tx-change-note').textContent;
+            const fee = document.getElementById('tx-change-fee').textContent;
+            if (note.includes('cannot cover') || note.includes('would be dust')) return "note " + note;
+            if (!note.includes('never infers the destination')) return "note " + note;
+            if (!fee.startsWith('Remainder before the change: ')) return "fee " + fee;
+            if (!fee.includes("Estimated fee including the change output:")) return "fee " + fee;
+            if (!fee.includes("3 sats/vByte policy rate")) return "rate assumption missing: " + fee;
+            if (!fee.includes("a live network fee recommendation is not fetched")) return "policy rate not honest: " + fee;
+            if (!fee.includes("estimated")) return "estimate not named: " + fee;
+            if (!fee.includes("Adding change raises the estimated fee by ")) return "delta sentence missing: " + fee;
+            return "true";
+        })()"#,
+        Duration::from_secs(30),
+    )
+    .await?;
+    let fee_line = eval_json(
+        page,
+        "change fee line",
+        "document.getElementById('tx-change-fee').textContent",
+    )
+    .await?;
+    let fee_sats: u64 = fee_line
+        .split("Estimated fee including the change output: ")
+        .nth(1)
+        .and_then(|rest| rest.split(" sats").next())
+        .and_then(|number| number.replace(',', "").parse().ok())
+        .context("fee line does not carry a grouped sat figure")?;
+    // The delta sentence names exactly what the change output adds:
+    // the enlarged fee minus the draft's own fee (3 sat/vByte each).
+    let fee_delta = fee_sats - 3 * vsize;
+    if !fee_line.contains(&format!(
+        "Adding change raises the estimated fee by {fee_delta} sats."
+    )) {
+        bail!("change fee delta: {fee_line:?} lacks the exact {fee_delta}-sat delta");
+    }
+    // The plan's change = the remainder (inputs minus outputs) minus
+    // the enlarged fee: 90,000 - 89,000 - fee.
+    let expected_change = 1_000u64
+        .checked_sub(fee_sats)
+        .context("fee exceeds remainder where the addable plan is expected")?;
+    let preview = eval_json(
+        page,
+        "change amount preview",
+        "document.getElementById('tx-change-amount').value",
+    )
+    .await?;
+    if preview != format!("{expected_change}") {
+        bail!("change preview: {preview:?}, expected the calculated {expected_change}");
+    }
+    let confirm_label = eval_json(
+        page,
+        "change confirm label",
+        "document.getElementById('tx-change-confirm').textContent + '|' + String(document.getElementById('tx-change-confirm').disabled)",
+    )
+    .await?;
+    if confirm_label != format!("Add {expected_change} sats as change|false") {
+        bail!("change confirm: {confirm_label:?}");
+    }
+    click_id(page, "tx-change-confirm").await?;
+    let change_check = format!(
+        r#"(() => {{
+            const rows = document.querySelectorAll('#tx-output-rows .row-grid');
+            if (rows.length !== 2) return "rows " + rows.length;
+            const stamp = rows[1].querySelector('.row-index').textContent;
+            if (stamp !== "Output 1 \u00b7 change") return "stamp " + stamp;
+            const controls = rows[1].querySelectorAll('input, select');
+            if (controls[0].value !== "Address") return "type " + controls[0].value;
+            if (controls[1].value !== "1BgGZ9tcN4rm9KBzDn7KprQz87SZ26SAMH") return "dest " + controls[1].value;
+            if (controls[2].value !== "{expected_change}") return "amount " + controls[2].value;
+            if (document.getElementById('tx-balance-line').textContent !== "Remaining: 0 sats (balanced) \u00b7 Estimated fee so far: {fee_sats} sats") return "strip " + document.getElementById('tx-balance-line').textContent;
+            if (!document.getElementById('tx-change-editor').hidden) return "editor still open";
+            return "true";
+        }})()"#
+    );
+    wait_until_js(
+        page,
+        "change output added",
+        &change_check,
+        Duration::from_secs(30),
+    )
+    .await?;
+    let path = shoot(page, artifacts_dir, "31-balance-change.png").await?;
+    println!(
+        "[ok] change flow: the editor's calculated preview became a tagged Address output ({path:?}); the strip reads balanced"
+    );
+
+    // The change designation dies with the destination's replacement
+    // (the round-14 finding): editing the change row's address clears
+    // the tag on the same input-event path, the stamp loses its
+    // mark, and the strip recomputes -- the shorter replacement
+    // script's smaller fee leaves the remainder unassigned again.
+    set_row_input(
+        page,
+        "tx-output-rows",
+        1,
+        1,
+        "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4",
+    )
+    .await?;
+    wait_until_js(
+        page,
+        "change tag cleared on destination edit",
+        r#"(() => {
+            const rows = document.querySelectorAll('#tx-output-rows .row-grid');
+            if (rows.length !== 2) return "rows " + rows.length;
+            if (rows[1].hasAttribute('data-row-tag')) return "tag survived the edit";
+            if (rows[1].querySelector('.row-index').textContent !== "Output 1") return "stamp " + rows[1].querySelector('.row-index').textContent;
+            if (!/^Remaining: \d[\d,]* sats \(unassigned\) \u00b7 Estimated fee so far: \d[\d,]* sats$/.test(document.getElementById('tx-balance-line').textContent)) return "strip " + document.getElementById('tx-balance-line').textContent;
+            if (document.getElementById('tx-balance-action').hidden) return "change action not offered";
+            return "true";
+        })()"#,
+        Duration::from_secs(30),
+    )
+    .await?;
+    println!(
+        "[ok] change designation: editing the change row's address cleared the tag and the strip reads unassigned again"
+    );
+
+    // Re-adding runs the confirmation flow again: the undesignated
+    // row is removed, the editor plans a fresh change, and only the
+    // confirm tags it.
+    click_row_remove(page, "tx-output-rows", 1).await?;
+    click_id(page, "tx-balance-action").await?;
+    set_value(
+        page,
+        "tx-change-address",
+        "1BgGZ9tcN4rm9KBzDn7KprQz87SZ26SAMH",
+    )
+    .await?;
+    wait_until_js(
+        page,
+        "change re-add plan addable",
+        r#"String(document.getElementById('tx-change-confirm').disabled === false && document.getElementById('tx-change-note').textContent.includes('never infers the destination'))"#,
+        Duration::from_secs(30),
+    )
+    .await?;
+    click_id(page, "tx-change-confirm").await?;
+    wait_until_js(
+        page,
+        "change re-added tagged",
+        r#"(() => {
+            const rows = document.querySelectorAll('#tx-output-rows .row-grid');
+            if (rows.length !== 2) return "rows " + rows.length;
+            if (rows[1].querySelector('.row-index').textContent !== "Output 1 \u00b7 change") return "stamp " + rows[1].querySelector('.row-index').textContent;
+            if (!document.getElementById('tx-balance-line').textContent.startsWith("Remaining: 0 sats (balanced) \u00b7 Estimated fee so far: ")) return "strip " + document.getElementById('tx-balance-line').textContent;
+            return "true";
+        })()"#,
+        Duration::from_secs(30),
+    )
+    .await?;
+    println!(
+        "[ok] change designation: re-adding ran the confirmation flow again and the strip reads balanced"
+    );
+
+    // Negative state: over-assign the payments and the strip flips to
+    // the over-assigned line with the review action; clicking it
+    // focuses the first output's amount field and changes nothing.
+    set_row_input(page, "tx-output-rows", 0, 2, "89800").await?;
+    wait_until_js(
+        page,
+        "balance strip negative",
+        r#"String(/^Remaining: -\d[\d,]* sats \(over-assigned\) \u00b7 Estimated fee so far: \d[\d,]* sats$/.test(document.getElementById('tx-balance-line').textContent) && !document.getElementById('tx-balance-review').hidden && document.getElementById('tx-balance-action').hidden)"#,
+        Duration::from_secs(30),
+    )
+    .await?;
+    click_id(page, "tx-balance-review").await?;
+    let focus = eval_json(
+        page,
+        "review focuses the outputs",
+        r#"String(document.activeElement === document.querySelectorAll('#tx-output-rows .row-grid')[0].querySelectorAll('input, select')[2])"#,
+    )
+    .await?;
+    if focus != "true" {
+        bail!("balance strip: Review output amounts did not focus the first output's amount");
+    }
+    println!(
+        "[ok] balance strip: the over-assigned draft names the deficit and the review focuses the outputs"
+    );
+    // The over-assigned suggestions panel: the toggle, the per-output
+    // alternatives with exact sats, the Apply round-trip, the
+    // insufficient (add-input) case, and the dust boundary. Runs on
+    // this over-assigned draft (1 input 90,000; outputs: the 89,800
+    // payment plus the 1,000-sat tagged change).
+    suggest_adjustments_legs(page, artifacts_dir).await?;
+    // The combined-plans legs: the no-single-payment-covers case's
+    // plan cards, their one-click atomic apply, and the stale-plan
+    // recompute. Self-contained: it rebuilds its own draft and hands
+    // the next legs the same shape this function found.
+    suggest_plan_legs(page, artifacts_dir).await?;
+    // The fee-rate selector's legs: the policy rate preselected, the
+    // rate choice replacing the door's fee basis (fee, shortfall,
+    // cards regenerate), the custom field's parse and refusals, and
+    // the shortfall-disappears boundary. Restores the handed-over
+    // draft.
+    suggest_rate_legs(page, artifacts_dir).await?;
+    // The apply-at-custom-rate leg: the adjust click at a chosen 0.1
+    // keeps the strip on the chosen basis (balanced at 12 sats), the
+    // exact defect reversed; the chosen basis survives the close and
+    // the reopen (the persisted draft pref). Restores the
+    // handed-over draft.
+    suggest_apply_custom_rate_legs(page, artifacts_dir).await?;
+    // The fee-rate choice's persistence legs: the stepper's clicks
+    // and arrow keys step 0.1 with the canonical rendering and the
+    // stored key following, and a reload restores the selection AND
+    // the strip's figures at the chosen 0.1. Hands back the policy
+    // basis on the same draft.
+    suggest_rate_persistence_legs(page, artifacts_dir).await?;
+
+    // The two disabled-confirm reasons, on the clean one-output draft:
+    // a remainder that cannot cover the enlarged fee, then a change
+    // that would be dust under the dust policy.
+    click_row_remove(page, "tx-output-rows", 1).await?;
+    set_row_input(page, "tx-output-rows", 0, 2, "89700").await?;
+    click_id(page, "tx-balance-action").await?;
+    set_value(
+        page,
+        "tx-change-address",
+        "1BgGZ9tcN4rm9KBzDn7KprQz87SZ26SAMH",
+    )
+    .await?;
+    wait_until_js(
+        page,
+        "change confirm disabled: fee exceeds remainder",
+        r#"String(document.getElementById('tx-change-confirm').disabled && document.getElementById('tx-change-note').textContent.includes('cannot cover the estimated fee including the new output'))"#,
+        Duration::from_secs(30),
+    )
+    .await?;
+    click_id(page, "tx-change-cancel").await?;
+    set_row_input(page, "tx-output-rows", 0, 2, "89550").await?;
+    click_id(page, "tx-balance-action").await?;
+    set_value(
+        page,
+        "tx-change-address",
+        "1BgGZ9tcN4rm9KBzDn7KprQz87SZ26SAMH",
+    )
+    .await?;
+    wait_until_js(
+        page,
+        "change confirm disabled: dust",
+        r#"String(document.getElementById('tx-change-confirm').disabled && document.getElementById('tx-change-note').textContent.includes('would be dust under the selected profile\'s dust policy'))"#,
+        Duration::from_secs(30),
+    )
+    .await?;
+    println!(
+        "[ok] change honesty: the confirm disables with its reason when the fee cannot be covered and when the change would be dust"
+    );
+    // The transaction checks checklist and the fee bases: the exact
+    // fee of a fully known loaded transaction, the missing prevout's
+    // honest dashes, the dust row's red cross, and the exact basis's
+    // honest over-assignment. Restores nothing: the later leg groups
+    // rebuild their own drafts.
+    transaction_checks_legs(page, artifacts_dir, fixture_tx_hex).await?;
+    reorder_exact_basis_legs(page, artifacts_dir).await?;
+    Ok(())
+}
+
+/// The transaction checks checklist's legs and the fee bases they
+/// ride: the loaded fixture's missing prevout reads the honest
+/// dashes with the estimate figures; filling the prevout amount
+/// flips the fully known loaded transaction to the EXACT fee basis
+/// (the inputs minus the outputs, labeled "Fee:", balanced at zero
+/// remainder BY CONSTRUCTION, checklist all green, the panel open
+/// with no reduction cards); shrinking the payment below the dust
+/// floor fails exactly the dust row; and driving the outputs above
+/// the inputs is the only way the exact basis reads over-assigned
+/// (the fee figure is absent, the panel closes). The checklist
+/// wording, the icon labels, and the stay-open panel are all pinned
+/// here. Screenshots: 31g-checks-missing-prevout.png,
+/// 31h-checks-exact-fee.png, 31i-checks-dust-fail.png,
+/// 31j-checks-exact-over-assign.png.
+async fn transaction_checks_legs(
+    page: &Page,
+    artifacts_dir: &Path,
+    fixture_tx_hex: &str,
+) -> Result<()> {
+    let read_checks = r"Array.from(document.querySelectorAll('#tx-checks .check-icon')).map(i => i.getAttribute('aria-label')).join('|')";
+    // Load the fixture signed transaction: the rows land with the
+    // amounts honestly empty, so the snapshot is the missing-prevout
+    // state -- the strip's unknown line, the first two checks
+    // unknown (the dash, never a green check), the dust check
+    // PASSED (the outputs are known and above the floor), and the
+    // toggle visible (the estimate fee figure exists).
+    set_value(page, "tx-load-hex", fixture_tx_hex).await?;
+    click_id(page, "tx-load-summary").await?;
+    click_id(page, "tx-load-button").await?;
+    wait_until_js(
+        page,
+        "checks on the missing prevout",
+        &format!(
+            r#"(() => {{
+                const line = document.getElementById('tx-balance-line').textContent;
+                if (line !== 'Remaining: unknown (fill input details first)') return "strip " + line;
+                const checks = {read_checks};
+                if (checks !== 'Not yet known|Not yet known|Passed') return "checks " + checks;
+                if (document.getElementById('tx-suggest-toggle').hidden) return "toggle hidden";
+                return "true";
+            }})()"#
+        ),
+        Duration::from_secs(30),
+    )
+    .await?;
+    // The panel opens over the missing prevout: the ESTIMATE figures
+    // (the P2PKH-assumed 85 vB at the policy rate 3), no reduction
+    // surface, the checklist still carrying the dashes.
+    ensure_suggest_open(page, "checks panel over the missing prevout").await?;
+    wait_until_js(
+        page,
+        "checks panel over the missing prevout",
+        r#"(() => {
+            if (document.getElementById('tx-suggest-panel').hidden) return "panel closed";
+            const figures = document.getElementById('tx-suggest-rate-figures').textContent;
+            if (figures !== 'Estimated fee: 255 sats - Estimated size: 85 vB') return "figures " + figures;
+            const facts = document.getElementById('tx-suggest-facts').textContent;
+            if (facts !== '') return "facts " + facts;
+            if (!document.getElementById('tx-suggest-none').hidden) return "none visible";
+            if (!document.getElementById('tx-suggest-title').hidden) return "title shown";
+            return "true";
+        })()"#,
+        Duration::from_secs(30),
+    )
+    .await?;
+    let path = shoot(page, artifacts_dir, "31g-checks-missing-prevout.png").await?;
+    println!(
+        "[ok] transaction checks: the loaded draft's missing prevout reads the two dashes plus the green dust row, the panel's figures stay the estimate ({path:?})"
+    );
+    // The EXACT fee basis: the prevout amount filled makes the fully
+    // known loaded transaction its own balance -- fee 100,000 (the
+    // inputs 100,000,000 minus the output 99,900,000), the zero
+    // remainder BY CONSTRUCTION, the checklist all green, and the
+    // still-open panel reading the exact fee with no reductions and
+    // no cards. The old bug read a false -100 sats here (the 3
+    // sats/vByte estimate over a basis that owns no estimate).
+    set_row_input(page, "tx-input-rows", 0, 2, "100000000").await?;
+    wait_until_js(
+        page,
+        "exact fee balanced",
+        r#"(() => {
+            const line = document.getElementById('tx-balance-line').textContent;
+            if (line !== 'Remaining: 0 sats (balanced) \u00b7 Fee: 100,000 sats') return "strip " + line;
+            const checks = Array.from(document.querySelectorAll('#tx-checks .check-icon')).map(i => i.getAttribute('aria-label')).join('|');
+            if (checks !== 'Passed|Passed|Passed') return "checks " + checks;
+            if (document.getElementById('tx-suggest-panel').hidden) return "panel closed";
+            const figures = document.getElementById('tx-suggest-rate-figures').textContent;
+            if (figures !== 'Fee: 100,000 sats - Estimated size: 85 vB') return "figures " + figures;
+            const none = document.getElementById('tx-suggest-none');
+            if (none.hidden || none.textContent !== 'No output reductions needed.') return "none " + none.textContent;
+            if (document.querySelector('#tx-suggest-rows .suggest-row')) return "reduction rows remain";
+            if (document.querySelector('#tx-suggest-plans .suggest-plan')) return "plan cards remain";
+            if (document.querySelector('#tx-suggest-last .suggest-last-apply')) return "last card remains";
+            return "true";
+        })()"#,
+        Duration::from_secs(30),
+    )
+    .await?;
+    let path = shoot(page, artifacts_dir, "31h-checks-exact-fee.png").await?;
+    println!(
+        "[ok] transaction checks: the fully known loaded tx balances at the exact fee 100,000 sats (labeled \"Fee:\"), all green, the panel open with no reductions ({path:?})"
+    );
+    // The dust row: shrink the payment below the dust floor. The
+    // output edit also BREAKS the loaded-unedited match (the rows no
+    // longer describe the loaded transaction), so the basis honestly
+    // flips to the estimate: the strip reads the unassigned
+    // remainder over the 255-sat estimated fee, the dust check
+    // alone flips to the red cross (a positive remainder passes the
+    // coverage row: coverage is not balance).
+    set_row_input(page, "tx-output-rows", 0, 2, "100").await?;
+    wait_until_js(
+        page,
+        "dust row fails",
+        r#"(() => {
+            const line = document.getElementById('tx-balance-line').textContent;
+            if (line !== 'Remaining: 99,999,645 sats (unassigned) \u00b7 Estimated fee so far: 255 sats') return "strip " + line;
+            const checks = Array.from(document.querySelectorAll('#tx-checks .check-icon')).map(i => i.getAttribute('aria-label')).join('|');
+            if (checks !== 'Passed|Passed|Failed') return "checks " + checks;
+            if (document.getElementById('tx-suggest-panel').hidden) return "panel closed";
+            return "true";
+        })()"#,
+        Duration::from_secs(30),
+    )
+    .await?;
+    let path = shoot(page, artifacts_dir, "31i-checks-dust-fail.png").await?;
+    println!(
+        "[ok] transaction checks: the 100-sat output fails exactly the dust row (the red cross); the edited draft reads the estimate basis and stays unassigned ({path:?})"
+    );
+    // The exact basis's only honest over-assignment: the loaded
+    // transaction's OWN output restored (the match restored) with
+    // the prevout amount set BELOW it. The fee figure is absent (no
+    // fee can describe in < out), the coverage row fails, and the
+    // panel closes with its premise.
+    set_row_input(page, "tx-output-rows", 0, 2, "99900000").await?;
+    set_row_input(page, "tx-input-rows", 0, 2, "99800000").await?;
+    wait_until_js(
+        page,
+        "exact over-assignment",
+        r#"(() => {
+            const line = document.getElementById('tx-balance-line').textContent;
+            if (line !== 'Remaining: -100,000 sats (over-assigned)') return "strip " + line;
+            const checks = Array.from(document.querySelectorAll('#tx-checks .check-icon')).map(i => i.getAttribute('aria-label')).join('|');
+            if (checks !== 'Passed|Failed|Passed') return "checks " + checks;
+            if (!document.getElementById('tx-suggest-toggle').hidden) return "toggle shown";
+            if (!document.getElementById('tx-suggest-panel').hidden) return "panel open";
+            return "true";
+        })()"#,
+        Duration::from_secs(30),
+    )
+    .await?;
+    let path = shoot(page, artifacts_dir, "31j-checks-exact-over-assign.png").await?;
+    println!(
+        "[ok] transaction checks: the exact basis reads over-assigned only when the outputs exceed the inputs, and the panel closes ({path:?})"
+    );
+    // Leave no fixture text in the (non-persisted) load field.
+    set_value(page, "tx-load-hex", "").await?;
+    Ok(())
+}
+
+/// The exact-basis strip assertion the reorder leg re-runs after
+/// each move: the strip line and the panel's figures both still name
+/// the exact fee (the basis a reorder must never shake -- the
+/// round-31 defect's false shortfall was the estimate flashing in
+/// its place).
+async fn the_exact_fee_strip_survives(page: &Page, context: &str) -> Result<()> {
+    wait_until_js(
+        page,
+        "exact fee survives the move",
+        r#"(() => {
+            const line = document.getElementById('tx-balance-line').textContent;
+            if (line !== 'Remaining: 0 sats (balanced) \u00b7 Fee: 100 sats') return "strip " + line;
+            const figures = document.getElementById('tx-suggest-rate-figures').textContent;
+            if (figures !== 'Fee: 100 sats - Estimated size: 119 vB') return "figures " + figures;
+            return "true";
+        })()"#,
+        Duration::from_secs(30),
+    )
+    .await?;
+    println!("[ok] reorder exact basis: the exact fee survives {context}");
+    Ok(())
+}
+
+/// The round-31 reproduction reversed: a complete loaded transaction
+/// (the 2-output fixture, 90,000 sats in, 89,000 + 900 out) balances
+/// at its own exact fee of 100 sats, and REORDERING an output must
+/// keep it there -- a reorder is amount-neutral, so the loaded match
+/// compares content, not row positions. Before the fix the swap
+/// broke the match and the strip flashed to the estimate basis,
+/// inventing a false shortfall. The move back restores the loaded
+/// order and the same exact figures. Screenshot:
+/// 31h2-exact-fee-survives-reorder.png.
+async fn reorder_exact_basis_legs(page: &Page, artifacts_dir: &Path) -> Result<()> {
+    const TWO_OUTPUT_TX: &str = "020000000111111111111111111111111111111111111111111111111111111111111111110000000000fdffffff02a85b0100000000001976a914751e76e8199196d454941c45d1b3a323f1433bd688ac84030000000000001976a91411223344556677889900aabbccddeeff0011223388ac00000000";
+    set_value(page, "tx-load-hex", TWO_OUTPUT_TX).await?;
+    click_id(page, "tx-load-button").await?;
+    wait_until_js(
+        page,
+        "reorder leg load rendered",
+        r#"String(document.getElementById('tx-load-note').textContent.includes('Loaded transaction: 1 input, 2 outputs, version 2.'))"#,
+        STEP_TIMEOUT,
+    )
+    .await?;
+    set_row_input(page, "tx-input-rows", 0, 2, "90000").await?;
+    wait_until_js(
+        page,
+        "reorder leg exact fee",
+        r#"String(document.getElementById('tx-balance-line').textContent === 'Remaining: 0 sats (balanced) \u00b7 Fee: 100 sats')"#,
+        Duration::from_secs(30),
+    )
+    .await?;
+    ensure_suggest_open(page, "reorder leg panel").await?;
+
+    click_row_move(page, "tx-output-rows", 0, "down").await?;
+    the_exact_fee_strip_survives(page, "the output reorder").await?;
+    let path = shoot(page, artifacts_dir, "31h2-exact-fee-survives-reorder.png").await?;
+    println!(
+        "[ok] reorder exact basis: the output reorder keeps the exact basis (the loaded match is position-insensitive), the strip still reads Fee: 100 sats balanced ({path:?})"
+    );
+    click_row_move(page, "tx-output-rows", 1, "up").await?;
+    the_exact_fee_strip_survives(page, "the move back").await?;
+
+    // Leave no fixture text in the (non-persisted) load field.
+    set_value(page, "tx-load-hex", "").await?;
+    Ok(())
+}
+
+/// The over-assigned suggestions panel's legs: the toggle exists only
+/// in the over-assigned state; expanding shows ONE row per Address
+/// output with exact sats (computed by the wasm door over the fee
+/// read from the strip line itself); the adjustable row's Adjust runs
+/// the stale-click recompute and the ordinary row edit and the strip
+/// flips to balanced; a cannot-give row reads its honest line (the
+/// most it can give), an already-dust row its own; the dust boundary
+/// sits at the fixture address's minimal-non-dust value (546 sats),
+/// proven both sides of the line; the applied draft balances with the
+/// panel OPEN (it persists), the quiet no-reductions line and the
+/// all-green checklist in its place; three outputs read three rows
+/// and a MIDDLE row's adjust balances in one press; the stale-click
+/// recompute refuses; and the last output's payments-exceed end
+/// covers the honest sentence across the fixture sequence.
+/// Screenshot: 31b-suggest-adjustments.png.
+async fn suggest_adjustments_legs(page: &Page, artifacts_dir: &Path) -> Result<()> {
+    const ADDRESS: &str = "1BgGZ9tcN4rm9KBzDn7KprQz87SZ26SAMH";
+    // The fixture output's serialized size: 8 value bytes, the
+    // script's length byte, and the 25-byte P2PKH script. The
+    // removal decision's fee drop (the size without the last
+    // output) rides it; the engine pins the same figure through
+    // fixture_output_vbytes in the wasm door tests.
+    const OUT_VBYTES: u64 = 8 + 1 + 25;
+    // The panel reads entries back as JSON: one record per Address
+    // output row, the label, the before -> after line, the neutral
+    // line, and the Apply button's text.
+    let read_entries = r#"JSON.stringify(Array.from(document.querySelectorAll('#tx-suggest-rows .suggest-row')).map(row => ({
+        label: row.querySelector('.suggest-label') ? row.querySelector('.suggest-label').textContent : null,
+        delta: row.querySelector('.suggest-delta') ? row.querySelector('.suggest-delta').textContent : null,
+        cannot: row.querySelector('.suggest-cannot') ? row.querySelector('.suggest-cannot').textContent : null,
+        apply: row.querySelector('.suggest-apply') ? row.querySelector('.suggest-apply').textContent : null,
+    })))"#;
+    #[derive(serde::Deserialize)]
+    struct SuggestEntry {
+        label: String,
+        delta: Option<String>,
+        cannot: Option<String>,
+        apply: Option<String>,
+    }
+
+    // The toggle: visible only here (the over-assigned state), panel
+    // still closed.
+    let state = eval_json(
+        page,
+        "suggest toggle visible only over-assigned",
+        r#"String(!document.getElementById('tx-suggest-toggle').hidden && document.getElementById('tx-suggest-panel').hidden)"#,
+    )
+    .await?;
+    if state != "true" {
+        bail!("suggestions: the toggle is not the over-assigned-only control ({state:?})");
+    }
+    // The shortfall is the strip's own over-assigned figure (the
+    // change row already holds the fee's remainder, so deriving it
+    // here from raw amounts would double-count): read, not guessed.
+    let shortfall: u64 = eval_json(
+        page,
+        "suggest shortfall figure",
+        r#"(() => {
+            const line = document.getElementById('tx-balance-line').textContent;
+            const match = line.match(/^Remaining: -([\d,]+) sats \(over-assigned\)/);
+            return match ? match[1].replace(/,/g, "") : "MISSING " + line;
+        })()"#,
+    )
+    .await?
+    .parse()
+    .with_context(|| "the strip's over-assigned figure is not a number")?;
+    let after_first = 89_800 - shortfall;
+    ensure_suggest_open(page, "suggest panel opened").await?;
+    let panel = eval_json(
+        page,
+        "suggest panel opened",
+        r#"(() => {
+            const panel = document.getElementById('tx-suggest-panel');
+            if (panel.hidden) return "panel hidden";
+            if (document.getElementById('tx-suggest-title').textContent !== "Subtract the shortfall from one payment") return "title " + document.getElementById('tx-suggest-title').textContent;
+            if (!panel.textContent.includes("Press Adjust on one payment: it gives the whole shortfall and the draft balances. Nothing changes until you press.")) return "teaching";
+            if (!document.getElementById('tx-suggest-facts').textContent.includes("The shortfall is " + "PLACEHOLDER" + " sats")) return "facts: [" + document.getElementById('tx-suggest-facts').textContent + "] panel: [" + panel.textContent.slice(0, 300) + "]";
+            return "true";
+        })()"#
+        .replace(
+            "PLACEHOLDER",
+            &grouped(shortfall).to_string(),
+        )
+        .as_str(),
+    )
+    .await?;
+    if panel != "true" {
+        bail!("suggestions: the expanded panel is not the designed surface: {panel}");
+    }
+    let entries_raw = eval_json(page, "suggest entries", read_entries).await?;
+    let entries: Vec<SuggestEntry> = serde_json::from_str(&entries_raw)?;
+    let short = shortened(ADDRESS);
+    if entries.len() != 2 {
+        bail!(
+            "suggestions: {} entries, the two Address outputs expected",
+            entries.len()
+        );
+    }
+    let want_label_first = format!("Output #0 - {short}");
+    let want_label_second = format!("Output #1 (change) - {short}");
+    let want_delta = format!("{} \u{2192} {} sats", grouped(89_800), grouped(after_first));
+    let entry = &entries[0];
+    if entry.label != want_label_first
+        || entry.delta.as_deref() != Some(want_delta.as_str())
+        || entry.cannot.is_some()
+        || entry.apply.as_deref() != Some("Adjust")
+    {
+        bail!(
+            "suggestions: the first entry reads {label:?} {delta:?} {cannot:?} {apply:?}, expected {want_label_first:?} + {want_delta:?} + Adjust",
+            label = entry.label,
+            delta = entry.delta,
+            cannot = entry.cannot,
+            apply = entry.apply
+        );
+    }
+    // The second entry cannot give the full shortfall while staying
+    // above dust: its honest line names the MOST it can give (the
+    // change row's own amount minus its dust floor, the engine's
+    // 546 for the fixture address). The change row holds the fee's
+    // remainder, so its amount is read from the draft row, not
+    // guessed (the same read-not-guessed rule as the shortfall).
+    let change_sats: u64 = eval_json(
+        page,
+        "the change row's current amount",
+        r#"(() => {
+            const value = document.querySelectorAll('#tx-output-rows .row-grid')[1].querySelectorAll('input, select')[2].value;
+            return /^[\d,]+$/.test(value) ? value.replace(/,/g, "") : "MISSING " + value;
+        })()"#,
+    )
+    .await?
+    .parse()
+    .with_context(|| "the change row's amount is not a number")?;
+    let want_max_give = grouped(change_sats.saturating_sub(546));
+    let entry = &entries[1];
+    let want_cannot = format!(
+        "Cannot give the full shortfall while staying above dust (it can give at most {} sats).",
+        want_max_give
+    );
+    if entry.label != want_label_second
+        || entry.delta.is_some()
+        || entry.cannot.as_deref() != Some(want_cannot.as_str())
+        || entry.apply.is_some()
+    {
+        bail!(
+            "suggestions: the second entry reads {label:?} {delta:?} {cannot:?} {apply:?}, expected the honest cannot-give line naming {} sats",
+            want_max_give,
+            label = entry.label,
+            delta = entry.delta,
+            cannot = entry.cannot,
+            apply = entry.apply
+        );
+    }
+    println!(
+        "[ok] suggest adjustments: the panel lists both Address outputs in transaction order, {want_delta}, and the change output reads the honest cannot-give line (at most {} sats), no button",
+        want_max_give
+    );
+
+    // The last output's decision on this fixture: the remainder is
+    // negative (the 89,800 payment plus the fee already exceed the
+    // input), and the removal still leaves a shortfall (the payment
+    // alone plus the SMALLER fee exceeds the 90,000 input), so the
+    // panel renders the honest payments-exceed sentence plus the
+    // add-input text naming the uncovered figure -- NO button of
+    // any kind. The uncovered figure derives from the door's own
+    // seam: the surviving payment plus the fee over the size
+    // without the last output (the P2PKH output's 34 serialized
+    // bytes: 8 value + 1 length + 25 script) against the input.
+    let fee_first = strip_fee_sats(page, "first fixture fee").await?;
+    let fee_without_last = fee_first - OUT_VBYTES * 3;
+    let uncovered_first = 89_800 + fee_without_last - 90_000;
+    let last_state = eval_json(
+        page,
+        "suggest last-output payments-exceed",
+        r#"JSON.stringify((() => {
+            const lines = Array.from(document.querySelectorAll('#tx-suggest-last p')).map(p => p.textContent);
+            const apply_button = document.querySelector('#tx-suggest-last .suggest-last-apply');
+            return {
+                lines,
+                last_apply: apply_button ? apply_button.textContent : null,
+                add_gone: document.getElementById('tx-suggest-add-input') === null,
+            };
+        })())"#,
+    )
+    .await?;
+    #[derive(serde::Deserialize, Debug)]
+    struct LastState {
+        lines: Vec<String>,
+        last_apply: Option<String>,
+        add_gone: bool,
+    }
+    let last: LastState = serde_json::from_str(&last_state)?;
+    let want_lines = [
+        "The payments alone exceed the inputs: add an input or reduce a payment.".to_string(),
+        format!(
+            "Add another input to cover the remaining {} sats and any additional fee.",
+            grouped(uncovered_first)
+        ),
+    ];
+    if last.lines != want_lines || last.last_apply.is_some() || !last.add_gone {
+        bail!(
+            "suggestions: the last output's decision reads {last:?}, expected the payments-exceed sentence plus the add-input text naming {uncovered_first} uncovered sats, no button, and no add-input button in the markup"
+        );
+    }
+    println!(
+        "[ok] suggest last output: the change row's remainder is dust and the removal leaves {uncovered_first} sats uncovered (the honest sentence, no button)"
+    );
+
+    // Apply the first alternative: the ordinary row edit lands, the
+    // strip flips to balanced, and the panel collapses with its
+    // premise gone.
+    eval_json(
+        page,
+        "click apply",
+        "(() => { document.querySelectorAll('#tx-suggest-rows .suggest-apply')[0].click(); return \"clicked\"; })()",
+    )
+    .await?;
+    wait_until_js(
+        page,
+        "suggest apply balanced",
+        &format!(
+            r#"(() => {{
+                const rows = document.querySelectorAll('#tx-output-rows .row-grid');
+                if (rows[0].querySelectorAll('input, select')[2].value !== "{after_first}") return "amount " + rows[0].querySelectorAll('input, select')[2].value;
+                if (!document.getElementById('tx-balance-line').textContent.startsWith("Remaining: 0 sats (balanced)")) return "strip " + document.getElementById('tx-balance-line').textContent;
+                if (document.getElementById('tx-suggest-toggle').hidden) return "toggle hidden";
+                if (document.getElementById('tx-suggest-panel').hidden) return "panel closed";
+                const none_line = document.getElementById('tx-suggest-none');
+                if (none_line.hidden || none_line.textContent !== "No output reductions needed.") return "none " + none_line.textContent;
+                if (document.querySelector('#tx-suggest-rows .suggest-row')) return "reduction rows remain";
+                if (document.querySelector('#tx-suggest-plans .suggest-plan')) return "plan cards remain";
+                if (document.querySelector('#tx-suggest-last .suggest-last-apply')) return "last card remains";
+                const checks = Array.from(document.querySelectorAll('#tx-checks .check-icon')).map(i => i.getAttribute('aria-label')).join('|');
+                if (checks !== "Passed|Passed|Passed") return "checks " + checks;
+                return "true";
+            }})()"#
+        ),
+        Duration::from_secs(30),
+    )
+    .await?;
+    let path = shoot(page, artifacts_dir, "31b-suggest-applied-balanced.png").await?;
+    println!(
+        "[ok] suggest apply: one click on output #0's Adjust reduced it to {after_first} sats through the stale-guarded ordinary edit path and the strip reads balanced ({path:?})"
+    );
+
+    // The insufficient case (the add-input state): a 100-sat input
+    // against the same payments leaves the shortfall beyond what ANY
+    // combination of reductions can cover (both payments at their
+    // dust floors give less than the gap), so the panel reads the
+    // add-input sentence with NO button of any kind: the add-input
+    // button is gone from the markup (the text suggestion stays),
+    // and the last output's adjustment is dust-refused with the
+    // exact maximum it could give. Every figure is read back from
+    // the DOM (the payments' current amounts, the strip's own
+    // shortfall), and the uncovered remainder and the bound derive
+    // from the engine floors the same way the door derives them (546
+    // sats for the fixture address, pinned from both sides by the
+    // boundary legs below).
+    set_row_input(page, "tx-input-rows", 0, 2, "100").await?;
+    // The panel stayed open through the balanced apply (it persists
+    // across states); the over-assigned input re-renders it with the
+    // add-input state in place.
+    wait_until_js(
+        page,
+        "insufficient over-assigned",
+        r#"String(!document.getElementById('tx-suggest-toggle').hidden && !document.getElementById('tx-suggest-panel').hidden)"#,
+        Duration::from_secs(30),
+    )
+    .await?;
+    let insuff_shortfall: u64 = eval_json(
+        page,
+        "insufficient shortfall figure",
+        r#"(() => {
+            const line = document.getElementById('tx-balance-line').textContent;
+            const match = line.match(/^Remaining: -([\d,]+) sats \(over-assigned\)/);
+            return match ? match[1].replace(/,/g, "") : "MISSING " + line;
+        })()"#,
+    )
+    .await?
+    .parse()
+    .with_context(|| "the strip's over-assigned figure is not a number")?;
+    let amounts_raw = eval_json(
+        page,
+        "insufficient payment amounts",
+        r#"JSON.stringify(Array.from(document.querySelectorAll('#tx-output-rows .row-grid')).map(row => row.querySelectorAll('input, select')[2].value))"#,
+    )
+    .await?;
+    let amount_texts: Vec<String> = serde_json::from_str(&amounts_raw)?;
+    let amounts: Vec<u64> = amount_texts
+        .iter()
+        .map(|text| {
+            text.replace(',', "")
+                .parse::<u64>()
+                .with_context(|| format!("the payment amount {text:?} is not a number"))
+        })
+        .collect::<Result<_, _>>()?;
+    let capacity: u64 = amounts
+        .iter()
+        .map(|amount| amount.saturating_sub(546))
+        .sum();
+    let uncovered = insuff_shortfall
+        .checked_sub(capacity)
+        .context("the shortfall should exceed the payments' whole capacity")?;
+    let add_state = eval_json(
+        page,
+        "insufficient add-input state",
+        r#"(() => {
+            const title = document.getElementById('tx-suggest-title').textContent;
+            const none = document.getElementById('tx-suggest-none');
+            const teach = document.getElementById('tx-suggest-teach');
+            const add = document.getElementById('tx-suggest-add-input');
+            const last = document.getElementById('tx-suggest-last');
+            const last_lines = last ? Array.from(last.querySelectorAll('p')).map(p => p.textContent) : [];
+            const last_apply = last ? last.querySelector('.suggest-last-apply') : null;
+            const applies = document.querySelectorAll('#tx-suggest-rows .suggest-apply, #tx-suggest-plans .suggest-plan-apply');
+            return JSON.stringify({
+                title,
+                sentence: none.hidden ? null : none.textContent,
+                teach_hidden: teach.hidden,
+                add_gone: add === null,
+                last_lines,
+                last_apply: last_apply ? last_apply.textContent : null,
+                applies: applies.length,
+                review_hidden: document.getElementById('tx-balance-review').hidden,
+            });
+        })()"#,
+    )
+    .await?;
+    #[derive(serde::Deserialize, Debug)]
+    struct AddState {
+        title: String,
+        sentence: Option<String>,
+        teach_hidden: bool,
+        add_gone: bool,
+        last_lines: Vec<String>,
+        last_apply: Option<String>,
+        applies: usize,
+        review_hidden: bool,
+    }
+    let state: AddState = serde_json::from_str(&add_state)?;
+    let want_sentence = format!(
+        "Reducing every eligible payment to its dust limit would still leave a shortfall of {} sats. Add another input to cover the remaining amount and any additional fee.",
+        grouped(uncovered)
+    );
+    // The last output's decision: the remainder is negative (the
+    // first payment alone exceeds the 100-sat input many times
+    // over), and the removal leaves a shortfall, so the
+    // payments-exceed sentence and the add-input text render with
+    // the uncovered figure derived from the door's own seam (the
+    // surviving payment plus the fee over the size without the
+    // last output, against the input).
+    let insuff_fee = strip_fee_sats(page, "insufficient fee").await?;
+    let fee_without_last = insuff_fee - OUT_VBYTES * 3;
+    let last_uncovered =
+        amounts.first().context("the draft has output rows")? + fee_without_last - 100;
+    let want_last = [
+        "The payments alone exceed the inputs: add an input or reduce a payment.".to_string(),
+        format!(
+            "Add another input to cover the remaining {} sats and any additional fee.",
+            grouped(last_uncovered)
+        ),
+    ];
+    if state.title != "Add another input"
+        || state.sentence.as_deref() != Some(want_sentence.as_str())
+        || !state.teach_hidden
+        || !state.add_gone
+        || state.last_lines != want_last
+        || state.last_apply.is_some()
+        || state.applies != 0
+        || state.review_hidden
+    {
+        bail!(
+            "insufficient: the add-input state reads {state:?}, expected the sentence naming {uncovered} uncovered sats, the payments-exceed decision naming {last_uncovered} uncovered sats, NO add-input button in the markup, no apply of any kind, and the review"
+        );
+    }
+    println!(
+        "[ok] suggest insufficient: the panel reads the add-input state naming {uncovered} uncovered sats, the add-input BUTTON is gone (the text suggestion stays), and the last output's decision is the payments-exceed sentence plus the add-input text ({last_uncovered} sats) with no button"
+    );
+    // Restore the input; the draft returns to the over-assigned
+    // state, the panel open with the entries re-rendered.
+    set_row_input(page, "tx-input-rows", 0, 2, "90000").await?;
+    ensure_suggest_open(page, "restored draft over-assigned").await?;
+
+    // The dust boundary: the second output's proposal is
+    // inputs minus the first output minus the fee (a value edit
+    // changes no size), so the first output's amount tunes the
+    // second's proposal onto and then below the fixture address's
+    // minimal non-dust value. The engine's own policy decides: 546
+    // applies, 545 is dust and cannot cover.
+    click_row_remove(page, "tx-output-rows", 1).await?;
+    set_row_input(page, "tx-output-rows", 0, 2, "89900").await?;
+    click_id(page, "tx-add-output").await?;
+    set_row_input(page, "tx-output-rows", 1, 1, ADDRESS).await?;
+    set_row_input(page, "tx-output-rows", 1, 2, "5000").await?;
+    wait_until_js(
+        page,
+        "boundary draft over-assigned",
+        r#"String(document.getElementById('tx-balance-line').textContent.includes("(over-assigned)"))"#,
+        Duration::from_secs(30),
+    )
+    .await?;
+    let fee_two = strip_fee_sats(page, "boundary fee").await?;
+    // The proposal for output 2 is 90,000 minus output 1 minus the
+    // fee: 89,454 - fee puts it exactly at 546.
+    set_row_input(
+        page,
+        "tx-output-rows",
+        0,
+        2,
+        &(89_454 - fee_two).to_string(),
+    )
+    .await?;
+    ensure_suggest_open(page, "dust boundary at the floor applies").await?;
+    wait_until_js(
+        page,
+        "dust boundary at the floor applies",
+        r#"(() => {
+            const rows = document.querySelectorAll('#tx-suggest-rows .suggest-row');
+            if (rows.length !== 2) return "entries " + rows.length;
+            const delta = rows[1].querySelector('.suggest-delta');
+            if (!delta) return "no delta on the second entry";
+            if (!delta.textContent.endsWith("\u{2192} 546 sats")) return "delta " + delta.textContent;
+            if (!rows[1].querySelector('.suggest-apply')) return "no apply at the floor";
+            return "true";
+        })()"#,
+        Duration::from_secs(30),
+    )
+    .await?;
+    // One sat lower: 545 is dust, the entry flips to the neutral
+    // line, and the first entry keeps its Apply.
+    set_row_input(
+        page,
+        "tx-output-rows",
+        0,
+        2,
+        &(89_455 - fee_two).to_string(),
+    )
+    .await?;
+    wait_until_js(
+        page,
+        "dust boundary below the floor refuses",
+        r#"(() => {
+            const rows = document.querySelectorAll('#tx-suggest-rows .suggest-row');
+            if (rows.length !== 2) return "entries " + rows.length;
+            if (rows[1].querySelector('.suggest-apply')) return "apply below the floor";
+            if (rows[1].querySelector('.suggest-cannot') === null) return "no neutral line";
+            if (!rows[0].querySelector('.suggest-apply')) return "the first entry lost its apply";
+            return "true";
+        })()"#,
+        Duration::from_secs(30),
+    )
+    .await?;
+    println!(
+        "[ok] suggest dust boundary: 546 sats applies, 545 is dust and cannot cover -- the engine's exact floor, proven both sides in the panel"
+    );
+
+    // The three-output list: 3 Address outputs read 3 rows, exact
+    // sats, the explicit zero-based protocol labels (Output #0, #1,
+    // #2), every row adjustable (the shortfall is the fee alone: the
+    // payments already exactly exhaust the inputs). The fee is read
+    // from the strip first: a value edit changes no size, so it must
+    // never move through any of the clicks below.
+    set_row_input(page, "tx-input-rows", 0, 2, "100000").await?;
+    set_row_input(page, "tx-output-rows", 0, 2, "80000").await?;
+    set_row_input(page, "tx-output-rows", 1, 2, "15000").await?;
+    click_id(page, "tx-add-output").await?;
+    set_row_input(page, "tx-output-rows", 2, 1, ADDRESS).await?;
+    set_row_input(page, "tx-output-rows", 2, 2, "5000").await?;
+    // The over-assigned premise is back: the toggle reappears over
+    // the strip. The panel itself closed mid-sequence (the empty new
+    // row's draft had no fee figure, the panel's premise), so the
+    // reopen is the ensure below, not an auto-open.
+    wait_until_js(
+        page,
+        "three-output draft over-assigned",
+        r#"String(!document.getElementById('tx-suggest-toggle').hidden)"#,
+        Duration::from_secs(30),
+    )
+    .await?;
+    ensure_suggest_open(page, "three-output fee").await?;
+    let fee_three = strip_fee_sats(page, "three-output fee").await?;
+    let shortfall_three = fee_three;
+    let three_state = eval_json(
+        page,
+        "three rows with exact sats",
+        r#"JSON.stringify(Array.from(document.querySelectorAll('#tx-suggest-rows .suggest-row')).map(row => ({
+            label: row.querySelector('.suggest-label') ? row.querySelector('.suggest-label').textContent : null,
+            delta: row.querySelector('.suggest-delta') ? row.querySelector('.suggest-delta').textContent : null,
+            apply: row.querySelector('.suggest-apply') ? row.querySelector('.suggest-apply').textContent : null,
+        })))"#,
+    )
+    .await?;
+    #[derive(serde::Deserialize, Debug)]
+    struct ThreeEntry {
+        label: Option<String>,
+        delta: Option<String>,
+        apply: Option<String>,
+    }
+    let rows_three: Vec<ThreeEntry> = serde_json::from_str(&three_state)?;
+    let want_three = [
+        (80_000u64, format!("Output #0 - {short}")),
+        (15_000, format!("Output #1 - {short}")),
+        (5_000, format!("Output #2 - {short}")),
+    ];
+    if rows_three.len() != 3 {
+        bail!(
+            "three outputs: {} rows rendered, 3 expected",
+            rows_three.len()
+        );
+    }
+    for (at, ((current, want_label), entry)) in want_three.iter().zip(&rows_three).enumerate() {
+        let want_delta = format!(
+            "{} \u{2192} {} sats",
+            grouped(*current),
+            grouped(current - shortfall_three)
+        );
+        if entry.label.as_deref() != Some(want_label.as_str())
+            || entry.delta.as_deref() != Some(want_delta.as_str())
+            || entry.apply.as_deref() != Some("Adjust")
+        {
+            bail!(
+                "three outputs: row {at} reads {entry:?}, expected {want_label:?} + {want_delta:?} + Adjust"
+            );
+        }
+    }
+    println!(
+        "[ok] suggest three rows: 3 outputs render 3 rows in transaction order, exact sats, the explicit zero-based labels Output #0/#1/#2, one Adjust each"
+    );
+
+    // The middle row's adjust: ONE press on Output #1's Adjust
+    // subtracts the shortfall from THAT output through the ordinary
+    // edit path, and the strip balances with the fee exactly as it
+    // was.
+    eval_json(
+        page,
+        "click the middle row's adjust",
+        r#"(() => { document.querySelectorAll('#tx-suggest-rows .suggest-apply')[1].click(); return "clicked"; })()"#,
+    )
+    .await?;
+    wait_until_js(
+        page,
+        "middle adjust balanced",
+        r#"(() => {
+            const rows = document.querySelectorAll('#tx-output-rows .row-grid');
+            const middle = rows[1].querySelectorAll('input, select')[2].value;
+            if (!document.getElementById('tx-balance-line').textContent.startsWith("Remaining: 0 sats (balanced)")) return "strip " + document.getElementById('tx-balance-line').textContent;
+            const none_line = document.getElementById('tx-suggest-none');
+            if (none_line.hidden || none_line.textContent !== "No output reductions needed.") return "none " + none_line.textContent;
+            return "true";
+        })()"#,
+        Duration::from_secs(30),
+    )
+    .await?;
+    let middle_value: u64 = eval_json(
+        page,
+        "the middle row's landed value",
+        r#"document.querySelectorAll('#tx-output-rows .row-grid')[1].querySelectorAll('input, select')[2].value.replace(/,/g, "")"#,
+    )
+    .await?
+    .parse()
+    .with_context(|| "the middle row's value is not a number")?;
+    if middle_value != 15_000 - shortfall_three {
+        bail!(
+            "middle adjust: the row reads {middle_value}, expected {}",
+            15_000 - shortfall_three
+        );
+    }
+    let fee_after_middle = strip_fee_sats(page, "fee after the middle adjust").await?;
+    if fee_after_middle != fee_three {
+        bail!(
+            "middle adjust: the fee moved {} -> {} sats through a value edit, but a value edit changes no size",
+            fee_three, fee_after_middle
+        );
+    }
+    let path = shoot(page, artifacts_dir, "31e-suggest-middle-adjusted.png").await?;
+    println!(
+        "[ok] suggest middle adjust: ONE press on Output #1's Adjust landed {} sats, the strip reads balanced, the fee stayed {fee_three} sats ({path:?})",
+        grouped(middle_value)
+    );
+
+    // The already-dust row: an output already below its own dust
+    // floor is its OWN honest line (distinct from a merely
+    // cannot-cover row): no delta, no button, the clamp story.
+    set_row_input(page, "tx-input-rows", 0, 2, "90000").await?;
+    set_row_input(page, "tx-output-rows", 0, 2, "80000").await?;
+    set_row_input(page, "tx-output-rows", 1, 2, "9500").await?;
+    set_row_input(page, "tx-output-rows", 2, 2, "500").await?;
+    wait_until_js(
+        page,
+        "already-dust draft over-assigned",
+        r#"String(document.getElementById('tx-balance-line').textContent.includes("(over-assigned)"))"#,
+        Duration::from_secs(30),
+    )
+    .await?;
+    ensure_suggest_open(page, "already-dust panel").await?;
+    let dust_state = eval_json(
+        page,
+        "the already-dust row's honest line",
+        r#"JSON.stringify((() => {
+            const rows = document.querySelectorAll('#tx-suggest-rows .suggest-row');
+            const last = rows[rows.length - 1];
+            return {
+                count: rows.length,
+                label: last.querySelector('.suggest-label') ? last.querySelector('.suggest-label').textContent : null,
+                delta: last.querySelector('.suggest-delta') ? last.querySelector('.suggest-delta').textContent : null,
+                cannot: last.querySelector('.suggest-cannot') ? last.querySelector('.suggest-cannot').textContent : null,
+                apply: last.querySelector('.suggest-apply') ? last.querySelector('.suggest-apply').textContent : null,
+            };
+        })())"#,
+    )
+    .await?;
+    #[derive(serde::Deserialize, Debug)]
+    struct DustEntry {
+        count: usize,
+        label: Option<String>,
+        delta: Option<String>,
+        cannot: Option<String>,
+        apply: Option<String>,
+    }
+    let dust: DustEntry = serde_json::from_str(&dust_state)?;
+    let want_dust_label = format!("Output #2 - {short}");
+    if dust.count != 3
+        || dust.label.as_deref() != Some(want_dust_label.as_str())
+        || dust.delta.is_some()
+        || dust.cannot.as_deref()
+            != Some("Already at or below its dust floor: it cannot give anything.")
+        || dust.apply.is_some()
+    {
+        bail!(
+            "already dust: the last row reads {dust:?}, expected {want_dust_label:?} with no delta, no button, and the already-at-or-below-dust line"
+        );
+    }
+    println!(
+        "[ok] suggest already dust: the 500-sat output reads its own honest line (already at or below its dust floor), no delta, no button"
+    );
+
+    // The stale-click guard: a captured Adjust button whose draft
+    // changed since render recomputes and applies NOTHING -- the rows
+    // keep the edited values and the strip stays over-assigned.
+    eval_json(
+        page,
+        "capture the row's adjust button",
+        r#"(() => { window.__staleAdjust = document.querySelectorAll('#tx-suggest-rows .suggest-apply')[0]; return String(!!window.__staleAdjust); })()"#,
+    )
+    .await?;
+    set_row_input(page, "tx-output-rows", 1, 2, "10000").await?;
+    let stale_fee = strip_fee_sats(page, "stale guard fee").await?;
+    let fresh_proposed = 80_000 - (500 + stale_fee);
+    wait_until_js(
+        page,
+        "fresh row re-rendered",
+        r#"(() => { const delta = document.querySelector('#tx-suggest-rows .suggest-delta'); return delta && delta.textContent.includes("FRESH_PROPOSED") ? "true" : "stale " + (delta ? delta.textContent : "none"); })()"#
+        .replace(
+            "FRESH_PROPOSED",
+            &grouped(fresh_proposed).to_string(),
+        )
+        .as_str(),
+        Duration::from_secs(30),
+    )
+    .await?;
+    eval_json(
+        page,
+        "click the stale adjust button",
+        r#"(() => { window.__staleAdjust.click(); return "clicked"; })()"#,
+    )
+    .await?;
+    wait_until_js(
+        page,
+        "stale adjust refused",
+        r#"(() => {
+            const rows = document.querySelectorAll('#tx-output-rows .row-grid');
+            if (rows[0].querySelectorAll('input, select')[2].value !== "80000") return "row0 " + rows[0].querySelectorAll('input, select')[2].value;
+            if (rows[1].querySelectorAll('input, select')[2].value !== "10000") return "row1 " + rows[1].querySelectorAll('input, select')[2].value;
+            if (!document.getElementById('tx-balance-line').textContent.includes("(over-assigned)")) return "strip " + document.getElementById('tx-balance-line').textContent;
+            return "true";
+        })()"#,
+        Duration::from_secs(30),
+    )
+    .await?;
+    println!(
+        "[ok] suggest adjust stale: the pre-edit Adjust's click recomputed, matched no still-proposed identical proposal, and changed nothing"
+    );
+
+    // Leave the draft the following legs expect: two output rows
+    // (the third Address row this function's three-output leg added
+    // goes away), values back to the two-payment shape. The next
+    // legs open the panel themselves.
+    click_row_remove(page, "tx-output-rows", 2).await?;
+    set_row_input(page, "tx-output-rows", 0, 2, "89800").await?;
+    set_row_input(page, "tx-output-rows", 1, 2, "5000").await?;
+    Ok(())
+}
+
+/// The combined-reduction plans' legs (the no-single-row-covers
+/// case): the draft over-assigns by more than any ONE payment can
+/// give (each alone would fall below its dust floor), so BOTH rows
+/// still render (the list is always one row per output, each with
+/// the honest cannot-give line) and the plan cards render beneath;
+/// one Apply-plan click commits BOTH reductions as one batch and the
+/// strip flips balanced in one step; a stale plan click recomputes
+/// and refuses. Runs after suggest_adjustments_legs on the same draft
+/// shape (1 input 90,000; two Address outputs) and hands the next
+/// legs that shape back: the input at 90,000, two output rows, the
+/// panel collapsed. Screenshot: 31c-suggest-plans.png,
+/// 31d-suggest-plans-applied.png.
+async fn suggest_plan_legs(page: &Page, artifacts_dir: &Path) -> Result<()> {
+    // The floor constant: the fixture address's minimal-non-dust
+    // value (546 sats, P2PKH) -- the engine's own policy, pinned from
+    // both sides by the dust-boundary legs in
+    // suggest_adjustments_legs; the plan cards are derived from it
+    // the same way the door derives them.
+    const FLOOR: u64 = 546;
+    // The fixture output's serialized size (the removal decision's
+    // fee drop), the same figure suggest_adjustments_legs pins.
+    const OUT_VBYTES: u64 = 8 + 1 + 25;
+    // The fixture address, shortened for the row labels (the same
+    // shortening the panel renders).
+    const ADDRESS: &str = "1BgGZ9tcN4rm9KBzDn7KprQz87SZ26SAMH";
+    let short = shortened(ADDRESS);
+    // The plans draft: input 10,000 against payments 50,000 + 40,000.
+    // The shortfall (80,000+fee) exceeds either payment's capacity
+    // (49,454 and 39,454), while both together cover it.
+    set_row_input(page, "tx-input-rows", 0, 2, "10000").await?;
+    set_row_input(page, "tx-output-rows", 0, 2, "50000").await?;
+    set_row_input(page, "tx-output-rows", 1, 2, "40000").await?;
+    ensure_suggest_open(page, "plans draft opened").await?;
+    let shortfall: u64 = eval_json(
+        page,
+        "plans shortfall figure",
+        r#"(() => {
+            const line = document.getElementById('tx-balance-line').textContent;
+            const match = line.match(/^Remaining: -([\d,]+) sats \(over-assigned\)/);
+            return match ? match[1].replace(/,/g, "") : "MISSING " + line;
+        })()"#,
+    )
+    .await?
+    .parse()
+    .with_context(|| "the strip's over-assigned figure is not a number")?;
+    let fee = strip_fee_sats(page, "plans fee").await?;
+    // The two plans, each covering the FULL shortfall: one payment
+    // goes to its floor, the other gives what remains. After any
+    // plan, the surviving outputs total the input minus the fee, so
+    // the non-floor payment lands at input - fee - floor.
+    let after_other = 10_000 - fee - FLOOR;
+    let cut_first_full = 50_000 - FLOOR;
+    let cut_second_full = 40_000 - FLOOR;
+    let cut_second_partial = shortfall - cut_first_full;
+    let cut_first_partial = shortfall - cut_second_full;
+    let read_cards = r#"JSON.stringify(Array.from(document.querySelectorAll('#tx-suggest-plans .suggest-plan')).map(card => ({
+        title: card.querySelector('.suggest-plan-title') ? card.querySelector('.suggest-plan-title').textContent : null,
+        steps: Array.from(card.querySelectorAll('.suggest-step')).map(line => ({
+            label: line.querySelector('.suggest-step-label') ? line.querySelector('.suggest-step-label').textContent : null,
+            delta: line.querySelector('.suggest-delta') ? line.querySelector('.suggest-delta').textContent : null,
+            cut: line.querySelector('.suggest-step-cut') ? line.querySelector('.suggest-step-cut').textContent : null,
+        })),
+        total: card.querySelector('.suggest-plan-total') ? card.querySelector('.suggest-plan-total').textContent : null,
+        apply: card.querySelector('.suggest-plan-apply') ? card.querySelector('.suggest-plan-apply').textContent : null,
+        badge: card.querySelector('.sev-badge') ? card.querySelector('.sev-badge').textContent : null,
+    })))"#;
+    #[derive(serde::Deserialize, Debug)]
+    struct PlanStep {
+        label: String,
+        delta: String,
+        cut: String,
+    }
+    #[derive(serde::Deserialize, Debug)]
+    struct PlanCard {
+        title: String,
+        steps: Vec<PlanStep>,
+        total: String,
+        apply: Option<String>,
+        badge: Option<String>,
+    }
+    let state = eval_json(
+        page,
+        "plans panel opened",
+        r#"JSON.stringify({
+            title: document.getElementById('tx-suggest-title').textContent,
+            teach: document.getElementById('tx-suggest-teach').textContent,
+            single_rows: document.querySelectorAll('#tx-suggest-rows .suggest-row').length,
+            none_hidden: document.getElementById('tx-suggest-none').hidden,
+            add_gone: document.getElementById('tx-suggest-add-input') === null,
+            last_lines: Array.from(document.querySelectorAll('#tx-suggest-last p')).map(p => p.textContent),
+            last_apply: (document.querySelector('#tx-suggest-last .suggest-last-apply') || {}).textContent || null,
+        })"#,
+    )
+    .await?;
+    #[derive(serde::Deserialize, Debug)]
+    struct PanelState {
+        title: String,
+        teach: String,
+        single_rows: usize,
+        none_hidden: bool,
+        add_gone: bool,
+        last_lines: Vec<String>,
+        last_apply: Option<String>,
+    }
+    let panel: PanelState = serde_json::from_str(&state)?;
+    // The last output's decision in the plans state: the remainder
+    // is negative (the first payment plus the fee exceed the
+    // 10,000 input) and the removal leaves a shortfall, so the
+    // payments-exceed sentence and the add-input text render with
+    // the uncovered figure from the door's own seam (the surviving
+    // payment plus the fee over the size without the last output,
+    // against the input).
+    let plans_fee = strip_fee_sats(page, "plans fee").await?;
+    let fee_without_last = plans_fee - OUT_VBYTES * 3;
+    let plans_last_uncovered = 50_000 + fee_without_last - 10_000;
+    let want_last_lines = [
+        "The payments alone exceed the inputs: add an input or reduce a payment.".to_string(),
+        format!(
+            "Add another input to cover the remaining {} sats and any additional fee.",
+            grouped(plans_last_uncovered)
+        ),
+    ];
+    // The plans state's rows: both Address outputs still render their
+    // own row (the list is ALWAYS one row per output); neither can
+    // give the full shortfall, so both read the honest cannot-give
+    // line naming the most it can give, no button.
+    let rows_in_plans = eval_json(
+        page,
+        "the plans state's rows",
+        r#"JSON.stringify(Array.from(document.querySelectorAll('#tx-suggest-rows .suggest-row')).map(row => ({
+            label: row.querySelector('.suggest-label') ? row.querySelector('.suggest-label').textContent : null,
+            delta: row.querySelector('.suggest-delta') ? row.querySelector('.suggest-delta').textContent : null,
+            cannot: row.querySelector('.suggest-cannot') ? row.querySelector('.suggest-cannot').textContent : null,
+            apply: row.querySelector('.suggest-apply') ? row.querySelector('.suggest-apply').textContent : null,
+        })))"#,
+    )
+    .await?;
+    #[derive(serde::Deserialize, Debug)]
+    struct PlansStateRow {
+        label: Option<String>,
+        delta: Option<String>,
+        cannot: Option<String>,
+        apply: Option<String>,
+    }
+    let state_rows: Vec<PlansStateRow> = serde_json::from_str(&rows_in_plans)?;
+    let want_state_rows = [
+        (50_000u64, format!("Output #0 - {short}")),
+        (40_000, format!("Output #1 - {short}")),
+    ];
+    if state_rows.len() != 2 {
+        bail!("plans: {} rows rendered, the two Address outputs expected", state_rows.len());
+    }
+    for (at, ((current, want_label), row)) in want_state_rows.iter().zip(&state_rows).enumerate() {
+        let want_cannot = format!(
+            "Cannot give the full shortfall while staying above dust (it can give at most {} sats).",
+            grouped(current - FLOOR)
+        );
+        if row.label.as_deref() != Some(want_label.as_str())
+            || row.delta.is_some()
+            || row.cannot.as_deref() != Some(want_cannot.as_str())
+            || row.apply.is_some()
+        {
+            bail!(
+                "plans: row {at} reads {row:?}, expected {want_label:?} with no delta, no button, and the cannot-give line naming {} sats",
+                grouped(current - FLOOR)
+            );
+        }
+    }
+    if panel.title != "Subtract the shortfall from one payment"
+        || panel.teach
+            != "Press Adjust on one payment: it gives the whole shortfall and the draft balances. Nothing changes until you press."
+        || panel.single_rows != 2
+        || !panel.none_hidden
+        || !panel.add_gone
+        || panel.last_lines != want_last_lines
+        || panel.last_apply.is_some()
+    {
+        bail!(
+            "plans: the expanded panel reads {panel:?}, expected the rows list above the combined plans, with the payments-exceed decision and no button"
+        );
+    }
+    let cards_raw = eval_json(page, "plan cards", read_cards).await?;
+    let cards: Vec<PlanCard> = serde_json::from_str(&cards_raw)?;
+    if cards.len() != 2 {
+        bail!(
+            "plans: {} cards, the two starting-payment alternatives expected",
+            cards.len()
+        );
+    }
+    // The rank: the plan whose largest single cut is smaller first.
+    // Starting at the SECOND payment gives it the full 39,454 cut
+    // while the first tops up; starting at the first gives it the
+    // full 49,454 cut.
+    let want = [
+        vec![
+            ("Output #0", 50_000, after_other, cut_first_partial),
+            ("Output #1", 40_000, FLOOR, cut_second_full),
+        ],
+        vec![
+            ("Output #0", 50_000, FLOOR, cut_first_full),
+            ("Output #1", 40_000, after_other, cut_second_partial),
+        ],
+    ];
+    for (at, card) in cards.iter().enumerate() {
+        if card.title != "Reduce 2 payments"
+            || card.apply != Some("Apply plan".to_string())
+            || card.badge.is_some()
+            || card.total != format!("Total reduction: {} sats", grouped(shortfall))
+            || card.steps.len() != 2
+        {
+            bail!(
+                "plans: card {at} reads {card:?}, expected two steps, one Apply plan, no badge, the shortfall total"
+            );
+        }
+        for (step_at, (want_label, want_before, want_after, want_cut)) in
+            want[at].iter().enumerate()
+        {
+            let step = &card.steps[step_at];
+            let want_delta = format!(
+                "{} \u{2192} {} sats",
+                grouped(*want_before),
+                grouped(*want_after)
+            );
+            let want_cut = format!("-{} sats", grouped(*want_cut));
+            if step.label != *want_label || step.delta != want_delta || step.cut != want_cut {
+                bail!(
+                    "plans: card {at} step {step_at} reads {step:?}, expected {want_label} {want_delta} {want_cut}"
+                );
+            }
+        }
+    }
+    let path = shoot(page, artifacts_dir, "31c-suggest-plans.png").await?;
+    println!(
+        "[ok] suggest plans: with no single row able to cover the {shortfall}-sat shortfall both rows read the honest cannot-give line and the combined plans render beneath in tx order, ranked by the smallest maximum cut, one equal-weight Apply plan each ({path:?})"
+    );
+
+    // The atomic apply: ONE click lands BOTH reductions through the
+    // ordinary row-edit path as one batch, and the strip flips
+    // balanced in one step.
+    eval_json(
+        page,
+        "click apply plan",
+        r#"(() => { document.querySelectorAll('#tx-suggest-plans .suggest-plan-apply')[0].click(); return "clicked"; })()"#,
+    )
+    .await?;
+    wait_until_js(
+        page,
+        "plan apply balanced",
+        r#"(() => {
+            const rows = document.querySelectorAll('#tx-output-rows .row-grid');
+            const first = rows[0].querySelectorAll('input, select')[2].value;
+            const second = rows[1].querySelectorAll('input, select')[2].value;
+            if (first !== "AFTER_OTHER") return "row0 " + first;
+            if (second !== "FLOOR") return "row1 " + second;
+            if (!document.getElementById('tx-balance-line').textContent.startsWith("Remaining: 0 sats (balanced)")) return "strip " + document.getElementById('tx-balance-line').textContent;
+                if (document.getElementById('tx-suggest-toggle').hidden) return "toggle hidden";
+                    if (document.getElementById('tx-suggest-panel').hidden) return "panel closed";
+                    const none_line = document.getElementById('tx-suggest-none');
+                    if (none_line.hidden || none_line.textContent !== "No output reductions needed.") return "none " + none_line.textContent;
+                    if (document.querySelector('#tx-suggest-rows .suggest-row')) return "reduction rows remain";
+                    if (document.querySelector('#tx-suggest-plans .suggest-plan')) return "plan cards remain";
+                    if (document.querySelector('#tx-suggest-last .suggest-last-apply')) return "last card remains";
+                    const checks = Array.from(document.querySelectorAll('#tx-checks .check-icon')).map(i => i.getAttribute('aria-label')).join('|');
+                    if (checks !== "Passed|Passed|Passed") return "checks " + checks;
+            return "true";
+        })()"#
+        .replace("AFTER_OTHER", &after_other.to_string())
+        .replace("FLOOR", &FLOOR.to_string())
+        .as_str(),
+        Duration::from_secs(30),
+    )
+    .await?;
+    let path = shoot(page, artifacts_dir, "31d-suggest-plans-applied.png").await?;
+    println!(
+        "[ok] suggest plan apply: one click reduced BOTH payments ({after_other} + {FLOOR} sats) as one batch and the strip reads balanced ({path:?})"
+    );
+
+    // The stale-plan guard: a captured Apply-plan button whose draft
+    // changed since render recomputes and refuses -- the rows keep
+    // the user's edited values and the strip stays over-assigned.
+    // The plans draft is rebuilt first (both payments away from their
+    // floors), so the panel renders plan cards to capture from.
+    set_row_input(page, "tx-output-rows", 0, 2, "50000").await?;
+    set_row_input(page, "tx-output-rows", 1, 2, "40000").await?;
+    ensure_suggest_open(page, "capture the plan button").await?;
+    eval_json(
+        page,
+        "capture the plan button",
+        r#"(() => { window.__staleApply = document.querySelectorAll('#tx-suggest-plans .suggest-plan-apply')[0]; return String(!!window.__staleApply); })()"#,
+    )
+    .await?;
+    set_row_input(page, "tx-output-rows", 1, 2, "40500").await?;
+    eval_json(
+        page,
+        "click the stale plan button",
+        r#"(() => { window.__staleApply.click(); return "clicked"; })()"#,
+    )
+    .await?;
+    wait_until_js(
+        page,
+        "stale plan refused",
+        r#"(() => {
+            const rows = document.querySelectorAll('#tx-output-rows .row-grid');
+            if (rows[0].querySelectorAll('input, select')[2].value !== "50000") return "row0 " + rows[0].querySelectorAll('input, select')[2].value;
+            if (rows[1].querySelectorAll('input, select')[2].value !== "40500") return "row1 " + rows[1].querySelectorAll('input, select')[2].value;
+            if (!document.getElementById('tx-balance-line').textContent.includes("(over-assigned)")) return "strip " + document.getElementById('tx-balance-line').textContent;
+            return "true";
+        })()"#,
+        Duration::from_secs(30),
+    )
+    .await?;
+    println!(
+        "[ok] suggest stale plan: a click on the pre-edit card recomputed, matched no current plan, and changed nothing"
+    );
+
+    // Hand the next legs their draft back: input 90,000, two rows
+    // (89,800 + 5,000), the panel closed.
+    set_row_input(page, "tx-input-rows", 0, 2, "90000").await?;
+    set_row_input(page, "tx-output-rows", 0, 2, "89800").await?;
+    set_row_input(page, "tx-output-rows", 1, 2, "5000").await?;
+    ensure_suggest_closed(page, "plans legs handed back").await?;
+    Ok(())
+}
+
+/// The fee-rate selector's legs (the suggestions panel's top block):
+/// the policy rate 3 preselected with the accent and the figures
+/// reading the policy fee; choosing 10 replaces the door's fee basis
+/// (the fee, the shortfall, and the plan cards' exact sats all move);
+/// Custom reveals the one inline field, a parsed custom rate drives
+/// the cards, a DECIMAL custom rate (0.1, 2.35, 2.5) fees its exact
+/// ceil on the 97 vB fixture with the strip and the panel agreeing,
+/// and a refused entry keeps the last figures; and a rate low enough
+/// makes the shortfall disappear into the info line.
+/// Restores the handed-over draft before returning.
+/// Screenshot: 31e-suggest-rate-selector.png, 31f-suggest-rate-10.png,
+/// 31g-suggest-rate-custom.png, 31h-suggest-rate-balanced.png,
+/// 31j-suggest-rate-decimal.png.
+async fn suggest_rate_legs(page: &Page, artifacts_dir: &Path) -> Result<()> {
+    const ADDRESS: &str = "1BgGZ9tcN4rm9KBzDn7KprQz87SZ26SAMH";
+    // The secp256k1 generator point: a 1-of-1 multisig output over it
+    // sizes the decimal leg's draft to exactly 97 vbytes.
+    const GENERATOR_PUBKEY: &str =
+        "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798";
+    const TEACH: &str = "Changing the fee rate changes how much you need to reduce.";
+    const NOTE: &str = "The fee estimate uses your selected rate and estimated transaction size. The actual fee is the difference between final inputs and outputs. The final signed size determines the effective fee rate.";
+    const RATE_BOUNDS: &str = "A whole number or up to three decimals, 0.001 to 1,000 sats/vByte.";
+    // The draft handed over: input 90,000, outputs 89,800 + 5,000
+    // (vsize 119, the policy fee 357, the shortfall 5,157).
+    const FEE_AT_3: u64 = 3 * 119;
+    const SHORTFALL_AT_3: u64 = 94_800 + FEE_AT_3 - 90_000;
+
+    // Leg 1: the selector renders with the policy rate 3 preselected
+    // (the accent chip), the figures reading the policy basis, the
+    // teaching line and the honesty note beside it.
+    ensure_suggest_open(page, "rate selector opened").await?;
+    let selector = eval_json(
+        page,
+        "rate selector opened",
+        r#"JSON.stringify({
+    pressed1: document.querySelector('#tx-suggest-rate .rate-preset[data-rate=\"1\"]').getAttribute('aria-pressed'),
+    pressed3: document.querySelector('#tx-suggest-rate .rate-preset[data-rate=\"3\"]').getAttribute('aria-pressed'),
+    pressed5: document.querySelector('#tx-suggest-rate .rate-preset[data-rate=\"5\"]').getAttribute('aria-pressed'),
+    pressed10: document.querySelector('#tx-suggest-rate .rate-preset[data-rate=\"10\"]').getAttribute('aria-pressed'),
+    custom: document.getElementById('tx-suggest-rate-custom').getAttribute('aria-pressed'),
+    input_hidden: document.getElementById('tx-suggest-rate-input').hidden,
+    figures: document.getElementById('tx-suggest-rate-figures').textContent,
+    facts: document.getElementById('tx-suggest-facts').textContent,
+    teach: document.getElementById('tx-suggest-rate-teach').textContent,
+    note: document.getElementById('tx-suggest-rate-note').textContent,
+})"#,
+    )
+    .await?;
+    #[derive(serde::Deserialize, Debug)]
+    struct SelectorState {
+        pressed1: String,
+        pressed3: String,
+        pressed5: String,
+        pressed10: String,
+        custom: String,
+        input_hidden: bool,
+        figures: String,
+        facts: String,
+        teach: String,
+        note: String,
+    }
+    let selector: SelectorState = serde_json::from_str(&selector)?;
+    if selector.pressed3 != "true"
+        || selector.pressed1 != "false"
+        || selector.pressed5 != "false"
+        || selector.pressed10 != "false"
+        || selector.custom != "false"
+        || !selector.input_hidden
+    {
+        bail!("rate selector: the policy rate 3 is not the preselected chip: {selector:?}");
+    }
+    let want_figures = format!(
+        "Estimated fee: {} sats - Estimated size: 119 vB",
+        grouped(FEE_AT_3)
+    );
+    if selector.figures != want_figures {
+        bail!(
+            "rate selector: figures {:?}, expected {want_figures:?}",
+            selector.figures
+        );
+    }
+    if !selector.facts.contains(&format!(
+        "The shortfall is {} sats",
+        grouped(SHORTFALL_AT_3)
+    )) {
+        bail!(
+            "rate selector: facts {:?} lack the policy shortfall",
+            selector.facts
+        );
+    }
+    if selector.teach != TEACH || selector.note != NOTE {
+        bail!(
+            "rate selector: teach {:?} note {:?}, expected the pinned one-line teach and the honesty note",
+            selector.teach,
+            selector.note
+        );
+    }
+    let path = shoot(page, artifacts_dir, "31e-suggest-rate-selector.png").await?;
+    println!(
+        "[ok] suggest rate selector: the policy rate 3 renders preselected with the accent, the figures read {want_figures:?}, the teaching line and the honesty note sit beside it ({path:?})"
+    );
+
+    // Leg 2: the plans draft, choosing 10. The panel stays open and
+    // the selection survives the row edits (still 3: the facts name
+    // the policy shortfall), then the rate-10 chip replaces the
+    // door's fee basis: the fee, the shortfall, and the plan cards'
+    // exact sats all move.
+    set_row_input(page, "tx-input-rows", 0, 2, "10000").await?;
+    set_row_input(page, "tx-output-rows", 0, 2, "50000").await?;
+    set_row_input(page, "tx-output-rows", 1, 2, "40000").await?;
+    let facts = eval_json(
+        page,
+        "plans facts still at the policy rate",
+        "document.getElementById('tx-suggest-facts').textContent",
+    )
+    .await?;
+    if !facts.contains(&format!("The shortfall is {} sats", grouped(80_357))) {
+        bail!(
+            "rate selector: the facts read {facts:?}, expected the policy shortfall 80,357 after the rebuild"
+        );
+    }
+    eval_json(
+        page,
+        "choose the rate-10 chip",
+        r#"(() => { document.querySelector('#tx-suggest-rate .rate-preset[data-rate="10"]').click(); return "clicked"; })()"#,
+    )
+    .await?;
+    let at_ten = eval_json(
+        page,
+        "rate 10 figures and cards",
+        r#"JSON.stringify({
+            pressed3: document.querySelector('#tx-suggest-rate .rate-preset[data-rate="3"]').getAttribute('aria-pressed'),
+            pressed10: document.querySelector('#tx-suggest-rate .rate-preset[data-rate="10"]').getAttribute('aria-pressed'),
+            figures: document.getElementById('tx-suggest-rate-figures').textContent,
+            facts: document.getElementById('tx-suggest-facts').textContent,
+            cards: Array.from(document.querySelectorAll('#tx-suggest-plans .suggest-plan')).map(card => ({
+                steps: Array.from(card.querySelectorAll('.suggest-step')).map(line => ({
+                    label: line.querySelector('.suggest-step-label').textContent,
+                    delta: line.querySelector('.suggest-delta').textContent,
+                    cut: line.querySelector('.suggest-step-cut').textContent,
+                })),
+                total: card.querySelector('.suggest-plan-total').textContent,
+            })),
+        })"#,
+    )
+    .await?;
+    #[derive(serde::Deserialize, Debug)]
+    struct Rate10Step {
+        label: String,
+        delta: String,
+        cut: String,
+    }
+    #[derive(serde::Deserialize, Debug)]
+    struct Rate10Card {
+        steps: Vec<Rate10Step>,
+        total: String,
+    }
+    #[derive(serde::Deserialize, Debug)]
+    struct Rate10State {
+        pressed3: String,
+        pressed10: String,
+        figures: String,
+        facts: String,
+        cards: Vec<Rate10Card>,
+    }
+    let at_ten: Rate10State = serde_json::from_str(&at_ten)?;
+    if at_ten.pressed10 != "true" || at_ten.pressed3 != "false" {
+        bail!("rate 10: the accent did not move off the policy chip: {at_ten:?}");
+    }
+    if at_ten.figures
+        != format!(
+            "Estimated fee: {} sats - Estimated size: 119 vB",
+            grouped(1_190)
+        )
+    {
+        bail!(
+            "rate 10: figures {:?}, expected the 1,190-sat fee",
+            at_ten.figures
+        );
+    }
+    if !at_ten
+        .facts
+        .contains(&format!("The shortfall is {} sats", grouped(81_190)))
+    {
+        bail!(
+            "rate 10: facts {:?} lack the 81,190-sat shortfall",
+            at_ten.facts
+        );
+    }
+    // The regenerated cards' exact sats: the shortfall moved to
+    // 81,190, so the non-floor payment of either plan lands at
+    // 10,000 - 1,190 - 546 = 8,264, and the cuts follow.
+    let want_cards = [
+        vec![
+            ("Output #0", grouped(50_000), grouped(8_264), grouped(41_736)),
+            ("Output #1", grouped(40_000), grouped(546), grouped(39_454)),
+        ],
+        vec![
+            ("Output #0", grouped(50_000), grouped(546), grouped(49_454)),
+            ("Output #1", grouped(40_000), grouped(8_264), grouped(31_736)),
+        ],
+    ];
+    for (at, (card, want)) in at_ten.cards.iter().zip(want_cards.iter()).enumerate() {
+        if card.steps.len() != want.len() {
+            bail!(
+                "rate 10: card {at} has {} steps, expected {}",
+                card.steps.len(),
+                want.len()
+            );
+        }
+        for (step, (label, current, proposed, cut)) in card.steps.iter().zip(want.iter()) {
+            let want_delta = format!("{current} \u{2192} {proposed} sats");
+            if step.label != *label
+                || step.delta != want_delta
+                || step.cut != format!("-{cut} sats")
+            {
+                bail!(
+                    "rate 10: card {at} step reads {:?} {:?} {:?}, expected {label:?} {want_delta:?} -{cut} sats",
+                    step.label,
+                    step.delta,
+                    step.cut
+                );
+            }
+        }
+        if card.total != format!("Total reduction: {} sats", grouped(81_190)) {
+            bail!(
+                "rate 10: card {at} total {:?}, expected the 81,190-sat reduction",
+                card.total
+            );
+        }
+    }
+    let path = shoot(page, artifacts_dir, "31f-suggest-rate-10.png").await?;
+    println!(
+        "[ok] suggest rate 10: the chip replaced the fee basis (fee 1,190, shortfall 81,190) and the plan cards regenerated with the moved exact sats ({path:?})"
+    );
+
+    // Leg 3: Custom reveals the stepper (the two 44px step buttons
+    // flanking the field); the field opens on the held rate's
+    // canonical figure; a refused entry names the bounds and keeps
+    // the last figures; a valid custom rate drives the cards.
+    click_id(page, "tx-suggest-rate-custom").await?;
+    let custom_open = eval_json(
+        page,
+        "custom mode opened",
+        r#"JSON.stringify({
+            custom: document.getElementById('tx-suggest-rate-custom').getAttribute('aria-pressed'),
+            pressed10: document.querySelector('#tx-suggest-rate .rate-preset[data-rate="10"]').getAttribute('aria-pressed'),
+            input_hidden: document.getElementById('tx-suggest-rate-input').hidden,
+            input_value: document.getElementById('tx-suggest-rate-input').value,
+            refusal: document.getElementById('tx-suggest-rate-refusal').textContent,
+            figures: document.getElementById('tx-suggest-rate-figures').textContent,
+        })"#,
+    )
+    .await?;
+    #[derive(serde::Deserialize, Debug)]
+    struct CustomOpen {
+        custom: String,
+        pressed10: String,
+        input_hidden: bool,
+        input_value: String,
+        refusal: String,
+        figures: String,
+    }
+    let open: CustomOpen = serde_json::from_str(&custom_open)?;
+    if open.custom != "true" || open.pressed10 != "false" || open.input_hidden {
+        bail!("custom mode: the field did not open with the Custom chip accented: {open:?}");
+    }
+    // The field opens on the held rate's canonical figure (the
+    // figure that is driving the panel), so the refusal stays clear.
+    if open.input_value != "10"
+        || !open.refusal.is_empty()
+        || !open.figures.contains(&grouped(1_190))
+    {
+        bail!(
+            "custom mode: field {:?} refusal {:?} figures {:?}, expected the held rate-10 figure and the rate-10 figures kept",
+            open.input_value,
+            open.refusal,
+            open.figures
+        );
+    }
+    for refused in ["0.0001", "1001", "abc"] {
+        set_value(page, "tx-suggest-rate-input", refused).await?;
+        let refusal = eval_json(
+            page,
+            "custom rate refused",
+            r#"JSON.stringify({
+                refusal: document.getElementById('tx-suggest-rate-refusal').textContent,
+                figures: document.getElementById('tx-suggest-rate-figures').textContent,
+                facts: document.getElementById('tx-suggest-facts').textContent,
+            })"#,
+        )
+        .await?;
+        #[derive(serde::Deserialize)]
+        struct Refused {
+            refusal: String,
+            figures: String,
+            facts: String,
+        }
+        let refused_state: Refused = serde_json::from_str(&refusal)?;
+        if refused_state.refusal != RATE_BOUNDS {
+            bail!(
+                "custom rate {refused:?}: refusal {:?}, expected the bounds sentence",
+                refused_state.refusal
+            );
+        }
+        if !refused_state.figures.contains(&grouped(1_190))
+            || !refused_state
+                .facts
+                .contains(&format!("The shortfall is {} sats", grouped(81_190)))
+        {
+            bail!(
+                "custom rate {refused:?}: the figures moved to {:?} / {:?}; a refused rate must keep the last rate driving",
+                refused_state.figures,
+                refused_state.facts
+            );
+        }
+    }
+    set_value(page, "tx-suggest-rate-input", "2.5").await?;
+    let at_two_and_a_half = eval_json(
+        page,
+        "custom decimal rate 2.5 figures",
+        r#"JSON.stringify({
+            refusal: document.getElementById('tx-suggest-rate-refusal').textContent,
+            figures: document.getElementById('tx-suggest-rate-figures').textContent,
+            facts: document.getElementById('tx-suggest-facts').textContent,
+        })"#,
+    )
+    .await?;
+    #[derive(serde::Deserialize, Debug)]
+    struct TwoAndAHalfState {
+        refusal: String,
+        figures: String,
+        facts: String,
+    }
+    let at_two_and_a_half: TwoAndAHalfState = serde_json::from_str(&at_two_and_a_half)?;
+    if !at_two_and_a_half.refusal.is_empty() {
+        bail!(
+            "custom rate 2.5: the refusal {:?} did not clear; a decimal rate is valid now",
+            at_two_and_a_half.refusal
+        );
+    }
+    // The fee's ceil: 2.5 x 119 = 297.5 rounds UP to 298.
+    if at_two_and_a_half.figures
+        != format!(
+            "Estimated fee: {} sats - Estimated size: 119 vB",
+            grouped(298)
+        )
+    {
+        bail!(
+            "custom rate 2.5: figures {:?}, expected the 298-sat ceil fee",
+            at_two_and_a_half.figures
+        );
+    }
+    if !at_two_and_a_half
+        .facts
+        .contains(&format!("The shortfall is {} sats", grouped(80_298)))
+        || !at_two_and_a_half
+            .facts
+            .contains("at your selected 2.5 sats/vByte rate")
+    {
+        bail!(
+            "custom rate 2.5: facts {:?} lack the 80,298-sat shortfall at the canonical rate",
+            at_two_and_a_half.facts
+        );
+    }
+    set_value(page, "tx-suggest-rate-input", "7").await?;
+    let at_seven = eval_json(
+        page,
+        "custom rate 7 cards",
+        r#"JSON.stringify({
+            refusal: document.getElementById('tx-suggest-rate-refusal').textContent,
+            figures: document.getElementById('tx-suggest-rate-figures').textContent,
+            facts: document.getElementById('tx-suggest-facts').textContent,
+            cards: Array.from(document.querySelectorAll('#tx-suggest-plans .suggest-plan')).map(card => ({
+                steps: Array.from(card.querySelectorAll('.suggest-step')).map(line => ({
+                    delta: line.querySelector('.suggest-delta').textContent,
+                    cut: line.querySelector('.suggest-step-cut').textContent,
+                })),
+            })),
+        })"#,
+    )
+    .await?;
+    #[derive(serde::Deserialize, Debug)]
+    struct SevenStep {
+        delta: String,
+        cut: String,
+    }
+    #[derive(serde::Deserialize, Debug)]
+    struct SevenCard {
+        steps: Vec<SevenStep>,
+    }
+    #[derive(serde::Deserialize, Debug)]
+    struct SevenState {
+        refusal: String,
+        figures: String,
+        facts: String,
+        cards: Vec<SevenCard>,
+    }
+    let at_seven: SevenState = serde_json::from_str(&at_seven)?;
+    if !at_seven.refusal.is_empty() {
+        bail!(
+            "custom rate 7: the refusal {:?} did not clear",
+            at_seven.refusal
+        );
+    }
+    if at_seven.figures
+        != format!(
+            "Estimated fee: {} sats - Estimated size: 119 vB",
+            grouped(833)
+        )
+    {
+        bail!(
+            "custom rate 7: figures {:?}, expected the 833-sat fee",
+            at_seven.figures
+        );
+    }
+    if !at_seven
+        .facts
+        .contains(&format!("The shortfall is {} sats", grouped(80_833)))
+    {
+        bail!(
+            "custom rate 7: facts {:?} lack the 80,833-sat shortfall",
+            at_seven.facts
+        );
+    }
+    let want_seven = [
+        vec![
+            (grouped(50_000), grouped(8_621), grouped(41_379)),
+            (grouped(40_000), grouped(546), grouped(39_454)),
+        ],
+        vec![
+            (grouped(50_000), grouped(546), grouped(49_454)),
+            (grouped(40_000), grouped(8_621), grouped(31_379)),
+        ],
+    ];
+    for (at, (card, want)) in at_seven.cards.iter().zip(want_seven.iter()).enumerate() {
+        for (step, (current, proposed, cut)) in card.steps.iter().zip(want.iter()) {
+            let want_delta = format!("{current} \u{2192} {proposed} sats");
+            if step.delta != want_delta || step.cut != format!("-{cut} sats") {
+                bail!(
+                    "custom rate 7: card {at} step reads {:?} {:?}, expected {want_delta:?} -{cut} sats",
+                    step.delta,
+                    step.cut
+                );
+            }
+        }
+    }
+    let path = shoot(page, artifacts_dir, "31g-suggest-rate-custom.png").await?;
+    println!(
+        "[ok] suggest custom rate: the field opens, refused entries (0.0001, 1001, abc) name the bounds and keep the rate-10 figures, the valid decimal 2.5 drives the 298-sat ceil, and 7 drives fee 833 with the regenerated cards ({path:?})"
+    );
+
+    // Leg 4: the disappearance boundary at rate 1 on a small draft
+    // (one input of 100 sats, no outputs: vsize 51, the policy fee
+    // 153 over-assigned it by 53). Rate 1's fee 51 no longer exceeds
+    // the gap: the shortfall disappears into the info line; rate 3
+    // brings the add-input state back.
+    set_row_input(page, "tx-input-rows", 0, 2, "100").await?;
+    click_row_remove(page, "tx-output-rows", 0).await?;
+    click_row_remove(page, "tx-output-rows", 0).await?;
+    eval_json(
+        page,
+        "choose the rate-1 chip",
+        r#"(() => { document.querySelector('#tx-suggest-rate .rate-preset[data-rate="1"]').click(); return "clicked"; })()"#,
+    )
+    .await?;
+    let boundary = eval_json(
+        page,
+        "shortfall disappeared",
+        r#"JSON.stringify({
+            figures: document.getElementById('tx-suggest-rate-figures').textContent,
+            none_hidden: document.getElementById('tx-suggest-none').hidden,
+            none_text: document.getElementById('tx-suggest-none').textContent,
+            none_class: document.getElementById('tx-suggest-none').className,
+            title_hidden: document.getElementById('tx-suggest-title').hidden,
+            last_empty: document.getElementById('tx-suggest-last').textContent === '',
+            rows: document.querySelectorAll('#tx-suggest-rows .suggest-row').length,
+            plans: document.querySelectorAll('#tx-suggest-plans .suggest-plan').length,
+        })"#,
+    )
+    .await?;
+    #[derive(serde::Deserialize, Debug)]
+    struct BoundaryState {
+        figures: String,
+        none_hidden: bool,
+        none_text: String,
+        none_class: String,
+        title_hidden: bool,
+        last_empty: bool,
+        rows: usize,
+        plans: usize,
+    }
+    let boundary: BoundaryState = serde_json::from_str(&boundary)?;
+    if boundary.figures != "Estimated fee: 51 sats - Estimated size: 51 vB" {
+        bail!(
+            "boundary: figures {:?}, expected the 51-sat fee at rate 1",
+            boundary.figures
+        );
+    }
+    if boundary.none_hidden
+        || boundary.none_text != "No output reductions needed."
+        || !boundary.none_class.contains("sev-info")
+        || !boundary.title_hidden
+        || !boundary.last_empty
+        || boundary.rows != 0
+        || boundary.plans != 0
+    {
+        bail!("boundary: the disappeared shortfall did not render the info line: {boundary:?}");
+    }
+    let path = shoot(page, artifacts_dir, "31h-suggest-rate-balanced.png").await?;
+    println!(
+        "[ok] suggest rate boundary: at rate 1 the shortfall disappears into the quiet info line ({path:?})"
+    );
+    eval_json(
+        page,
+        "choose the rate-3 chip back",
+        r#"(() => { document.querySelector('#tx-suggest-rate .rate-preset[data-rate="3"]').click(); return "clicked"; })()"#,
+    )
+    .await?;
+    let back = eval_json(
+        page,
+        "add-input state returns",
+        r#"JSON.stringify({
+            title: document.getElementById('tx-suggest-title').textContent,
+            none_hidden: document.getElementById('tx-suggest-none').hidden,
+            none_text: document.getElementById('tx-suggest-none').textContent,
+            last_line: document.getElementById('tx-suggest-last').textContent,
+            last_apply: (document.querySelector('#tx-suggest-last .suggest-last-apply') || {}).textContent || null,
+            add_gone: document.getElementById('tx-suggest-add-input') === null,
+        })"#,
+    )
+    .await?;
+    #[derive(serde::Deserialize, Debug)]
+    struct BackState {
+        title: String,
+        none_hidden: bool,
+        none_text: String,
+        last_line: String,
+        last_apply: Option<String>,
+        add_gone: bool,
+    }
+    let back: BackState = serde_json::from_str(&back)?;
+    // No Address payment exists (the rows were removed), so the
+    // last output's decision is the no-eligible sentence, no button.
+    if back.title != "Add another input"
+        || back.none_hidden
+        || !back
+            .none_text
+            .contains(&format!("a shortfall of {} sats", grouped(53)))
+        || back.last_line
+            != "This draft has no Address payment, so there is no last output to adjust."
+        || back.last_apply.is_some()
+        || !back.add_gone
+    {
+        bail!(
+            "boundary: rate 3 did not restore the add-input state with the no-eligible sentence: {back:?}"
+        );
+    }
+    println!(
+        "[ok] suggest rate boundary: back at the policy rate the add-input state returns with the 53-sat uncovered remainder and the no-payment sentence"
+    );
+
+    // Leg 5: the balance strip follows the panel's basis (one source
+    // of truth, the door's echoed fee basis). The draft: input
+    // 90,000, three Address payments 89,800 + 5,000 + 3,200 (vsize
+    // 153; the policy fee 459, the shortfall 8,459; at 10 the fee
+    // 1,530 and the shortfall 9,530). At the policy selection the
+    // strip reads the policy figures unlabeled; choosing 10 moves
+    // the STRIP's own figures to the echoed basis, labeled "at 10
+    // sats/vByte"; the reset (close, reopen) returns the policy
+    // figures.
+    click_id(page, "tx-add-output").await?;
+    click_id(page, "tx-add-output").await?;
+    click_id(page, "tx-add-output").await?;
+    set_row_input(page, "tx-input-rows", 0, 2, "90000").await?;
+    for (row, sats) in [(0usize, "89800"), (1, "5000"), (2, "3200")] {
+        set_row_input(page, "tx-output-rows", row, 0, "Address").await?;
+        set_row_input(page, "tx-output-rows", row, 1, ADDRESS).await?;
+        set_row_input(page, "tx-output-rows", row, 2, sats).await?;
+    }
+    // The panel closed in the unknown-rows interlude the first add
+    // created; the completed draft is over-assigned at the policy
+    // basis and the strip reads the policy line, unlabeled.
+    const POLICY_LINE: &str =
+        "Remaining: -8,459 sats (over-assigned) \u{b7} Estimated fee so far: 459 sats";
+    wait_until_js(
+        page,
+        "three-payment draft at the policy strip",
+        &format!(
+            r#"String(document.getElementById('tx-balance-line').textContent === {policy_line:?} && document.getElementById('tx-suggest-panel').hidden && !document.getElementById('tx-suggest-toggle').hidden)"#,
+            policy_line = POLICY_LINE
+        ),
+        Duration::from_secs(30),
+    )
+    .await?;
+    ensure_suggest_open(page, "strip stays policy at the policy selection").await?;
+    let opened = eval_json(
+        page,
+        "strip stays policy at the policy selection",
+        r#"JSON.stringify({
+            strip: document.getElementById('tx-balance-line').textContent,
+            pressed3: document.querySelector('#tx-suggest-rate .rate-preset[data-rate="3"]').getAttribute('aria-pressed'),
+        })"#,
+    )
+    .await?;
+    #[derive(serde::Deserialize, Debug)]
+    struct OpenedStrip {
+        strip: String,
+        pressed3: String,
+    }
+    let opened: OpenedStrip = serde_json::from_str(&opened)?;
+    if opened.strip != POLICY_LINE || opened.pressed3 != "true" {
+        bail!(
+            "strip basis: open at the policy selection reads strip {:?} chip {:?}, expected the unlabeled policy line and the policy chip accented",
+            opened.strip,
+            opened.pressed3
+        );
+    }
+    // Choosing 10: the strip's own fee and remaining figures move
+    // with the panel to the echoed basis, labeled with the rate.
+    eval_json(
+        page,
+        "choose the rate-10 chip for the strip leg",
+        r#"(() => { document.querySelector('#tx-suggest-rate .rate-preset[data-rate="10"]').click(); return "clicked"; })()"#,
+    )
+    .await?;
+    let at_ten = eval_json(
+        page,
+        "strip follows the chosen basis",
+        r#"JSON.stringify({
+            strip: document.getElementById('tx-balance-line').textContent,
+            figures: document.getElementById('tx-suggest-rate-figures').textContent,
+            facts: document.getElementById('tx-suggest-facts').textContent,
+        })"#,
+    )
+    .await?;
+    #[derive(serde::Deserialize, Debug)]
+    struct StripAtTen {
+        strip: String,
+        figures: String,
+        facts: String,
+    }
+    let at_ten: StripAtTen = serde_json::from_str(&at_ten)?;
+    let want_strip = "Remaining: -9,530 sats (over-assigned) \u{b7} Estimated fee so far: 1,530 sats at 10 sats/vByte";
+    if at_ten.strip != want_strip {
+        bail!(
+            "strip basis: the strip reads {:?}, expected the echoed basis {want_strip:?}",
+            at_ten.strip
+        );
+    }
+    if at_ten.figures
+        != format!(
+            "Estimated fee: {} sats - Estimated size: 153 vB",
+            grouped(1_530)
+        )
+        || !at_ten
+            .facts
+            .contains(&format!("The shortfall is {} sats", grouped(9_530)))
+    {
+        bail!(
+            "strip basis: the panel reads {:?} / {:?}, expected the same echoed basis the strip renders",
+            at_ten.figures,
+            at_ten.facts
+        );
+    }
+    let path = shoot(page, artifacts_dir, "31i-suggest-rate-strip-basis.png").await?;
+    println!(
+        "[ok] suggest strip basis: at the chosen 10 the strip renders the door's echoed figures (1,530 fee, -9,530 remaining) labeled \"at 10 sats/vByte\", the same basis the panel shows ({path:?})"
+    );
+    // The chosen basis is a persisted draft pref now: closing keeps
+    // the strip on the chosen 10 basis (the strip re-renders at the
+    // held rate), and reopening projects the same selection.
+    ensure_suggest_closed(page, "strip keeps the chosen basis after the close").await?;
+    wait_until_js(
+        page,
+        "strip keeps the chosen basis after the close",
+        &format!(
+            r#"String(document.getElementById('tx-balance-line').textContent === {chosen:?} && document.getElementById('tx-suggest-panel').hidden)"#,
+            chosen = want_strip
+        ),
+        Duration::from_secs(30),
+    )
+    .await?;
+    ensure_suggest_open(page, "strip chosen basis after the reopen").await?;
+    let reopened = eval_json(
+        page,
+        "strip chosen basis after the reopen",
+        r#"JSON.stringify({
+            strip: document.getElementById('tx-balance-line').textContent,
+            pressed10: document.querySelector('#tx-suggest-rate .rate-preset[data-rate="10"]').getAttribute('aria-pressed'),
+            pressed3: document.querySelector('#tx-suggest-rate .rate-preset[data-rate="3"]').getAttribute('aria-pressed'),
+        })"#,
+    )
+    .await?;
+    #[derive(serde::Deserialize, Debug)]
+    struct ReopenedStrip {
+        strip: String,
+        pressed10: String,
+        pressed3: String,
+    }
+    let reopened: ReopenedStrip = serde_json::from_str(&reopened)?;
+    if reopened.strip != want_strip || reopened.pressed10 != "true" || reopened.pressed3 != "false"
+    {
+        bail!(
+            "strip basis: the reopen reads strip {:?} chips 3={:?} 10={:?}, expected the chosen basis held across the close and the reopen",
+            reopened.strip,
+            reopened.pressed3,
+            reopened.pressed10
+        );
+    }
+    println!(
+        "[ok] suggest strip basis: the chosen 10 basis survived the close and the reopen (strip 1,530 / -9,530, the chip still accented)"
+    );
+    // An explicit preset pick returns the policy figures (the
+    // chosen basis replaced and stored with it), handing the next
+    // legs the policy basis on the same draft.
+    eval_json(
+        page,
+        "hand the policy basis back",
+        r#"(() => { document.querySelector('#tx-suggest-rate .rate-preset[data-rate="3"]').click(); return "clicked"; })()"#,
+    )
+    .await?;
+    wait_until_js(
+        page,
+        "the policy figures return on the preset pick",
+        &format!(
+            r#"String(document.getElementById('tx-balance-line').textContent === {policy_line:?})"#,
+            policy_line = POLICY_LINE
+        ),
+        Duration::from_secs(30),
+    )
+    .await?;
+    ensure_suggest_closed(page, "strip basis handed back at the policy rate").await?;
+
+    // Leg 6: the decimal custom rates on the 97 vB fixture (one input
+    // of 10,000 sats against one 1-of-1 multisig payment of 29,854
+    // sats: the policy fee 291, the policy shortfall 20,145). A
+    // refused decimal keeps the policy figures; 0.1 fees ceil(9.7) =
+    // 10 sats; 2.35 fees 228 and 2.5 fees 243 exactly; the strip and
+    // the panel render the same figures with the canonical rate text.
+    set_row_input(page, "tx-input-rows", 0, 2, "10000").await?;
+    click_row_remove(page, "tx-output-rows", 1).await?;
+    click_row_remove(page, "tx-output-rows", 1).await?;
+    set_row_input(page, "tx-output-rows", 0, 0, "Multisig").await?;
+    set_row_input(
+        page,
+        "tx-output-rows",
+        0,
+        1,
+        &format!("1 {GENERATOR_PUBKEY}"),
+    )
+    .await?;
+    set_row_input(page, "tx-output-rows", 0, 2, "29854").await?;
+    wait_until_js(
+        page,
+        "the 97 vB multisig draft is over-assigned",
+        r#"String(document.getElementById('tx-balance-line').textContent.includes("(over-assigned)") && !document.getElementById('tx-suggest-toggle').hidden && document.getElementById('tx-suggest-panel').hidden)"#,
+        // The Multisig destination's mid-typing interlude sends the
+        // strip unknown, which closes the panel; the opener below
+        // brings it back.
+        Duration::from_secs(30),
+    )
+    .await?;
+    ensure_suggest_open(page, "decimal leg opened").await?;
+    click_id(page, "tx-suggest-rate-custom").await?;
+    let decimal_field_open = eval_json(
+        page,
+        "decimal leg custom field opened",
+        r#"JSON.stringify({
+            input_value: document.getElementById('tx-suggest-rate-input').value,
+            refusal: document.getElementById('tx-suggest-rate-refusal').textContent,
+            figures: document.getElementById('tx-suggest-rate-figures').textContent,
+        })"#,
+    )
+    .await?;
+    #[derive(serde::Deserialize, Debug)]
+    struct DecimalOpen {
+        input_value: String,
+        refusal: String,
+        figures: String,
+    }
+    let opened: DecimalOpen = serde_json::from_str(&decimal_field_open)?;
+    // The stepper opens on the held rate's canonical figure (the
+    // policy rate handed back by the strip-basis leg).
+    if opened.input_value != "3"
+        || !opened.refusal.is_empty()
+        || opened.figures != "Estimated fee: 291 sats - Estimated size: 97 vB"
+    {
+        bail!(
+            "decimal leg: the field opened reading field {:?} refusal {:?} figures {:?}, expected the held policy figure and the policy figures",
+            opened.input_value,
+            opened.refusal,
+            opened.figures
+        );
+    }
+    for (entry, want_fee, want_shortfall) in [
+        ("0.0001", None, None),
+        ("0.1", Some(10), Some(19_864)),
+        ("2.35", Some(228), Some(20_082)),
+        ("2.5", Some(243), Some(20_097)),
+    ] {
+        set_value(page, "tx-suggest-rate-input", entry).await?;
+        let state = eval_json(
+            page,
+            "decimal custom rate state",
+            r#"JSON.stringify({
+                refusal: document.getElementById('tx-suggest-rate-refusal').textContent,
+                figures: document.getElementById('tx-suggest-rate-figures').textContent,
+                facts: document.getElementById('tx-suggest-facts').textContent,
+                strip: document.getElementById('tx-balance-line').textContent,
+            })"#,
+        )
+        .await?;
+        #[derive(serde::Deserialize, Debug)]
+        struct DecimalState {
+            refusal: String,
+            figures: String,
+            facts: String,
+            strip: String,
+        }
+        let state: DecimalState = serde_json::from_str(&state)?;
+        match want_fee {
+            None => {
+                // The shared refusal, and the policy figures kept:
+                // nothing moved.
+                if state.refusal != RATE_BOUNDS
+                    || state.figures != "Estimated fee: 291 sats - Estimated size: 97 vB"
+                    || !state
+                        .facts
+                        .contains(&format!("The shortfall is {} sats", grouped(20_145)))
+                {
+                    bail!(
+                        "custom rate {entry:?}: refusal {:?} figures {:?} facts {:?}, expected the shared refusal and the policy figures unchanged",
+                        state.refusal,
+                        state.figures,
+                        state.facts
+                    );
+                }
+            }
+            Some(want_fee) => {
+                let want_shortfall = want_shortfall.expect("a valid entry names its shortfall");
+                let want_figures = format!(
+                    "Estimated fee: {} sats - Estimated size: 97 vB",
+                    grouped(want_fee)
+                );
+                let want_strip = format!(
+                    "Remaining: -{} sats (over-assigned) \u{b7} Estimated fee so far: {} sats at {entry} sats/vByte",
+                    grouped(want_shortfall),
+                    grouped(want_fee)
+                );
+                if !state.refusal.is_empty()
+                    || state.figures != want_figures
+                    || state.strip != want_strip
+                    || !state.facts.contains(&format!(
+                        "The shortfall is {} sats",
+                        grouped(want_shortfall)
+                    ))
+                    || !state
+                        .facts
+                        .contains(&format!("at your selected {entry} sats/vByte rate"))
+                {
+                    bail!(
+                        "custom rate {entry:?}: refusal {:?} figures {:?} strip {:?} facts {:?}, expected the exact ceil fee {want_fee}, the shortfall {want_shortfall}, and the strip and panel agreeing on the canonical rate",
+                        state.refusal,
+                        state.figures,
+                        state.strip,
+                        state.facts
+                    );
+                }
+            }
+        }
+    }
+    let path = shoot(page, artifacts_dir, "31j-suggest-rate-decimal.png").await?;
+    println!(
+        "[ok] suggest decimal rates: 0.0001 refuses with the shared sentence (figures unchanged), 0.1 fees 10, 2.35 fees 228, 2.5 fees 243 on the 97 vB fixture, the strip and the panel rendering the same figures with the canonical rate text ({path:?})"
+    );
+    // Clean the leg's draft away: the hand-back below expects zero
+    // output rows to fill (the removals drop the panel when the
+    // draft leaves the over-assigned state). The held custom 2.5
+    // hands back at the policy rate first (the choice is a draft
+    // pref; the next legs' waits read the policy figures). The legs
+    // leave however many rows their own drafts used, so the removal
+    // runs until the group is empty.
+    eval_json(
+        page,
+        "hand the policy basis back from the decimal leg",
+        r#"(() => { document.querySelector('#tx-suggest-rate .rate-preset[data-rate="3"]').click(); return "clicked"; })()"#,
+    )
+    .await?;
+    ensure_suggest_closed(page, "decimal leg cleaned").await?;
+    while eval_json(
+        page,
+        "counting output rows",
+        "String(document.querySelectorAll('#tx-output-rows .row-grid').length)",
+    )
+    .await?
+        != "0"
+    {
+        click_row_remove(page, "tx-output-rows", 0).await?;
+    }
+
+    // Hand the next legs their draft back: input 90,000, two rows
+    // (89,800 + 5,000), the panel collapsed. The empty rows' strip
+    // interlude already collapsed it (the unknown state closes the
+    // panel), so the rows' return leaves it closed.
+    click_id(page, "tx-add-output").await?;
+    click_id(page, "tx-add-output").await?;
+    set_row_input(page, "tx-input-rows", 0, 2, "90000").await?;
+    set_row_input(page, "tx-output-rows", 0, 0, "Address").await?;
+    set_row_input(page, "tx-output-rows", 0, 1, ADDRESS).await?;
+    set_row_input(page, "tx-output-rows", 0, 2, "89800").await?;
+    set_row_input(page, "tx-output-rows", 1, 0, "Address").await?;
+    set_row_input(page, "tx-output-rows", 1, 1, ADDRESS).await?;
+    set_row_input(page, "tx-output-rows", 1, 2, "5000").await?;
+    wait_until_js(
+        page,
+        "rate legs handed back",
+        r#"String(document.getElementById('tx-balance-line').textContent.includes("(over-assigned)") && document.getElementById('tx-suggest-panel').hidden)"#,
+        Duration::from_secs(30),
+    )
+    .await?;
+    Ok(())
+}
+
+/// The apply-at-custom-rate leg (the adjusted-output defect): the
+/// last output's remainder applied at a chosen 0.1 sats/vByte keeps
+/// the STRIP on the chosen basis (balanced at fee 12, labeled),
+/// never reverting to the policy figures (-345 at 357); the panel
+/// rides the same basis into the quiet no-reductions line; and the
+/// shipped reset still holds (close, reopen: the policy figures and
+/// the policy chip). Restores the handed-over draft before
+/// returning. Screenshot: 31k-suggest-custom-apply.png.
+async fn suggest_apply_custom_rate_legs(page: &Page, artifacts_dir: &Path) -> Result<()> {
+    // The leg's draft: input 90,000, two P2PKH payments 70,000 +
+    // 20,333 (119 vB: the policy fee 357, over-assigned 690; at 0.1
+    // sats/vByte the fee is 12 and the shortfall 345). The rows keep
+    // the handed-over Address destinations; only the amounts move.
+    const POLICY_LINE: &str =
+        "Remaining: -690 sats (over-assigned) \u{b7} Estimated fee so far: 357 sats";
+    const CHOSEN_LINE: &str = "Remaining: -345 sats (over-assigned) \u{b7} Estimated fee so far: 12 sats at 0.1 sats/vByte";
+    const BALANCED_LINE: &str =
+        "Remaining: 0 sats (balanced) \u{b7} Estimated fee so far: 12 sats at 0.1 sats/vByte";
+    const POLICY_AFTER: &str =
+        "Remaining: -345 sats (over-assigned) \u{b7} Estimated fee so far: 357 sats";
+    set_row_input(page, "tx-output-rows", 0, 2, "70000").await?;
+    set_row_input(page, "tx-output-rows", 1, 2, "20333").await?;
+    wait_until_js(
+        page,
+        "the adjustment draft reads the policy line",
+        &format!(
+            r#"String(document.getElementById('tx-balance-line').textContent === {policy_line:?} && document.getElementById('tx-suggest-panel').hidden && !document.getElementById('tx-suggest-toggle').hidden)"#,
+            policy_line = POLICY_LINE
+        ),
+        Duration::from_secs(30),
+    )
+    .await?;
+    // Open the panel, switch to Custom, enter 0.1: the panel and the
+    // strip move to the chosen basis together. The rows carry the
+    // story: the last Address payment's own row proposes the
+    // 19,988 remainder (the one-press remainder card is gone; the
+    // rows ARE the mechanism).
+    ensure_suggest_open(page, "the adjustment panel opened").await?;
+    click_id(page, "tx-suggest-rate-custom").await?;
+    set_value(page, "tx-suggest-rate-input", "0.1").await?;
+    let at_chosen = eval_json(
+        page,
+        "the chosen 0.1 drives the strip and the panel",
+        r#"JSON.stringify({
+            strip: document.getElementById('tx-balance-line').textContent,
+            figures: document.getElementById('tx-suggest-rate-figures').textContent,
+            facts: document.getElementById('tx-suggest-facts').textContent,
+            rows: Array.from(document.querySelectorAll('#tx-suggest-rows .suggest-row')).map(row => ({
+                delta: row.querySelector('.suggest-delta') ? row.querySelector('.suggest-delta').textContent : null,
+                apply: row.querySelector('.suggest-apply') ? row.querySelector('.suggest-apply').textContent : null,
+            })),
+        })"#,
+    )
+    .await?;
+    #[derive(serde::Deserialize, Debug)]
+    struct ChosenRow {
+        delta: Option<String>,
+        apply: Option<String>,
+    }
+    #[derive(serde::Deserialize, Debug)]
+    struct ChosenState {
+        strip: String,
+        figures: String,
+        facts: String,
+        rows: Vec<ChosenRow>,
+    }
+    let chosen: ChosenState = serde_json::from_str(&at_chosen)?;
+    let last_row = chosen.rows.last();
+    if chosen.strip != CHOSEN_LINE
+        || chosen.figures != "Estimated fee: 12 sats - Estimated size: 119 vB"
+        || !chosen.facts.contains("The shortfall is 345 sats")
+        || !chosen
+            .facts
+            .contains("at your selected 0.1 sats/vByte rate")
+        || last_row.and_then(|row| row.delta.as_deref())
+            != Some("20,333 \u{2192} 19,988 sats")
+        || last_row.and_then(|row| row.apply.as_deref()) != Some("Adjust")
+    {
+        bail!(
+            "custom apply: the chosen 0.1 reads strip {:?} figures {:?} facts {:?} rows {:?}, expected the 12-sat basis on the strip and the last payment's row proposing the 19,988-sat remainder",
+            chosen.strip,
+            chosen.figures,
+            chosen.facts,
+            chosen.rows
+        );
+    }
+    // The adjust click: the last payment's own row Adjust writes the
+    // door's 19,988-sat remainder, and the strip stays on the CHOSEN
+    // basis (balanced at 12 sats, the exact defect reversed -- the
+    // policy figures -345/357 must never return while the selection
+    // holds).
+    eval_json(
+        page,
+        "click adjust last output",
+        r#"(() => { const buttons = document.querySelectorAll('#tx-suggest-rows .suggest-apply'); buttons[buttons.length - 1].click(); return "clicked"; })()"#,
+    )
+    .await?;
+    wait_until_js(
+        page,
+        "the strip reads the chosen balanced figures",
+        &format!(
+            r#"(() => {{
+                const rows = document.querySelectorAll('#tx-output-rows .row-grid');
+                if (rows[1].querySelectorAll('input, select')[2].value !== "19988") return "amount " + rows[1].querySelectorAll('input, select')[2].value;
+                if (document.getElementById('tx-balance-line').textContent !== {balanced:?}) return "strip " + document.getElementById('tx-balance-line').textContent;
+                if (document.getElementById('tx-suggest-panel').hidden) return "panel closed";
+                if (document.getElementById('tx-suggest-none').textContent !== "No output reductions needed.") return "none " + document.getElementById('tx-suggest-none').textContent;
+                return "true";
+            }})()"#,
+            balanced = BALANCED_LINE
+        ),
+        Duration::from_secs(30),
+    )
+    .await?;
+    let path = shoot(page, artifacts_dir, "31k-suggest-custom-apply.png").await?;
+    println!(
+        "[ok] suggest custom apply: at the chosen 0.1 the adjust click writes the 19,988-sat remainder and the strip reads balanced at 12 sats, the panel quiet at no reductions ({path:?})"
+    );
+    // The chosen basis is a persisted draft pref now: closing keeps
+    // the balanced 0.1 figures (the strip re-renders at the held
+    // rate), and reopening projects the same selection -- the field
+    // still reading 0.1, the Custom chip still accented.
+    ensure_suggest_closed(page, "the strip keeps the chosen basis after the close").await?;
+    wait_until_js(
+        page,
+        "the strip keeps the chosen basis after the close",
+        &format!(
+            r#"String(document.getElementById('tx-balance-line').textContent === {balanced:?} && document.getElementById('tx-suggest-panel').hidden)"#,
+            balanced = BALANCED_LINE
+        ),
+        Duration::from_secs(30),
+    )
+    .await?;
+    ensure_suggest_open(page, "the reopen projects the held selection").await?;
+    let reopened = eval_json(
+        page,
+        "the reopen projects the held selection",
+        r#"JSON.stringify({
+            strip: document.getElementById('tx-balance-line').textContent,
+            pressed3: document.querySelector('#tx-suggest-rate .rate-preset[data-rate="3"]').getAttribute('aria-pressed'),
+            custom: document.getElementById('tx-suggest-rate-custom').getAttribute('aria-pressed'),
+            input_value: document.getElementById('tx-suggest-rate-input').value,
+        })"#,
+    )
+    .await?;
+    #[derive(serde::Deserialize, Debug)]
+    struct Reopened {
+        strip: String,
+        pressed3: String,
+        custom: String,
+        input_value: String,
+    }
+    let reopened: Reopened = serde_json::from_str(&reopened)?;
+    if reopened.strip != BALANCED_LINE
+        || reopened.pressed3 != "false"
+        || reopened.custom != "true"
+        || reopened.input_value != "0.1"
+    {
+        bail!(
+            "custom apply: the reopen reads strip {:?} chips 3={:?} custom={:?} field {:?}, expected the chosen basis held across the close and the reopen",
+            reopened.strip,
+            reopened.pressed3,
+            reopened.custom,
+            reopened.input_value
+        );
+    }
+    println!(
+        "[ok] suggest custom apply persistence: the chosen 0.1 basis survived the close and the reopen (strip balanced at 12 sats, the field still reading 0.1)"
+    );
+    // An explicit preset pick returns the policy figures (the
+    // chosen basis replaced and stored with it).
+    eval_json(
+        page,
+        "hand the policy basis back from the apply leg",
+        r#"(() => { document.querySelector('#tx-suggest-rate .rate-preset[data-rate="3"]').click(); return "clicked"; })()"#,
+    )
+    .await?;
+    wait_until_js(
+        page,
+        "the policy figures return after the apply leg",
+        &format!(
+            r#"String(document.getElementById('tx-balance-line').textContent === {policy_after:?})"#,
+            policy_after = POLICY_AFTER
+        ),
+        Duration::from_secs(30),
+    )
+    .await?;
+    // Hand the next legs their draft back: input 90,000, two rows
+    // (89,800 + 5,000), the panel collapsed.
+    ensure_suggest_closed(page, "custom-apply legs handed back").await?;
+    set_row_input(page, "tx-output-rows", 0, 2, "89800").await?;
+    set_row_input(page, "tx-output-rows", 1, 2, "5000").await?;
+    wait_until_js(
+        page,
+        "custom-apply legs handed back",
+        r#"String(document.getElementById('tx-balance-line').textContent.includes("(over-assigned)") && document.getElementById('tx-suggest-panel').hidden)"#,
+        Duration::from_secs(30),
+    )
+    .await?;
+    Ok(())
+}
+
+/// The fee-rate choice's persistence legs (the draft pref, D-2-9):
+/// the stepper's clicks and the field's arrow keys step 0.1 with the
+/// canonical rendering, the figures, and the stored key following,
+/// a cleared field shows the empty-state hint while the held rate
+/// keeps driving the figures, and a reload restores the selection
+/// AND the strip's figures at the chosen 0.1. Hands back the policy
+/// basis on the same draft. Screenshots: 31m-suggest-rate-stepper.png,
+/// 31n-suggest-rate-restored.png.
+async fn suggest_rate_persistence_legs(page: &Page, artifacts_dir: &Path) -> Result<()> {
+    // The handed-over draft: input 90,000, two Address payments
+    // 89,800 + 5,000 (119 vB). At 0.1 the fee is ceil(0.1 x 119) =
+    // 12 and the shortfall 4,812; at 0.2 the fee is ceil(0.2 x 119)
+    // = 24 and the shortfall 4,824.
+    const RATE_KEY: &str = "anvil-ui-1:tx-rate-choice";
+    const STRIP_AT_01: &str =
+        "Remaining: -4,812 sats (over-assigned) \u{b7} Estimated fee so far: 12 sats at 0.1 sats/vByte";
+    const STRIP_AT_02: &str =
+        "Remaining: -4,824 sats (over-assigned) \u{b7} Estimated fee so far: 24 sats at 0.2 sats/vByte";
+    const FIGURES_AT_01: &str = "Estimated fee: 12 sats - Estimated size: 119 vB";
+    const FIGURES_AT_02: &str = "Estimated fee: 24 sats - Estimated size: 119 vB";
+    const RATE_BOUNDS: &str = "A whole number or up to three decimals, 0.001 to 1,000 sats/vByte.";
+    const RATE_EMPTY: &str =
+        "Enter a fee rate from 0.001 to 1,000 sats/vByte, up to three decimals.";
+
+    // Choose Custom 0.1 on the handed-over draft: the strip moves to
+    // the chosen basis.
+    ensure_suggest_open(page, "persistence leg opened").await?;
+    click_id(page, "tx-suggest-rate-custom").await?;
+    set_value(page, "tx-suggest-rate-input", "0.1").await?;
+    wait_until_js(
+        page,
+        "the chosen 0.1 drives the strip",
+        &format!(
+            r#"String(document.getElementById('tx-balance-line').textContent === {strip:?})"#,
+            strip = STRIP_AT_01
+        ),
+        Duration::from_secs(30),
+    )
+    .await?;
+
+    // The stepper's state reader: the field's canonical text, the
+    // figures line, the strip line, the stored key, and the step
+    // buttons' honest disabled states.
+    let stepper_state = async |page: &Page, step: &str| -> Result<serde_json::Value> {
+        let js = format!(
+            r#"JSON.stringify({{
+                value: document.getElementById('tx-suggest-rate-input').value,
+                figures: document.getElementById('tx-suggest-rate-figures').textContent,
+                strip: document.getElementById('tx-balance-line').textContent,
+                stored: localStorage.getItem('{rate_key}'),
+                down_disabled: document.getElementById('tx-suggest-rate-step-down').disabled,
+                up_disabled: document.getElementById('tx-suggest-rate-step-up').disabled,
+            }})"#,
+            rate_key = RATE_KEY
+        );
+        let raw = eval_json(page, step, &js).await?;
+        Ok(serde_json::from_str(&raw)?)
+    };
+
+    // One up-click: 0.1 steps to 0.2, the canonical rendering, the
+    // figures, the strip, and the stored key following; both step
+    // buttons stay enabled away from the bounds.
+    click_id(page, "tx-suggest-rate-step-up").await?;
+    let at_two = stepper_state(page, "the stepper stepped to 0.2").await?;
+    if at_two["value"] != "0.2"
+        || at_two["figures"] != FIGURES_AT_02
+        || at_two["strip"] != STRIP_AT_02
+        || at_two["stored"] != "200"
+        || at_two["down_disabled"] != false
+        || at_two["up_disabled"] != false
+    {
+        bail!("rate stepper: the up-click reads {at_two:?}, expected the 0.2 step with the figures, the strip, and the stored key following");
+    }
+    // One down-click retraces to 0.1.
+    click_id(page, "tx-suggest-rate-step-down").await?;
+    let at_one = stepper_state(page, "the stepper stepped back to 0.1").await?;
+    if at_one["value"] != "0.1"
+        || at_one["strip"] != STRIP_AT_01
+        || at_one["stored"] != "100"
+    {
+        bail!("rate stepper: the down-click reads {at_one:?}, expected the 0.1 retrace with the strip and the stored key following");
+    }
+    // A cleared field shows the empty-state hint and keeps the held
+    // rate driving the figures (the teaching state, D-2-3).
+    set_value(page, "tx-suggest-rate-input", "").await?;
+    let cleared = eval_json(
+        page,
+        "the cleared custom field",
+        r#"JSON.stringify({
+            refusal: document.getElementById('tx-suggest-rate-refusal').textContent,
+            strip: document.getElementById('tx-balance-line').textContent,
+        })"#,
+    )
+    .await?;
+    #[derive(serde::Deserialize, Debug)]
+    struct Cleared {
+        refusal: String,
+        strip: String,
+    }
+    let cleared: Cleared = serde_json::from_str(&cleared)?;
+    if cleared.refusal != RATE_EMPTY || cleared.strip != STRIP_AT_01 {
+        bail!(
+            "rate stepper: the cleared field reads refusal {:?} strip {:?}, expected the empty-state hint and the held 0.1 figures kept",
+            cleared.refusal,
+            cleared.strip
+        );
+    }
+    // The field's arrow keys step too (the hand-rolled type=number
+    // semantics): up from the held 0.1 lands on 0.2 (the field
+    // repopulated), down retraces.
+    eval_json(
+        page,
+        "the field's arrow-up step",
+        r#"(() => {
+            const input = document.getElementById('tx-suggest-rate-input');
+            input.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowUp', bubbles: true, cancelable: true }));
+            return "dispatched";
+        })()"#,
+    )
+    .await?;
+    let arrow_up = stepper_state(page, "the arrow key stepped to 0.2").await?;
+    if arrow_up["value"] != "0.2" || arrow_up["stored"] != "200" || arrow_up["strip"] != STRIP_AT_02
+    {
+        bail!("rate stepper: the arrow-up reads {arrow_up:?}, expected the 0.2 step");
+    }
+    eval_json(
+        page,
+        "the field's arrow-down step",
+        r#"(() => {
+            const input = document.getElementById('tx-suggest-rate-input');
+            input.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true, cancelable: true }));
+            return "dispatched";
+        })()"#,
+    )
+    .await?;
+    let arrow_down = stepper_state(page, "the arrow key stepped back to 0.1").await?;
+    if arrow_down["value"] != "0.1" || arrow_down["stored"] != "100" {
+        bail!("rate stepper: the arrow-down reads {arrow_down:?}, expected the 0.1 retrace");
+    }
+    // A typed 0.0001 (four decimals) refuses with the shared bounds
+    // sentence and keeps the held 0.1 driving the figures.
+    set_value(page, "tx-suggest-rate-input", "0.0001").await?;
+    let refused = eval_json(
+        page,
+        "the typed 0.0001 refuses",
+        r#"JSON.stringify({
+            refusal: document.getElementById('tx-suggest-rate-refusal').textContent,
+            strip: document.getElementById('tx-balance-line').textContent,
+            stored: localStorage.getItem('anvil-ui-1:tx-rate-choice'),
+        })"#,
+    )
+    .await?;
+    #[derive(serde::Deserialize, Debug)]
+    struct Refused {
+        refusal: String,
+        strip: String,
+        stored: String,
+    }
+    let refused: Refused = serde_json::from_str(&refused)?;
+    if refused.refusal != RATE_BOUNDS
+        || refused.strip != STRIP_AT_01
+        || refused.stored != "100"
+    {
+        bail!(
+            "rate stepper: the refused 0.0001 reads refusal {:?} strip {:?} stored {:?}, expected the shared bounds sentence and the held 0.1 figures unchanged",
+            refused.refusal,
+            refused.strip,
+            refused.stored
+        );
+    }
+    let path = shoot(page, artifacts_dir, "31m-suggest-rate-stepper.png").await?;
+    println!(
+        "[ok] suggest rate stepper: the clicks and the arrow keys step 0.1 with the canonical text, the figures, and the stored key following, the cleared field shows the hint at the held basis, and a typed 0.0001 refuses with the figures unchanged ({path:?})"
+    );
+
+    // The reload: the choice restores (the stored milli figure
+    // "100"), the strip's figures render at 0.1 before the panel
+    // ever opens, and the selection projects the Custom chip with
+    // the field reading the canonical text.
+    bounded("rate choice reload", STEP_TIMEOUT, page.reload()).await?;
+    wait_until_js(
+        page,
+        "rate choice boot marker",
+        "String(document.querySelectorAll('.navlink.active').length === 1)",
+        STEP_TIMEOUT,
+    )
+    .await?;
+    click_id(page, "nav-create-tx").await?;
+    wait_until_js(
+        page,
+        "the restored strip renders at 0.1",
+        &format!(
+            r#"String(document.getElementById('tx-balance-line').textContent === {strip:?} && localStorage.getItem('{rate_key}') === '100')"#,
+            strip = STRIP_AT_01,
+            rate_key = RATE_KEY
+        ),
+        Duration::from_secs(30),
+    )
+    .await?;
+    ensure_suggest_open(page, "the restored selection renders").await?;
+    let restored = eval_json(
+        page,
+        "the restored selection",
+        r#"JSON.stringify({
+            custom: document.getElementById('tx-suggest-rate-custom').getAttribute('aria-pressed'),
+            pressed3: document.querySelector('#tx-suggest-rate .rate-preset[data-rate="3"]').getAttribute('aria-pressed'),
+            value: document.getElementById('tx-suggest-rate-input').value,
+            refusal: document.getElementById('tx-suggest-rate-refusal').textContent,
+            figures: document.getElementById('tx-suggest-rate-figures').textContent,
+            strip: document.getElementById('tx-balance-line').textContent,
+        })"#,
+    )
+    .await?;
+    #[derive(serde::Deserialize, Debug)]
+    struct Restored {
+        custom: String,
+        pressed3: String,
+        value: String,
+        refusal: String,
+        figures: String,
+        strip: String,
+    }
+    let restored: Restored = serde_json::from_str(&restored)?;
+    if restored.custom != "true"
+        || restored.pressed3 != "false"
+        || restored.value != "0.1"
+        || !restored.refusal.is_empty()
+        || restored.figures != FIGURES_AT_01
+        || restored.strip != STRIP_AT_01
+    {
+        bail!(
+            "rate persistence: the restore reads {restored:?}, expected the Custom chip accented, the field at the canonical 0.1, and the strip's figures at the restored basis"
+        );
+    }
+    let path = shoot(page, artifacts_dir, "31n-suggest-rate-restored.png").await?;
+    println!(
+        "[ok] suggest rate persistence: the reload restored the choice and the strip's figures at 0.1 (the Custom chip accented, the field reading the canonical text, the stored milli figure \"100\") ({path:?})"
+    );
+
+    // Hand the next legs the policy basis back on the same draft.
+    eval_json(
+        page,
+        "hand the policy basis back from the persistence leg",
+        r#"(() => { document.querySelector('#tx-suggest-rate .rate-preset[data-rate="3"]').click(); return "clicked"; })()"#,
+    )
+    .await?;
+    ensure_suggest_closed(page, "persistence legs handed back").await?;
     Ok(())
 }

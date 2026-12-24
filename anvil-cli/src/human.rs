@@ -1110,11 +1110,51 @@ pub fn rpc_broadcast(report: &crate::reports::RpcBroadcastReport) -> String {
         crate::reports::RpcBroadcastOutcome::DryRun => {
             out.push_str("outcome: dry run (nothing sent; repeat with --yes to send)\n");
         }
-        crate::reports::RpcBroadcastOutcome::Sent { txid } => {
+        crate::reports::RpcBroadcastOutcome::Sent { txid, preflight } => {
+            out.push_str("connection check: passed\n");
+            out.push_str(&check_fact_lines(preflight));
             out.push_str("outcome: sent\n");
             out.push_str(&format!("sent txid: {txid}\n"));
         }
+        crate::reports::RpcBroadcastOutcome::Refused { refusal } => {
+            out.push_str("outcome: refused (nothing sent)\n");
+            match refusal {
+                crate::reports::RpcBroadcastRefusal::ChainMismatch { preflight } => {
+                    out.push_str(&format!(
+                        "refusal: chain mismatch (the node runs {}, the profile requires {})\n",
+                        preflight.chain_reported, preflight.chain_expected
+                    ));
+                    out.push_str(&check_fact_lines(preflight));
+                }
+                crate::reports::RpcBroadcastRefusal::Unreachable { detail } => {
+                    out.push_str("refusal: the node could not be reached or verified\n");
+                    out.push_str(&format!("detail: {detail}\n"));
+                }
+            }
+            out.push_str(&format!(
+                "next action: run anvil rpc check --profile {} for the full probe\n",
+                report.profile
+            ));
+        }
     }
+    out
+}
+
+/// The pre-flight's fact lines, shared by the sent and refused
+/// outcomes: the destination node as dialed, both chain names, and the
+/// tip facts the check gathered. One fact per line, the check render's
+/// vocabulary.
+fn check_fact_lines(report: &crate::reports::RpcCheckReport) -> String {
+    let mut out = String::new();
+    out.push_str(&format!("node: {}:{}\n", report.host, report.port));
+    out.push_str(&format!("chain expected: {}\n", report.chain_expected));
+    out.push_str(&format!("chain reported: {}\n", report.chain_reported));
+    out.push_str(&format!("blocks: {}\n", report.blocks));
+    out.push_str(&format!("headers: {}\n", report.headers));
+    out.push_str(&format!(
+        "initial block download: {}\n",
+        yes_no(report.initial_block_download)
+    ));
     out
 }
 
@@ -1325,8 +1365,81 @@ pub fn replay_check(report: &crate::reports::ReplayCheckReport) -> String {
                 coverage.canonical_marks, coverage.other_marks
             ));
             out.push_str(
-                "note: structural fact only; the chain-restriction effect is unverified (docs/CHAIN_PROFILES.md)\n",
+                "note: structural fact only; the chain-restriction effect is unverified (DESIGN.md chain profiles)\n",
             );
+        }
+    }
+    out
+}
+
+/// Renders the Electrum fetch: the server and mode, the first-use pin
+/// announcement, one fact block per transaction, and the paste-ready
+/// block for the web page's Paste-offline method (the CLI did the
+/// network leg; the page computes offline).
+pub fn electrum_fetch(report: &crate::reports::ElectrumFetchReport) -> String {
+    let mut out = String::new();
+    let mode_line = match &report.transport {
+        crate::reports::ElectrumTransportMode::Tls { verification } => match verification {
+            crate::reports::ElectrumVerificationReport::Tofu => {
+                "TLS, TOFU certificate pinning".to_owned()
+            }
+            crate::reports::ElectrumVerificationReport::PinnedCert => {
+                "TLS, certificate pinned by --cert".to_owned()
+            }
+            crate::reports::ElectrumVerificationReport::Unverified => {
+                "TLS, server certificate NOT verified (--no-verify)".to_owned()
+            }
+        },
+        crate::reports::ElectrumTransportMode::Plain => "plaintext TCP, unencrypted".to_owned(),
+    };
+    out.push_str(&format!("server: {} ({mode_line})\n", report.server));
+    if let Some(pin) = &report.new_pin {
+        out.push_str(&format!(
+            "new server pin recorded on first use: {}{}\n",
+            pin.fingerprint,
+            if pin.publicly_verified {
+                " (chains to a public certificate authority)"
+            } else {
+                " (self-signed or private authority: verify it with the server operator; a later mismatch refuses)"
+            }
+        ));
+    }
+    for row in &report.rows {
+        match &row.state {
+            crate::reports::ElectrumFetchState::Fetched { raw_hex } => {
+                out.push_str(&format!("transaction {}:\n", row.txid));
+                out.push_str(&format!("{raw_hex}\n"));
+            }
+            crate::reports::ElectrumFetchState::Failed { cause } => {
+                let line = match cause {
+                    crate::reports::ElectrumFetchCauseRow::Rpc { code, message } => {
+                        format!("server refused it (error {code}): {message}")
+                    }
+                    crate::reports::ElectrumFetchCauseRow::NotTransactionHex => {
+                        "the reply was not transaction hex".to_owned()
+                    }
+                    crate::reports::ElectrumFetchCauseRow::WrongTransaction { actual_txid } => {
+                        format!("the server sent a different transaction ({actual_txid})")
+                    }
+                };
+                out.push_str(&format!("transaction {}: refused: {line}\n", row.txid));
+            }
+        }
+    }
+    let fetched: Vec<&str> = report
+        .rows
+        .iter()
+        .filter_map(|row| match &row.state {
+            crate::reports::ElectrumFetchState::Fetched { raw_hex } => Some(raw_hex.as_str()),
+            crate::reports::ElectrumFetchState::Failed { cause: _ } => None,
+        })
+        .collect();
+    if !fetched.is_empty() {
+        out.push_str(
+            "paste-ready block for the web page (Paste-offline method, one transaction per line):\n",
+        );
+        for hex in fetched {
+            out.push_str(&format!("{hex}\n"));
         }
     }
     out

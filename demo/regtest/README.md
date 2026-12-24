@@ -3,8 +3,8 @@
 The T4 regtest harness: drives one fresh Bitcoin Core regtest node in a
 podman container through the end-to-end scenario with the real `anvil`
 binary, capturing every step as artifacts. What it proves and where it
-stops is specified in docs/TEST_PLAN.md (section 9); the replay evidence
-it produced is recorded in docs/CHAIN_PROFILES.md.
+stops is specified in README.md Test (section 9); the replay evidence
+it produced is recorded in DESIGN.md Chain profiles.
 
 ## Run
 
@@ -61,7 +61,7 @@ RPC reply. The dir is gitignored (`demo/regtest/artifacts-*`).
 ## Known boundaries (read before trusting a green run)
 
 - regtest is NOT mainnet: nothing here proves mainnet fees, policy, or
-  the XBT chain's rules. See docs/TEST_PLAN.md section 9's honest
+  the XBT chain's rules. See README.md Test section 9's honest
   boundary.
 - `anvil rpc broadcast --yes` exits 3 on a SUCCESSFUL send (the typed
   client parses Core's txid reply as null). The harness asserts the

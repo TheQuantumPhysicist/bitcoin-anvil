@@ -1,0 +1,33 @@
+[package]
+name = "anvil-network"
+version = { workspace = true }
+edition = { workspace = true }
+license = { workspace = true }
+
+[dependencies]
+# Engine types: Txid (request type + reply integrity check), sha256
+# (certificate fingerprints), hex (fingerprint display and parsing).
+bitcoin = { workspace = true }
+# Typed request/reply line structs for the Electrum JSON-RPC wire.
+serde = { workspace = true }
+serde_json = { workspace = true }
+# Phase display on timeout errors.
+strum = { workspace = true }
+# Typed library errors.
+thiserror = { workspace = true }
+# TLS client (ring provider, std TCP): PENDING OWNER APPROVAL per
+# DESIGN.md Dependencies.
+rustls = { workspace = true }
+# Public root certificates for the first-use CA check.
+webpki-roots = { workspace = true }
+
+[dev-dependencies]
+# Self-signed test certificates for the TOFU tests.
+rcgen = { workspace = true }
+randomness = { workspace = true }
+rstest = { workspace = true }
+
+[lints.rust]
+# The method linter enables its rules behind the `samlinter` cfg; declare
+# the cfg so rustc's unexpected-cfgs check accepts the expect attributes.
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(samlinter)'] }

@@ -39,7 +39,7 @@ and replay commands in their own change, over the public API below.
 - They never claim replay protection on their own: a `Marked` verdict names
   the mark's presence and the XBT restriction verdict names the consensus
   violation that keeps the marked transaction off that chain (verified from
-  the pinned reference node's consensus source, docs/CHAIN_PROFILES.md);
+  the pinned reference node's consensus source, DESIGN.md Chain profiles);
   the remaining premise -- that the coin exists on both chains -- is the
   caller's evidence, because input chain-existence is not decodable
   locally. They also never judge relay policy: a Satisfied consensus

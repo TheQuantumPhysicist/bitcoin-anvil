@@ -52,7 +52,8 @@ trap cleanup EXIT
 
 # The SPA server: a plain static file server over the mounted build,
 # with the cross-origin isolation headers the wasm bridge's worker
-# pool requires (see spa-server.py).
+# pool requires (see spa-server.py) and the mock Esplora the fill
+# legs' fetch pass drives.
 "${POD[@]}" run -d --pod "$POD_NAME" --name anvil-e2e-spa \
   -v "$BUILD_WEB:/srv:ro" \
   -v "$SCRIPT_DIR/spa-server.py:/spa-server.py:ro" \
@@ -79,11 +80,14 @@ done
   -e SPA_URL="http://127.0.0.1:${SPA_CONTAINER_PORT}/" \
   -e ARTIFACTS_DIR=/artifacts \
   -e FIXTURE_TX=/fixtures/tx-decode/signed-mainnet.json \
+  -e FIXTURE_QR=/fixtures-qr/seed-qr-words-12.png \
+  -e FIXTURE_QR_CONTROL=/fixtures-qr/no-qr-control.png \
   -v "$REPO_DIR/demo/fixtures:/fixtures:ro" \
+  -v "$REPO_DIR/demo/e2e/fixtures:/fixtures-qr:ro" \
   -v "$SCRIPT_DIR/driver/target/debug:/driver:ro" \
+  -v "$SCRIPT_DIR/chromium/entrypoint.sh:/entrypoint.sh:ro" \
   -v "$ARTIFACTS:/artifacts" \
   anvil-e2e-chromium
-
 read_port() {
   # `podman port` prints lines like `127.0.0.1:44371`; take the last
   # colon-separated field (the port).

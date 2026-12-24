@@ -50,6 +50,9 @@ pub enum Command {
     /// Optional Bitcoin Core RPC: explicit, user-initiated queries and the
     /// one explicit broadcast flow.
     Rpc(RpcCommand),
+    /// Optional Electrum-server fetch: explicit, user-initiated parent
+    /// transaction lookups over the Electrum JSON-RPC wire (native TCP).
+    Network(NetworkCommand),
 }
 
 /// `anvil psbt ...`
@@ -1078,6 +1081,68 @@ pub struct RpcCommand {
     pub subcommand: RpcSubcommand,
 }
 
+/// `anvil network ...`
+#[derive(Debug, Args)]
+pub struct NetworkCommand {
+    #[command(subcommand)]
+    pub subcommand: NetworkSubcommand,
+}
+
+/// Network subcommands. Every one is an explicit user action: nothing
+/// here runs unless the user typed it.
+#[derive(Debug, Subcommand)]
+pub enum NetworkSubcommand {
+    /// Fetch parent transactions from one Electrum server over NATIVE
+    /// TCP (no helper process): the Electrum JSON-RPC wire, TLS with
+    /// TOFU certificate pinning by default. Prints each transaction's
+    /// raw hex plus a paste-ready block for the web page's Paste-offline
+    /// method: this command does the network leg, the page computes
+    /// offline.
+    ElectrumFetch(NetworkElectrumFetchArgs),
+}
+
+/// Arguments of `anvil network electrum-fetch`.
+#[derive(Debug, Args)]
+pub struct NetworkElectrumFetchArgs {
+    /// Electrum server as HOST or HOST:PORT (IPv6 hosts bracketed, as
+    /// `[::1]:50002`). The default ports are the Electrum convention:
+    /// 50002 with TLS, 50001 plaintext.
+    #[arg(long = "server", value_name = "HOST[:PORT]")]
+    pub server: String,
+    /// TLS on (the default), stated explicitly. A no-op kept so the
+    /// command reads the same with or without it.
+    #[arg(long)]
+    pub tls: bool,
+    /// Plaintext TCP instead of TLS: the query crosses the network
+    /// unencrypted, and the certificate options do not apply.
+    #[arg(long = "no-tls", conflicts_with = "tls")]
+    pub no_tls: bool,
+    /// Pin the server's TLS certificate to the certificate in this file
+    /// (PEM or DER); a mismatch refuses. TLS only.
+    #[arg(long = "cert", value_name = "FILE", conflicts_with_all = ["no_verify", "no_tls"])]
+    pub cert: Option<String>,
+    /// Skip certificate verification (honest flag): the TLS session is
+    /// encrypted but the server is NOT authenticated, so the connection
+    /// is exposed to whoever is on the path. TLS only.
+    #[arg(long = "no-verify", conflicts_with_all = ["cert", "no_tls"])]
+    pub no_verify: bool,
+    /// Timeout budget, in seconds, per operation: the connect attempt
+    /// (and TLS handshake), then each request-reply round.
+    #[arg(long, default_value_t = DEFAULT_ELECTRUM_TIMEOUT)]
+    pub timeout: u64,
+    /// Transaction ids (display order) of the parent transactions to
+    /// fetch; at least one.
+    #[arg(required = true, value_name = "TXID")]
+    pub txids: Vec<String>,
+    /// Output format.
+    #[arg(long, value_enum, default_value_t = Format::Human)]
+    pub format: Format,
+}
+
+/// The default timeout budget of `anvil network electrum-fetch`, in
+/// seconds (the probe's customary 10).
+pub const DEFAULT_ELECTRUM_TIMEOUT: u64 = 10;
+
 /// RPC subcommands. Every one is EXPLICIT user action: nothing here runs
 /// unless the user typed it, and the broadcast is additionally gated by
 /// `--yes` (spec section 16).
@@ -1094,7 +1159,10 @@ pub enum RpcSubcommand {
     /// Show the FULL transaction summary locally (dry run), or with `--yes`
     /// send it and print the txid. Without `--yes` no byte reaches the
     /// socket: the summary is computed offline and the config's node is
-    /// never dialed.
+    /// never dialed. With `--yes` a pre-flight connection check (one
+    /// getblockchaininfo through the `anvil rpc check` machinery) runs
+    /// FIRST: an unreachable node or a chain mismatch refuses the send
+    /// (exit 3, the report printed, nothing sent).
     Broadcast(RpcBroadcastArgs),
 }
 
@@ -1163,7 +1231,9 @@ pub struct RpcBroadcastArgs {
     #[arg(long = "prevout", value_name = "TXID:VOUT:SATS")]
     pub prevout: Vec<String>,
     /// SEND for real. Without this flag the command is a local dry run:
-    /// no byte is written to any socket, exit 0.
+    /// no byte is written to any socket, exit 0. With it, the pre-flight
+    /// connection check runs first: a mismatched or unreachable node is
+    /// refused with the report printed and nothing sent.
     #[arg(long)]
     pub yes: bool,
 }

@@ -5,7 +5,7 @@
 #![forbid(unsafe_code)]
 
 pub use rand::prelude::SliceRandom;
-pub use rand::{CryptoRng, Rng, SeedableRng, seq};
+pub use rand::{CryptoRng, Rng, SeedableRng, TryCryptoRng, TryRng, seq};
 
 pub mod distributions {
     pub use rand::distr::{Alphanumeric, Distribution, StandardUniform, weighted::WeightedIndex};

@@ -39,7 +39,7 @@
 //!   sigversion check); tapscript-only rule differences (per-checksig
 //!   op-count scope, consensus MINIMALIF, the CHECKMULTISIG ban) are NOT
 //!   modeled. Full-script consensus validation would need
-//!   `bitcoinconsensus`; see docs/DEPENDENCIES.md for the evaluation.
+//!   `bitcoinconsensus`; see DESIGN.md Dependencies for the evaluation.
 
 use crate::disasm::{ItemPayload, disassemble, is_minimal_push};
 use crate::opcode::display_name;

@@ -1,4 +1,4 @@
-//! The ten pages' DOM wiring (DESIGN.md cards 1-10). Each page is a
+//! The twelve pages' DOM wiring (DESIGN.md cards 1-12). Each page is a
 //! state machine whose state lives in the DOM itself: the primary
 //! button's `data-state` attribute names the state, and its label is
 //! the consequence the next click produces (D-2-7). Clicking a state's
@@ -12,6 +12,8 @@ mod multisig;
 mod new_address;
 mod open_wallet;
 mod psbt;
+mod saved_data;
+mod seed_gen;
 mod sign;
 mod trace;
 mod verify;
@@ -25,15 +27,25 @@ use wasm_bindgen::JsCast;
 use web_sys::{Document, HtmlInputElement, HtmlSelectElement, HtmlTextAreaElement};
 // The row groups' specs, shared with the persistence table (the same
 // const wires the group and names its storage surface, D-2-9).
+pub use create_tx::reset_rate_selection as rewind_rate_draft_pref;
 pub use create_tx::{INPUT_GROUP, OUTPUT_GROUP};
 pub use multisig::KEY_GROUP;
 pub use psbt::initial_label;
+pub use saved_data::{disarm_saved_clear, refresh_status};
+pub use seed_gen::re_mask_secrets as seed_gen_re_mask_secrets;
+pub use seed_gen::reset_all as seed_gen_reset_all;
+pub use sign::carry_derived_key;
+pub use sign::clear_session_carry as sign_clear_session_carry;
 pub use trace::STACK_GROUP;
 
-/// Wires all ten pages, then the shared form-level invalidation (so
-/// every page's edits land on it).
+/// Wires all twelve pages, then the shared form-level invalidation (so
+/// every page's edits land on it), then the seed workbench's sync pass,
+/// which must observe each event AFTER the invalidation has hidden the
+/// stale results: the sync re-derives the stage visibilities and the
+/// primary button from the DOM facts the edit left behind.
 pub fn wire_all(doc: &Document) {
     open_wallet::wire(doc);
+    seed_gen::wire(doc);
     new_address::wire(doc);
     multisig::wire(doc);
     create_tx::wire(doc);
@@ -43,7 +55,63 @@ pub fn wire_all(doc: &Document) {
     analysis::wire(doc);
     trace::wire(doc);
     psbt::wire(doc);
+    saved_data::wire(doc);
     wire_invalidation(doc);
+    seed_gen::wire_sync(doc);
+    // The multisig participant cells' live secret refusal observes
+    // each event after the invalidation has hidden the stale results
+    // (the same ordering the sync passes above follow): the refusal's
+    // verdict lands on the edit that caused it, never hidden behind
+    // it.
+    multisig::wire_secret_refusal(doc);
+    // The Verify page's kind-swap refusal (the round-21 fix): the
+    // same ordering -- the verdict must survive the invalidation's
+    // hide on the kind change that caused it.
+    verify::wire_kind_refusal(doc);
+    // The Create/Edit Transaction loader's live secret refusal (the
+    // round-23 fix): the same ordering -- the refusal lands on the
+    // paste that caused it, after the invalidation's hide.
+    create_tx::wire_loader_secret_refusal(doc);
+    // The New Address page's own sync pass (the seed workbench's
+    // pattern): the entry mode's block swap, the live parse's derive
+    // stage, and the primary button's state follow the DOM facts once
+    // the invalidation has done its hiding.
+    new_address::wire_sync(doc);
+}
+
+/// The per-page hook `nav::show_page` runs after the section's
+/// hidden/active bookkeeping: a page whose rendered content depends
+/// on facts that can change while it is hidden re-reads them on every
+/// show. Pages without such content ignore the hook; the hook itself
+/// stays generic, so the next page that needs it adds an arm here.
+pub fn on_page_shown(doc: &Document, page: &str) {
+    if page == "saved-data" {
+        saved_data::refresh_status(doc);
+    } else {
+        // Showing any OTHER page outdates the Saved Data clear's
+        // armed claim (the round-11 finding: the arm survived a
+        // navigation, and one click then erased a draft typed in
+        // between): leaving the page disarms it.
+        saved_data::disarm_saved_clear(doc);
+    }
+    // Leaving the seed page re-masks its revealed secrets (the
+    // round-17 finding): a reveal never survives the navigation.
+    // Returning re-masks too, since the away-show already dropped it;
+    // the working session (words, stages, derived results) survives.
+    if page != "seed-gen" {
+        seed_gen_re_mask_secrets(doc);
+    }
+    // The New Address page runs the same rule for its derived child
+    // xprv (round-18): a revealed secret never survives a navigation.
+    if page != "new-address" {
+        new_address::re_mask_secrets(doc);
+    }
+    if page == "create-tx" {
+        // The boot-time restore lays the rows down while the page is
+        // hidden and the shared invalidation is held off, so the
+        // fill availability + method visibility re-read on show.
+        create_tx::on_page_shown(doc);
+    }
 }
 
 /// The shared form-level invalidation (D-2-2, D-2-7): editing ANY
@@ -91,6 +159,13 @@ fn invalidated(doc: &Document, event: &web_sys::Event) {
         return;
     };
     reset_page(doc, &page);
+    // A tagged row's identifying field edited: the tag dies with the
+    // edit, on this same event path (the round-14 finding).
+    crate::rows::clear_edited_row_tag(node);
+    // The edit's storage write (the save rides the same event)
+    // outdates the Saved Data clear's armed claim about the
+    // inventory: any page's edit disarms it.
+    disarm_saved_clear(doc);
 }
 
 /// The selected chain profile id (the header selector's value).
@@ -166,6 +241,9 @@ pub fn run(
         Ok(report) => {
             panel.set_class_name("result");
             render(&panel, &report);
+            // A fresh result on the current profile satisfies the
+            // cleared-results notice's demand (the round-15 finding).
+            crate::nav::dismiss_profile_notice(doc);
         }
         Err(error) => {
             render_error(&panel, &error.detail, corrective, Some(offending_field));
@@ -188,6 +266,9 @@ pub fn run_two(
             panel.set_class_name("result");
             render(&panel, &first);
             render_append(&panel, &second);
+            // A fresh result on the current profile satisfies the
+            // cleared-results notice's demand (the round-15 finding).
+            crate::nav::dismiss_profile_notice(doc);
         }
         Err(error) => {
             render_error(&panel, &error.detail, corrective, Some(offending_field));
@@ -233,6 +314,9 @@ pub fn run_classified(
         Ok(report) => {
             panel.set_class_name("result");
             render(&panel, &report);
+            // A fresh result on the current profile satisfies the
+            // cleared-results notice's demand (the round-15 finding).
+            crate::nav::dismiss_profile_notice(doc);
         }
         Err(refusal) => {
             render_error(
@@ -331,12 +415,13 @@ pub fn state_of(doc: &Document, page: &str) -> String {
 pub fn initial_action(doc: &Document, page: &str) -> String {
     let label = match page {
         "open-wallet" => "Open wallet",
+        "seed-gen" => "Generate mnemonic",
         "new-address" => "Derive addresses",
         "multisig" => "Create multisig address",
         "create-tx" => "Build transaction",
         "verify" => "Verify",
         "sign" => "Review authorization",
-        "broadcast" => "Prepare broadcast request",
+        "broadcast" => "Review broadcast",
         "analysis" => "Analyze",
         "trace" => "Start trace",
         "psbt" => return initial_label(&text_of(doc, "psbt-operation")).to_string(),
@@ -352,7 +437,15 @@ pub fn initial_action(doc: &Document, page: &str) -> String {
 /// be re-run against the fresh result (D-2-2, D-2-6); what the page
 /// DERIVED from it never survives the change.
 pub fn reset_page(doc: &Document, page: &str) {
-    result_panel(doc, page)
+    // A page without a result panel runs no state machine (Saved Data
+    // renders its own status instead); there is nothing to reset.
+    let Some(panel) = doc
+        .get_element_by_id(&format!("{page}-result"))
+        .and_then(|node| node.dyn_into::<web_sys::Element>().ok())
+    else {
+        return;
+    };
+    panel
         .dyn_ref::<web_sys::HtmlElement>()
         .expect("panels are elements")
         .set_hidden(true);
@@ -363,12 +456,37 @@ pub fn reset_page(doc: &Document, page: &str) {
             .expect("the carry-fields query");
         for node in crate::dom::nodes(&list) {
             if let Some(input) = node.dyn_ref::<HtmlInputElement>() {
+                // The Sign page's session carry (the derived-key
+                // handoff, round-21) survives the reset: it is the
+                // INPUT the next signing reads, not a derived
+                // outcome. It dies with the form reset (a profile
+                // change, which lands here through the per-page
+                // loop below too) and with the refresh.
+                if input.get_attribute("data-session-carry").as_deref() == Some("true") {
+                    continue;
+                }
                 input.set_value("");
             }
         }
     }
     if page == "psbt" {
         psbt::reset_artifacts();
+    }
+    if page == "create-tx" {
+        create_tx::reset_artifacts();
+    }
+    if page == "sign" {
+        // The key-entry mode's panel and field visibilities re-derive
+        // from the DOM facts (the profile change's form reset restores
+        // the select's default without firing change events; the sync
+        // settles the visibilities the reset cannot touch).
+        sign::sync_key_mode(doc);
+    }
+    if page == "broadcast" {
+        // The reset bumps the page's revision: an async round in
+        // flight (the connection test, the armed send) discards its
+        // verdict instead of naming data the page no longer shows.
+        broadcast::on_page_reset();
     }
 }
 

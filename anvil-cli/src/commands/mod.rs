@@ -2,6 +2,7 @@
 
 pub mod address;
 pub mod key;
+pub mod network;
 pub mod node;
 pub mod psbt;
 pub mod rpc;
@@ -34,6 +35,7 @@ pub fn dispatch(cli: crate::cli::Cli) -> Result<Output, CliError> {
         Command::Sign(sign) => sign::run(sign),
         Command::Node(node) => node::run(node),
         Command::Rpc(rpc) => rpc::run(rpc),
+        Command::Network(network) => network::run(network),
     }
 }
 

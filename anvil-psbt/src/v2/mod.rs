@@ -3,8 +3,7 @@
 //!
 //! - Scope: the v2 structure and round trips. The signing, updating, and
 //!   finalizing workflows stay on v0 through the engine (BIP 174); v2 is
-//!   not routed through them. This boundary is recorded in
-//!   docs/PARITY_MATRIX.md and docs/KNOWN_LIMITATIONS.md.
+//!   not routed through them. This boundary is recorded in INVARIANTS.md.
 //! - The engine's `Psbt` is v0-only (it requires an unsigned transaction,
 //!   which v2 forbids), so this module is the crate's own v2 codec. It
 //!   needs no new dependencies.

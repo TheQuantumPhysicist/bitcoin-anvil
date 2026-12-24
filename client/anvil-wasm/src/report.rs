@@ -38,6 +38,11 @@ pub enum BadgeKind {
     Unknown,
     /// The artifact was rejected (malformed, nonstandard, or failing).
     Rejected,
+    /// An informational outcome that is neither a computed check nor a
+    /// failure: the action had nothing to act on (the fill when every
+    /// input already carries its details). Calm treatment by contract:
+    /// never the alarming error styling.
+    Info,
 }
 
 /// A status badge: kind plus the label the badge shows.

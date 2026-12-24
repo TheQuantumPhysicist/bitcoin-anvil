@@ -20,6 +20,17 @@ pub fn wire(doc: &Document) {
     crate::dom::listen(&source, "input", move |_: web_sys::Event| {
         replace_artifact(&handle)
     });
+    let mode_wif = element::<HtmlInputElement>(doc, "sign-key-mode-wif");
+    let mode_derived = element::<HtmlInputElement>(doc, "sign-key-mode-derived");
+    let handle = doc.clone();
+    crate::dom::listen(&mode_wif, "change", move |_: web_sys::Event| {
+        sync_key_mode(&handle)
+    });
+    let handle = doc.clone();
+    crate::dom::listen(&mode_derived, "change", move |_: web_sys::Event| {
+        sync_key_mode(&handle)
+    });
+    sync_key_mode(doc);
     let index = element::<HtmlInputElement>(doc, "sign-input-index");
     let handle = doc.clone();
     crate::dom::listen(&index, "input", move |_: web_sys::Event| {
@@ -94,6 +105,108 @@ fn clear_spend(doc: &Document) {
     element::<HtmlSelectElement>(doc, "sign-path").set_value("Key path");
     element::<HtmlSelectElement>(doc, "sign-sighash").set_value("All");
     sync_path_fields(doc);
+}
+
+/// Whether the derived-key (session) entry mode is selected.
+fn derived_mode(doc: &Document) -> bool {
+    element::<HtmlInputElement>(doc, "sign-key-mode-derived").checked()
+}
+
+/// The key-entry mode's sync (the derived-key handoff, round-21): the
+/// WIF field shows for the WIF mode; the derived panel shows for the
+/// session mode, its provenance rows read from the session-carry
+/// fields. The carry fields are read-only session state: nothing here
+/// dispatches events (the handoff calls this directly after its
+/// writes), so the shared invalidation's page reset never races the
+/// panel's fill.
+pub fn sync_key_mode(doc: &Document) {
+    let derived = derived_mode(doc);
+    crate::dom::set_field_hidden(doc, "sign-wif", derived);
+    element::<web_sys::HtmlElement>(doc, "sign-derived-panel").set_hidden(!derived);
+    if !derived {
+        return;
+    }
+    let carried = !text_of(doc, "sign-carry-xprv").is_empty();
+    let path = if carried {
+        text_of(doc, "sign-carry-path")
+    } else {
+        "(none carried in this session)".to_string()
+    };
+    let address = if carried {
+        match text_of(doc, "sign-carry-address") {
+            address if address.is_empty() => "(none: the path ends at an account node)".to_string(),
+            address => address,
+        }
+    } else {
+        "(none carried in this session)".to_string()
+    };
+    let profile = if carried {
+        text_of(doc, "sign-carry-profile")
+    } else {
+        "(none carried in this session)".to_string()
+    };
+    element::<web_sys::HtmlElement>(doc, "sign-derived-path").set_text_content(Some(&path));
+    element::<web_sys::HtmlElement>(doc, "sign-derived-address").set_text_content(Some(&address));
+    element::<web_sys::HtmlElement>(doc, "sign-derived-profile").set_text_content(Some(&profile));
+}
+
+/// The profile change's explicit session-carry clear (the round-21
+/// finding's invalidation clause): the carry survives page EDITS by
+/// the skip in reset_page, so it lives outside the form reset's
+/// reach there; the one path a profile change takes clears it here,
+/// the seed workbench's own reset's pattern. The carried key is dead
+/// the moment the profile changes: its address and provenance were
+/// derived under the OLD profile.
+pub fn clear_session_carry(doc: &Document) {
+    for id in [
+        "sign-carry-xprv",
+        "sign-carry-path",
+        "sign-carry-address",
+        "sign-carry-profile",
+    ] {
+        element::<HtmlInputElement>(doc, id).set_value("");
+    }
+    sync_key_mode(doc);
+}
+
+/// The Seed Generation page's "Send this key to Sign" handoff (the
+/// round-21 finding): the derived leaf's xprv, its full path, the
+/// address, and the profile id travel in the sign form's session-carry
+/// fields (`input[type=hidden]` marked `data-session-carry`: the same
+/// mechanism the PSBT/verify handoffs use, structurally absent from
+/// persistence, D-2-9), and the page opens in the derived-key mode
+/// with the provenance shown. Session-only by construction: the
+/// fields are DOM state, so a refresh drops them, and the profile
+/// change's form reset clears them (the standard invalidation).
+pub fn carry_derived_key(doc: &Document, xprv: &str, path: &str, address: &str, profile_id: &str) {
+    // The shared invalidation first: any previous authorization review
+    // describes the OLD key's artifact and is dead the moment a new
+    // carry lands (the same stale-invalidation an edit triggers).
+    super::reset_page(doc, "sign");
+    for (id, value) in [
+        ("sign-carry-xprv", xprv),
+        ("sign-carry-path", path),
+        ("sign-carry-address", address),
+        ("sign-carry-profile", profile_id),
+    ] {
+        element::<HtmlInputElement>(doc, id).set_value(value);
+    }
+    // Every carry overwrite is a NEW key proposal: the deliberate
+    // confirmation is the user's acknowledgment of ONE carried key
+    // (leaf, path, address, profile together), so any overwrite --
+    // including one whose provenance differs only in the path,
+    // address, or profile -- unticks it. The next sign attempt refuses
+    // until the box is ticked again for the key now shown.
+    element::<HtmlInputElement>(doc, "sign-derived-confirm").set_checked(false);
+    // Set without dispatching: the mode radio's own listener would
+    // run the invalidation's reset against the fresh carry. The sync
+    // call below applies the mode's visibilities directly.
+    element::<HtmlInputElement>(doc, "sign-key-mode-wif").set_checked(false);
+    element::<HtmlInputElement>(doc, "sign-key-mode-derived").set_checked(true);
+    sync_key_mode(doc);
+    crate::persist::save_all(doc);
+    crate::nav::show_page(doc, "sign");
+    crate::dom::focus(doc, "sign-artifact");
 }
 
 fn sync_path_fields(doc: &Document) {
@@ -280,16 +393,64 @@ fn authorize(doc: &Document, signing: bool) {
             },
         );
     }
+    // The derived-key mode's deliberate confirm gates the SIGN step
+    // (the one that consumes the key): the review above covers what
+    // will be signed, the panel covers where the key came from, and
+    // the tick is the user's own acknowledgment that this key can
+    // spend (D-2-6: the refusal focuses the field and keeps the
+    // state).
+    if derived_mode(doc) {
+        if !element::<HtmlInputElement>(doc, "sign-derived-confirm").checked() {
+            return fail(
+                doc,
+                "sign",
+                "sign-derived-confirm",
+                "Review the address and path above, then tick the deliberate confirmation and sign again.",
+                &WasmError::msg(
+                    "Signing with a carried derived key needs its deliberate confirmation: the key can spend.",
+                ),
+            );
+        }
+        if text_of(doc, "sign-carry-xprv").is_empty() {
+            return fail(
+                doc,
+                "sign",
+                "sign-key-mode-wif",
+                "Derive a key on Seed Generation and choose 'Send this key to Sign', or switch the key entry back to WIF.",
+                &WasmError::msg("No derived key is carried in this session."),
+            );
+        }
+    }
     run(
         doc,
         "sign",
-        "sign-wif",
+        if derived_mode(doc) {
+            "sign-key-mode-wif"
+        } else {
+            "sign-wif"
+        },
         "Check the key and its spending script, then sign again.",
         |doc| {
             let profile = anvil_wasm::profile::parse_profile(&chain_profile_id(doc))?;
-            let key = sign::SignKeySpec {
-                wif: text_of(doc, "sign-wif"),
-                compressed: true,
+            // The ONE signing material shape below this point is the
+            // WIF spec: the derived-key mode converts its session
+            // carry through the engine's seam (the WIF is secret and
+            // lives only in this call), the WIF mode reads the
+            // password-style field. Neither persists (D-1-6, D-2-9).
+            let key = if derived_mode(doc) {
+                let wif = anvil_wasm::sign::derived_key_wif_typed(
+                    &text_of(doc, "sign-carry-xprv"),
+                    profile,
+                )?;
+                sign::SignKeySpec {
+                    wif,
+                    compressed: true,
+                }
+            } else {
+                sign::SignKeySpec {
+                    wif: text_of(doc, "sign-wif"),
+                    compressed: true,
+                }
             };
             let Some(args) = args else {
                 let (_, updated) =

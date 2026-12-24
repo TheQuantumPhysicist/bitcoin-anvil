@@ -6,7 +6,9 @@ use super::{
     ClassifiedRefusal, chain_profile_id, next_state, on_submit_and_click, run, run_classified,
     run_two, state_of, text_of, wif_refusal,
 };
-use crate::dom::element;
+use crate::dom::{element, result_panel};
+use crate::report_view::render;
+use anvil_wasm::report::{Badge, BadgeKind, InspectionReport, Row, Verdict};
 use wasm_bindgen::JsCast;
 use web_sys::Document;
 
@@ -37,6 +39,79 @@ pub fn wire(doc: &Document) {
     });
 }
 
+/// The kind-swap refusal (the round-21 finding), wired AFTER the
+/// shared invalidation (wire_all calls it there, the multisig
+/// refusal's ordering) and at the DOCUMENT level like it: the
+/// verdict must survive the invalidation's hide on the same event
+/// (a select-attached listener would run in the target phase, before
+/// the invalidation, and its render would be erased). The kind just
+/// switched to the secret one while the Data field holds
+/// secret-shaped text -- the paste must never ride the field's
+/// persistence (the kind-aware storage gate already refuses it), and
+/// the helping verdict names the situation and focuses the field's
+/// visible control.
+pub fn wire_kind_refusal(doc: &Document) {
+    for event in ["input", "change"] {
+        let doc_handle = doc.clone();
+        let target: web_sys::EventTarget = doc.clone().into();
+        crate::dom::listen(&target, event, move |raw: web_sys::Event| {
+            let doc = &doc_handle;
+            // The boot-time restore dispatches the restored kind's
+            // change; it renders no verdicts.
+            if crate::persist::restoring() {
+                return;
+            }
+            let Some(node) = raw.target() else {
+                return;
+            };
+            let Some(edited) = node.dyn_ref::<web_sys::Element>() else {
+                return;
+            };
+            // The kind select is the only switch that can re-class the
+            // Data field.
+            if edited.get_attribute("id").as_deref() != Some("verify-kind") {
+                return;
+            }
+            if super::text_of(doc, "verify-kind") != "WIF" {
+                return;
+            }
+            let data = super::text_of(doc, "verify-data");
+            if !data.is_empty() && anvil_wasm::key::is_secret_shaped_key(&data) {
+                refuse_secret_data(doc);
+            }
+        });
+    }
+}
+
+/// The Data field's helping verdict for a secret-shaped paste (D-2-6):
+/// the text stays in the field so it can be cleared or moved, the
+/// verdict promises nothing was stored, and the field's visible
+/// control (the password-style twin under the secret kind) takes the
+/// focus.
+fn refuse_secret_data(doc: &Document) {
+    let panel = result_panel(doc, "verify");
+    panel.set_class_name("result");
+    render(
+        &panel,
+        &InspectionReport {
+            heading: "The Data field holds a private key".into(),
+            badge: Badge::new(BadgeKind::Rejected, "Needs attention"),
+            rows: vec![Row::text("Refused field", "Data")],
+            evidence: vec![],
+            verdict: Verdict {
+                conclusion: "This looks like a private key in a field that may persist.".into(),
+                reason: "It will not be saved.".into(),
+                evidence: vec![
+                    "The text stays in the field so you can clear or move it; nothing from it was stored."
+                        .into(),
+                ],
+                next_action: "Clear it, or move it to the password-style field.".into(),
+            },
+        },
+    );
+    crate::dom::focus(doc, "verify-data-secret");
+}
+
 fn verify(doc: &Document) {
     let kind = text_of(doc, "verify-kind");
     let data = if kind == "WIF" {
@@ -46,10 +121,13 @@ fn verify(doc: &Document) {
     };
     let profile_id = chain_profile_id(doc);
     // The corrective names the expected encoding for the selected
-    // artifact type (D-2-6: the error's fix is type-specific).
+    // artifact type (D-2-6: the error's fix is type-specific). The
+    // transaction sentence states the hex RULE in plain words first
+    // (the round-14 finding: the visible reason must be actionable,
+    // not the engine's raw rejection), then the retry.
     let corrective = match kind.as_str() {
         "Transaction" => {
-            "Paste the transaction's complete hexadecimal encoding, then verify again."
+            "Transaction hex must contain only 0-9 and a-f (or A-F), with two characters per byte. Paste the transaction's complete hexadecimal encoding, then verify again."
         }
         "Address" => "Enter the address exactly as generated, then verify again.",
         "Redeem script" => "Enter the script's hexadecimal encoding, then verify again.",
@@ -59,15 +137,18 @@ fn verify(doc: &Document) {
     match kind.as_str() {
         "Transaction" => {
             run_two(doc, "verify", "verify-data", corrective, move |_doc| {
+                // The profile is explicit: the decode report derives
+                // every address-form output's address under it (D-2-2).
+                let profile = anvil_wasm::profile::parse_profile(&profile_id)?;
                 let decoded = anvil_wasm::tx::tx_decode_typed(&data)?;
                 let validity = anvil_wasm::tx::tx_validity_typed(&data);
                 // The artifact travels to Sign or Broadcast through the
                 // hidden carry field.
                 set_carry(_doc, &data);
-                let (state, label) = signature_action(&validity.signatures);
+                let (state, label) = anvil_wasm::tx::signature_action(&validity.signatures);
                 next_state(_doc, "verify", state, label);
                 Ok((
-                    anvil_wasm::tx::tx_decode_report(&decoded),
+                    anvil_wasm::tx::tx_decode_report(&decoded, profile),
                     anvil_wasm::tx::tx_validity_report(&validity),
                 ))
             });
@@ -123,27 +204,5 @@ fn set_carry(doc: &Document, artifact: &str) {
             .dyn_into::<web_sys::HtmlInputElement>()
             .expect("the artifact carry field is an input")
             .set_value(artifact);
-    }
-}
-
-fn signature_action(layer: &anvil_wasm::SignatureLayer) -> (&'static str, &'static str) {
-    use anvil_wasm::SignatureStatus;
-    let unknown = ("unknown", "Recheck transaction");
-    let anvil_wasm::SignatureLayer::PerInput(inputs) = layer else {
-        return unknown;
-    };
-    let mut signed = 0;
-    for input in inputs {
-        match input {
-            SignatureStatus::Unknown { reason: _ } => return unknown,
-            SignatureStatus::Signed { evidence: _ } => signed += 1,
-            SignatureStatus::Unsigned => {}
-        }
-    }
-    match (signed, inputs.len()) {
-        (_, 0) => unknown,
-        (0, _) => ("unsigned", "Sign transaction"),
-        (count, total) if count == total => ("signed", "Review broadcast"),
-        _ => ("incomplete", "Sign remaining inputs"),
     }
 }

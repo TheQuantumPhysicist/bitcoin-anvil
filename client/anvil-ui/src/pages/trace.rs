@@ -5,8 +5,8 @@
 //! (D-2-8).
 
 use super::{next_state, on_submit_and_click, text_of};
-use crate::rows::{FieldKind, GroupSpec, RowField};
-use anvil_wasm::script::{TraceInputError, script_trace_report, trace_with_source};
+use crate::rows::{CellGate, FieldKind, GroupSpec, RowField};
+use anvil_wasm::script::{TraceContext, TraceInputError, script_trace_report, trace_with_source};
 use wasm_bindgen::JsCast;
 use web_sys::Document;
 
@@ -27,6 +27,17 @@ pub static STACK_GROUP: GroupSpec = GroupSpec {
     fields: STACK_FIELDS,
     columns: "",
     hint_follows: None,
+    // The stack's blank cell is an empty byte vector (the round-12
+    // finding): the rows persist and restore, so a reloaded draft
+    // runs the same trace.
+    empty_cells_meaningful: true,
+    tag_clearing_fields: &[],
+    // The stack's cells are arbitrary byte vectors by design (the
+    // trace's raw data), never key material: no cell gate (the scope
+    // note at GroupSpec::cell_gate).
+    cell_gate: CellGate::None,
+    // The stack's order is the script's own: no move arrows.
+    reorder: None,
 };
 
 pub fn wire(doc: &Document) {
@@ -47,7 +58,13 @@ fn start(doc: &Document) {
     match trace_with_source(&script, &stack) {
         Ok(trace) => {
             panel.set_class_name("result");
-            super::render(&panel, &script_trace_report(&trace));
+            // The page's trace is standalone: script and initial
+            // stack, no transaction. The next action says so (the
+            // round-14 finding).
+            super::render(
+                &panel,
+                &script_trace_report(&trace, TraceContext::Standalone),
+            );
             next_state(doc, "trace", "finished", "Restart trace");
         }
         Err(TraceInputError::Script(error)) => super::fail(

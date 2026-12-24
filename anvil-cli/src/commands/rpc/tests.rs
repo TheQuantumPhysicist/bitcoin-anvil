@@ -24,6 +24,10 @@ const SIGNED_TX_HEX: &str = "0100000001eccf7e3034189b851985d871f91384b8ee357cd47
 const PREVOUT_SPEC: &str =
     "f2b3eb2deb76566e7324307cd47c35eeb88413f971d88519859b1834307ecfec:1:100000000";
 
+/// A getblockchaininfo answer whose chain matches the Mainnet profile:
+/// the pre-flight fixture for the `--yes` legs.
+const MAINNET_INFO_JSON: &str = r#"{"chain":"main","blocks":870000,"headers":870000,"bestblockhash":"0f9188f13cb7b2c71f2a335e3a4fc328bf5beb436012afca590b1a11466e2206","verificationprogress":1,"initialblockdownload":false}"#;
+
 /// One request the mock received.
 #[derive(Debug, Clone)]
 struct RecordedRequest {
@@ -40,17 +44,43 @@ struct MockNode {
 }
 
 impl MockNode {
-    /// Spawns the mock with one canned HTTP response for every request.
+    /// Spawns the mock answering every request with the same canned
+    /// HTTP response body.
     fn canned(response_status: u16, body: String) -> Self {
+        Self::serve(response_status, std::iter::repeat(body))
+    }
+
+    /// Spawns the mock with ONE scripted reply per request, in order:
+    /// request N gets reply N, where a reply is the JSON-RPC RESULT text
+    /// (wrapped in the success envelope exactly like `success` does; the
+    /// broadcast's pre-flight legs need a different answer per method).
+    /// A request beyond the script is a test bug: the accept loop
+    /// panics, the client sees the dropped connection, and the
+    /// request-count assertion fails loudly.
+    fn scripted(result_jsons: Vec<String>) -> Self {
+        let envelopes = result_jsons.into_iter().map(|result_json| {
+            format!("{{\"result\":{result_json},\"error\":null,\"id\":\"anvil-rpc\"}}")
+        });
+        Self::serve(200, envelopes)
+    }
+
+    /// The accept loop both constructors share: records the request,
+    /// answers it with the next scripted reply, one connection per
+    /// request.
+    fn serve(response_status: u16, replies: impl Iterator<Item = String> + Send + 'static) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let requests: Arc<Mutex<Vec<RecordedRequest>>> = Arc::new(Mutex::new(Vec::new()));
         let log = requests.clone();
+        let mut replies = replies;
         let handle = std::thread::spawn(move || {
             for stream in listener.incoming() {
                 let mut stream = stream.unwrap();
                 let request = read_request(&mut stream);
                 log.lock().unwrap().push(RecordedRequest { body: request });
+                let body = replies
+                    .next()
+                    .expect("the test scripted one reply per request");
                 let response = format!(
                     "HTTP/1.1 {response_status} OK\r\nContent-Length: {}\r\n\r\n{body}",
                     body.len()
@@ -123,14 +153,18 @@ fn cookie_file(content: &str, tag: &str) -> std::path::PathBuf {
 
 /// Writes a config file naming the mock, with cookie auth.
 fn cookie_config(mock: &MockNode, tag: &str) -> std::path::PathBuf {
+    cookie_config_at(mock.addr.ip().to_string(), mock.addr.port(), tag)
+}
+
+/// Writes a cookie-auth config naming an arbitrary host and port (the
+/// unreachable-node leg points one at a port nothing listens on).
+fn cookie_config_at(host: String, port: u16, tag: &str) -> std::path::PathBuf {
     let cookie = cookie_file("__cookie__:deadbeef", tag);
     let path = std::env::temp_dir().join(format!("anvil-cli-rpc-cfg-{tag}-{}", std::process::id()));
     std::fs::write(
         &path,
         format!(
-            r#"{{"host": "{}", "port": {}, "auth": {{"mode": "cookie-file", "path": {:?}}}}}"#,
-            mock.addr.ip(),
-            mock.addr.port(),
+            r#"{{"host": "{host}", "port": {port}, "auth": {{"mode": "cookie-file", "path": {:?}}}}}"#,
             cookie
         ),
     )
@@ -229,7 +263,7 @@ fn utxos_reports_exact_sats_script_type_and_confirmations() {
         output.stdout
     );
     assert!(
-        output.stdout.contains("script type: P2pkh"),
+        output.stdout.contains("script type: P2PKH"),
         "{}",
         output.stdout
     );
@@ -355,13 +389,18 @@ fn broadcast_dry_run_touches_no_socket() {
 }
 
 #[test]
-fn broadcast_yes_sends_exactly_once_and_prints_the_txid() {
-    // Core 32 answers sendrawtransaction with the accepted txid as a JSON
-    // string (pinned regtest evidence). The mock echoes an id distinct
-    // from the fixture's locally computed one, so the assertion proves
-    // the outcome line carries the NODE's answer, not the local txid.
+fn broadcast_yes_tests_the_connection_then_sends_exactly_once() {
+    // Core 32 answers sendrawtransaction with the accepted txid as a
+    // JSON string (pinned regtest evidence). The mock scripts the
+    // pre-flight's getblockchaininfo FIRST (chain matching the Mainnet
+    // profile), then the send. The echoed id is distinct from the
+    // fixture's locally computed one, so the assertion proves the
+    // outcome line carries the NODE's answer, not the local txid.
     let node_echo = "d701a7b74c8061d16924363f9029defdb556e4f2ab82ec5cfab3bf60cbb8b1e2";
-    let mock = MockNode::success(&format!(r#""{node_echo}""#));
+    let mock = MockNode::scripted(vec![
+        MAINNET_INFO_JSON.to_owned(),
+        format!(r#""{node_echo}""#),
+    ]);
     let config = cookie_config(&mock, "yes");
     let run = broadcast(RpcBroadcastArgs {
         tx: SIGNED_TX_HEX.to_owned(),
@@ -372,6 +411,18 @@ fn broadcast_yes_sends_exactly_once_and_prints_the_txid() {
     });
     let output = run.unwrap();
     assert_eq!(output.exit_code, 0);
+    // The pre-flight's verdict and destination facts print with the
+    // report: the send was tested first, by construction.
+    assert!(
+        output.stdout.contains("connection check: passed"),
+        "{}",
+        output.stdout
+    );
+    assert!(
+        output.stdout.contains("chain reported: main"),
+        "{}",
+        output.stdout
+    );
     assert!(output.stdout.contains("outcome: sent"), "{}", output.stdout);
     assert!(
         output.stdout.contains(&format!("sent txid: {node_echo}")),
@@ -379,18 +430,120 @@ fn broadcast_yes_sends_exactly_once_and_prints_the_txid() {
         output.stdout
     );
     let received = mock.received();
-    assert_eq!(received.len(), 1);
+    assert_eq!(received.len(), 2);
     assert!(
-        received[0]
-            .body
-            .contains(r#""method":"sendrawtransaction""#),
+        received[0].body.contains(r#""method":"getblockchaininfo""#),
         "{}",
         received[0].body
     );
     assert!(
-        received[0].body.contains(SIGNED_TX_HEX),
+        received[1]
+            .body
+            .contains(r#""method":"sendrawtransaction""#),
+        "{}",
+        received[1].body
+    );
+    assert!(
+        received[1].body.contains(SIGNED_TX_HEX),
+        "{}",
+        received[1].body
+    );
+}
+
+#[test]
+fn broadcast_preflight_mismatch_refuses_and_sends_nothing() {
+    // The node answers the pre-flight with a foreign chain: the
+    // broadcast is refused (exit 3, the report still printed) and the
+    // mock never sees sendrawtransaction.
+    let mock = MockNode::scripted(vec![String::from(
+        r#"{"chain":"test","blocks":0,"headers":0,"bestblockhash":"h","initialblockdownload":false}"#,
+    )]);
+    let config = cookie_config(&mock, "yes-mismatch");
+    let run = broadcast(RpcBroadcastArgs {
+        tx: SIGNED_TX_HEX.to_owned(),
+        profile: ChainProfile::Mainnet,
+        config: config_arg(&config),
+        prevout: vec![PREVOUT_SPEC.to_owned()],
+        yes: true,
+    });
+    let output = run.unwrap();
+    assert_eq!(output.exit_code, 3);
+    assert!(
+        output.stdout.contains("outcome: refused (nothing sent)"),
+        "{}",
+        output.stdout
+    );
+    assert!(
+        output
+            .stdout
+            .contains("refusal: chain mismatch (the node runs test, the profile requires main)"),
+        "{}",
+        output.stdout
+    );
+    assert!(
+        output
+            .stdout
+            .contains("next action: run anvil rpc check --profile Mainnet for the full probe"),
+        "{}",
+        output.stdout
+    );
+    // The typed refusal in the machine channel.
+    assert!(
+        output.stderr.contains(r#""reason": "chain_mismatch""#),
+        "{}",
+        output.stderr
+    );
+    let received = mock.received();
+    assert_eq!(received.len(), 1);
+    assert!(
+        received[0].body.contains(r#""method":"getblockchaininfo""#),
         "{}",
         received[0].body
+    );
+}
+
+#[test]
+fn broadcast_preflight_unreachable_refuses_and_sends_nothing() {
+    // The config names a port nothing listens on: the pre-flight cannot
+    // verify the destination, the broadcast refuses with the report
+    // printed, and no request can exist anywhere.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let dead = listener.local_addr().unwrap();
+    drop(listener);
+    let config = cookie_config_at(dead.ip().to_string(), dead.port(), "yes-dead");
+    let run = broadcast(RpcBroadcastArgs {
+        tx: SIGNED_TX_HEX.to_owned(),
+        profile: ChainProfile::Mainnet,
+        config: config_arg(&config),
+        prevout: vec![PREVOUT_SPEC.to_owned()],
+        yes: true,
+    });
+    let output = run.unwrap();
+    assert_eq!(output.exit_code, 3);
+    assert!(
+        output.stdout.contains("outcome: refused (nothing sent)"),
+        "{}",
+        output.stdout
+    );
+    assert!(
+        output
+            .stdout
+            .contains("refusal: the node could not be reached or verified"),
+        "{}",
+        output.stdout
+    );
+    assert!(output.stdout.contains("detail: "), "{}", output.stdout);
+    assert!(
+        output
+            .stdout
+            .contains("next action: run anvil rpc check --profile Mainnet for the full probe"),
+        "{}",
+        output.stdout
+    );
+    assert!(
+        output.stderr.contains(r#""reason": "unreachable""#),
+        "{}",
+        output.stderr
     );
 }
 

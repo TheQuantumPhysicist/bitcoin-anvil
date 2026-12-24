@@ -31,8 +31,8 @@ Exit code: 0 iff zero undocumented mismatches and zero fixture drift.
 
 Relationship to other components: `demo/fixtures/` is the immutable
 comparison substrate (34 captured Coinbin cases, provenance per case) and is
-never modified by the harness; `docs/PARITY_MATRIX.md` is where the verdicts
-land as `harness-verified` annotations; `docs/TEST_PLAN.md` section 7
+never modified by the harness; `TRACKS.md` (Feature parity status) is where the verdicts
+land as `harness-verified` annotations; `README.md Test` section 7
 describes the differential-testing doctrine this harness executes.
 
 Not part of Anvil: this directory is demo tooling, not a workspace crate,

@@ -438,13 +438,31 @@ fn randomized_ops_are_pure_and_decodable(random_seed: u64) {
         let op = &ops[random_range(&mut rng, 0..ops.len())];
         // Apply with in-range random indices via the fixed-arg suite on a
         // padded copy when the random transaction is too small for the fixed
-        // indices.
+        // indices. A random transaction's outputs may also sum over the
+        // consensus MAX_MONEY cap: the money-cap refusal is the engine's
+        // honest verdict there (the cap tests pin its shape), not a broken
+        // op -- purity still holds on the refusal path and is asserted. Any
+        // other refusal fails the test loudly.
         let target = if tx.input.len() >= 3 && tx.output.len() >= 3 {
             tx.clone()
         } else {
             three_by_three()
         };
-        let outcome = op.apply(&target, &[0]).unwrap();
+        let outcome = match op.apply(&target, &[0]) {
+            Err(EditError::OutputSumAboveMaxMoney {
+                total_sats: _,
+                max_sats: _,
+            }) => {
+                assert_eq!(
+                    bitcoin::consensus::serialize(&tx),
+                    before,
+                    "{op:?} must not mutate its input"
+                );
+                continue;
+            }
+            Err(error) => panic!("the random op refused: {error:?}"),
+            Ok(outcome) => outcome,
+        };
         assert!(
             deserialize::<Transaction>(&bitcoin::consensus::serialize(&outcome.transaction))
                 .is_ok()

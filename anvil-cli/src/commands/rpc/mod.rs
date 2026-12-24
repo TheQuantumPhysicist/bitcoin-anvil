@@ -14,8 +14,9 @@ use crate::cli::{
 use crate::error::CliError;
 use crate::output::{self, Output};
 use crate::reports::{
-    FeeReport, RpcBroadcastInput, RpcBroadcastOutcome, RpcBroadcastOutput, RpcBroadcastReport,
-    RpcBroadcastWarning, RpcCheckReport, RpcFeeReport, RpcUtxoRow, RpcUtxoState, RpcUtxosReport,
+    FeeReport, RpcBroadcastInput, RpcBroadcastOutcome, RpcBroadcastOutput, RpcBroadcastRefusal,
+    RpcBroadcastReport, RpcBroadcastWarning, RpcCheckReport, RpcFeeReport, RpcUtxoRow,
+    RpcUtxoState, RpcUtxosReport,
 };
 use anvil_chain::ChainProfile;
 use anvil_core::DustCheck;
@@ -42,24 +43,9 @@ pub fn run(command: RpcCommand) -> Result<Output, CliError> {
 /// exit of `tx validate`, because the report IS the refusal's content.
 pub fn check(args: RpcCheckArgs) -> Result<Output, CliError> {
     let config = load_config(&args.config)?;
-    let port = config.effective_port(args.profile);
     let client = build_client(&config, args.profile)?;
-    let info = get_blockchain_info(&client).map_err(rpc_failure)?;
-    let chain_expected = expected_chain_name(args.profile);
-    let chains_match = info.chain == chain_expected;
-    let report = RpcCheckReport {
-        profile: args.profile.to_string(),
-        host: config.host.clone(),
-        port,
-        chain_expected: chain_expected.to_owned(),
-        chain_reported: info.chain,
-        chains_match,
-        blocks: info.blocks,
-        headers: info.headers,
-        best_block_hash: info.bestblockhash,
-        initial_block_download: info.initial_block_download,
-    };
-    let exit_code = if chains_match {
+    let report = chain_probe(&client, &config, args.profile).map_err(rpc_failure)?;
+    let exit_code = if report.chains_match {
         output::EXIT_OK
     } else {
         output::EXIT_VALIDATION_FAILED
@@ -69,6 +55,32 @@ pub fn check(args: RpcCheckArgs) -> Result<Output, CliError> {
         output::json(&report)?,
         exit_code,
     ))
+}
+
+/// The check machinery one level below the commands: one
+/// getblockchaininfo over the given connection, the check report.
+/// Shared by `anvil rpc check` and the broadcast's pre-flight (the
+/// broadcast then reuses the same verified connection for the send).
+fn chain_probe(
+    client: &Client,
+    config: &Config,
+    profile: ChainProfile,
+) -> Result<RpcCheckReport, RpcError> {
+    let info = get_blockchain_info(client)?;
+    let chains_match = info.chain == expected_chain_name(profile);
+    let report = RpcCheckReport {
+        profile: profile.to_string(),
+        host: config.host.clone(),
+        port: config.effective_port(profile),
+        chain_expected: expected_chain_name(profile).to_owned(),
+        chain_reported: info.chain,
+        chains_match,
+        blocks: info.blocks,
+        headers: info.headers,
+        best_block_hash: info.bestblockhash,
+        initial_block_download: info.initial_block_download,
+    };
+    Ok(report)
 }
 
 /// `anvil rpc utxos`: one gettxout per outpoint, one typed row per answer.
@@ -158,8 +170,12 @@ pub fn fee(args: RpcFeeArgs) -> Result<Output, CliError> {
 
 /// `anvil rpc broadcast`: the explicit flow. WITHOUT `--yes` the summary
 /// is computed offline and nothing is sent -- no client, no socket, exit
-/// 0. WITH `--yes` the exact same report is built, then the transaction
-/// is sent once, and the outcome line names the txid.
+/// 0. WITH `--yes` the exact same report is built, then the pre-flight
+/// connection check (the check machinery's one getblockchaininfo) runs
+/// BEFORE the send: an unreachable node or a chain mismatch refuses the
+/// broadcast (typed refusal, exit 3, the report still printed, nothing
+/// on the wire); on a verified matching node the transaction is sent
+/// once, and the outcome line names the txid.
 pub fn broadcast(args: RpcBroadcastArgs) -> Result<Output, CliError> {
     let hex_tx = crate::commands::read_input(&args.tx)?;
     let hex_tx = hex_tx.trim().to_owned();
@@ -237,20 +253,20 @@ pub fn broadcast(args: RpcBroadcastArgs) -> Result<Output, CliError> {
         .collect::<Result<Vec<_>, CliError>>()?;
 
     let outcome = if args.yes {
-        // The ONLY send in the product: after the summary is built, one
-        // explicit user-flagged call. The outcome carries the node's
-        // echoed txid (its acceptance token, parsed strictly by
-        // anvil-rpc); the summary's txid above stays the locally
-        // computed one.
-        let config = load_config(&args.config)?;
-        let client = build_client(&config, args.profile)?;
-        let sent_txid = send_raw_transaction(&client, &hex_tx).map_err(rpc_failure)?;
-        RpcBroadcastOutcome::Sent {
-            txid: sent_txid.to_string(),
-        }
+        send_with_preflight(&args, &hex_tx)?
     } else {
         // No client is constructed: the dry run cannot touch a socket.
         RpcBroadcastOutcome::DryRun
+    };
+    let exit_code = match &outcome {
+        // A refused send is a verdict (the report IS the refusal's
+        // content), not a crash: exit 3, the tx-validate class.
+        RpcBroadcastOutcome::Refused { refusal: _ } => output::EXIT_VALIDATION_FAILED,
+        RpcBroadcastOutcome::DryRun
+        | RpcBroadcastOutcome::Sent {
+            txid: _,
+            preflight: _,
+        } => output::EXIT_OK,
     };
 
     let report = RpcBroadcastReport {
@@ -269,8 +285,46 @@ pub fn broadcast(args: RpcBroadcastArgs) -> Result<Output, CliError> {
     Ok(Output::with_verdict(
         crate::human::rpc_broadcast(&report),
         output::json(&report)?,
-        output::EXIT_OK,
+        exit_code,
     ))
+}
+
+/// The `--yes` send path: the pre-flight connection check runs the check
+/// machinery's one getblockchaininfo BEFORE the one sendrawtransaction,
+/// over the same verified connection. The check failing is never an
+/// error that skips the report: it IS the typed refusal outcome, and the
+/// caller prints the full report with nothing sent.
+fn send_with_preflight(
+    args: &RpcBroadcastArgs,
+    hex_tx: &str,
+) -> Result<RpcBroadcastOutcome, CliError> {
+    let config = load_config(&args.config)?;
+    let client = build_client(&config, args.profile)?;
+    let preflight = match chain_probe(&client, &config, args.profile) {
+        Ok(report) => report,
+        Err(error) => {
+            return Ok(RpcBroadcastOutcome::Refused {
+                refusal: RpcBroadcastRefusal::Unreachable {
+                    detail: error.to_string(),
+                },
+            });
+        }
+    };
+    if !preflight.chains_match {
+        return Ok(RpcBroadcastOutcome::Refused {
+            refusal: RpcBroadcastRefusal::ChainMismatch { preflight },
+        });
+    }
+    // The ONLY send in the product: one explicit user-flagged call, on
+    // a node whose chain the pre-flight just verified. The outcome
+    // carries the node's echoed txid (its acceptance token, parsed
+    // strictly by anvil-rpc); the summary's txid stays the locally
+    // computed one.
+    let sent_txid = send_raw_transaction(&client, hex_tx).map_err(rpc_failure)?;
+    Ok(RpcBroadcastOutcome::Sent {
+        txid: sent_txid.to_string(),
+        preflight,
+    })
 }
 
 /// Reads and parses the config file. An unreadable file is I/O (4); a

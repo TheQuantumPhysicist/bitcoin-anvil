@@ -1,16 +1,13 @@
 /target
 client/target
 
+# Do not add random md files. It's important to maintain organized md files that humans can read when needed. Machine files are not committed in general.
 *.md
 !README.md
 !LICENSE.md
 !INVARIANTS.md
 !DESIGN.md
-!SECURITY.md
-!AGENTS.md
-# Project documentation is tracked; root state docs stay uncommitted.
-!docs/**/*.md
-!demo/**/*.md
+!demo/e2e/VERIFY-BROWSER.md
 */CLAUDE.md
 .agents/
 .claude/
@@ -47,3 +44,11 @@ client/anvil-ui/build/
 # Trunk's generated site (wasm + glue js + copied assets): build output,
 # rebuilt by `trunk build --release`; kept on disk, not tracked.
 client/anvil-ui/dist/
+
+# UI release packages (build-tools/package-ui.sh): generated package trees
+# + zips, rebuilt by the script; kept on disk, not tracked.
+build-tools/out/
+
+# The e2e server's bytecode cache: regenerable by the interpreter;
+# kept on disk, not tracked.
+**/__pycache__/

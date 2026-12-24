@@ -384,7 +384,7 @@ pub enum ReplayVerdictReport {
     ReplayablePair,
     /// Shared outpoints and the candidate carries at least one mark.
     /// STRUCTURAL ONLY: the chain-restriction effect stays unverified
-    /// (docs/CHAIN_PROFILES.md).
+    /// (DESIGN.md Chain profiles).
     Marked {
         /// Which marks the candidate carries.
         coverage: MarkCoverageReport,
@@ -1078,18 +1078,146 @@ pub enum RpcBroadcastWarning {
     },
 }
 
-/// The broadcast outcome: the dry run, or the node's acceptance.
+/// The broadcast outcome: the dry run, the pre-flight-refused send, or
+/// the node's acceptance.
 #[derive(Debug, serde::Serialize)]
 #[serde(tag = "outcome", rename_all = "snake_case")]
 pub enum RpcBroadcastOutcome {
     /// Nothing was sent; no byte reached any socket.
     DryRun,
-    /// The node accepted the transaction.
+    /// The node accepted the transaction after the pre-flight
+    /// connection check passed.
     Sent {
         /// The node's echoed txid (its acceptance token:
         /// sendrawtransaction's reply, parsed strictly as a Txid), not a
         /// locally computed one; the report's summary `txid` field stays
         /// the locally computed one.
         txid: String,
+        /// The pre-flight connection check that approved the send (the
+        /// same report `anvil rpc check` builds).
+        preflight: RpcCheckReport,
+    },
+    /// The pre-flight connection check refused the send: nothing was
+    /// sent.
+    Refused {
+        /// Why the destination was not verified.
+        refusal: RpcBroadcastRefusal,
+    },
+}
+
+/// The typed pre-flight refusal of `anvil rpc broadcast --yes`: the
+/// destination was not verified, so nothing left the machine.
+#[derive(Debug, serde::Serialize)]
+#[serde(tag = "reason", rename_all = "snake_case")]
+pub enum RpcBroadcastRefusal {
+    /// The node answered the pre-flight with a chain other than the
+    /// profile requires; the check report rides as the evidence.
+    ChainMismatch {
+        /// The pre-flight's check report (its chains_match is false by
+        /// construction).
+        preflight: RpcCheckReport,
+    },
+    /// No valid getblockchaininfo came back: the node was unreachable,
+    /// refused the credentials, or answered unusable bytes. The
+    /// failure's own message rides as the evidence.
+    Unreachable {
+        /// The failed pre-flight call's own message.
+        detail: String,
+    },
+}
+
+/// `anvil network electrum-fetch` report: the server, the transport and
+/// verification mode, the first-use pin when one was recorded, and one
+/// row per requested transaction.
+#[derive(Debug, serde::Serialize)]
+pub struct ElectrumFetchReport {
+    /// The server, normalized `host:port`.
+    pub server: String,
+    /// The transport and verification mode the flags chose.
+    pub transport: ElectrumTransportMode,
+    /// The pin recorded on a TOFU first connect, when it happened.
+    pub new_pin: Option<ElectrumPinReport>,
+    /// One row per requested transaction, request order.
+    pub rows: Vec<ElectrumFetchRow>,
+}
+
+/// The transport and verification mode of the fetch.
+#[derive(Debug, serde::Serialize)]
+#[serde(tag = "transport", rename_all = "snake_case")]
+pub enum ElectrumTransportMode {
+    /// TLS with the named certificate policy.
+    Tls {
+        /// The certificate policy.
+        verification: ElectrumVerificationReport,
+    },
+    /// Plaintext TCP: nothing to verify.
+    Plain,
+}
+
+/// The TLS certificate policy, for the report.
+#[derive(Debug, Clone, Copy, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ElectrumVerificationReport {
+    /// Trust on first use, pinned in the known-hosts store.
+    Tofu,
+    /// Pinned to an explicit certificate file.
+    PinnedCert,
+    /// Not verified (the honest flag): encrypted, unauthenticated.
+    Unverified,
+}
+
+/// The first-use pin worth announcing: the recorded fingerprint and
+/// whether the same certificate verified against the public roots.
+#[derive(Debug, serde::Serialize)]
+pub struct ElectrumPinReport {
+    /// The SHA-256 fingerprint, hex.
+    pub fingerprint: String,
+    /// Whether the certificate chains to a public root (a self-signed
+    /// server's does not).
+    pub publicly_verified: bool,
+}
+
+/// One requested transaction's outcome.
+#[derive(Debug, serde::Serialize)]
+pub struct ElectrumFetchRow {
+    /// The requested txid (display order).
+    pub txid: String,
+    /// Fetched or failed, with the cause.
+    pub state: ElectrumFetchState,
+}
+
+/// One fetch outcome: the raw hex, or the typed failure.
+#[derive(Debug, serde::Serialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum ElectrumFetchState {
+    /// The server returned the transaction: the raw hex, txid-checked.
+    Fetched {
+        /// The raw transaction hex.
+        raw_hex: String,
+    },
+    /// The server refused or answered off-target; the batch continued.
+    Failed {
+        /// Why the item failed.
+        cause: ElectrumFetchCauseRow,
+    },
+}
+
+/// The per-item failure causes.
+#[derive(Debug, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ElectrumFetchCauseRow {
+    /// The server answered with a JSON-RPC error object.
+    Rpc {
+        /// The JSON-RPC error code the server sent.
+        code: i64,
+        /// The server's error message, quoted as-is.
+        message: String,
+    },
+    /// The result field was not decodable transaction hex.
+    NotTransactionHex,
+    /// The decoded transaction's txid is not the requested one.
+    WrongTransaction {
+        /// The txid of what the server actually sent.
+        actual_txid: String,
     },
 }

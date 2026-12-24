@@ -4,9 +4,12 @@
 //! path its CLI command uses).
 //!
 //! - Pure adaptor functions: plain Rust in, engine types and verdicts
-//!   out. No session, no storage, no network (spec section 2). The
-//!   network module shapes requests and names its unavailability in
-//!   the browser build; it never dials.
+//!   out. No session, no storage, no engine-owned network access (the
+//!   engine never dials on its own). The ONE user-clicked exception
+//!   is the browser's own fetch, which the explorer fetch (one GET)
+//!   and the Broadcast page's two actions (the destination probe and
+//!   the send) run through `web-sys`, always to a user-named endpoint
+//!   and only on that click.
 //! - Two doors per capability:
 //!   - the typed door (`*_typed`): plain Rust types, used by the
 //!     `anvil-ui` DOM wiring in-process and by the native tests;
@@ -34,12 +37,14 @@ pub mod analysis;
 pub mod build;
 pub mod doors;
 pub mod error;
+pub mod explorer;
 pub mod key;
 pub mod network;
 pub mod profile;
 pub mod psbt;
 pub mod report;
 pub mod script;
+pub mod seed;
 pub mod sighash;
 pub mod sign;
 pub mod support;

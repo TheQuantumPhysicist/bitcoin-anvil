@@ -15,6 +15,62 @@ pub fn widen(n: usize) -> u64 {
     u64::try_from(n).expect("usize fits u64 on every supported platform")
 }
 
+/// Groups an exact sat amount with thousands separators for
+/// user-facing text ("1234567" becomes "1,234,567"): pure integer
+/// digit grouping, so the value stays an exact integer and only the
+/// display groups it (D-1-5).
+pub fn grouped(value_sat: u64) -> String {
+    let digits = value_sat.to_string();
+    let mut grouped = String::with_capacity(digits.len() + digits.len() / 3);
+    for (position, digit) in digits.chars().enumerate() {
+        if position > 0 && (digits.len() - position).is_multiple_of(3) {
+            grouped.push(',');
+        }
+        grouped.push(digit);
+    }
+    grouped
+}
+
+/// The fee rate as exact two-decimal text ("1.05"), floored at the
+/// hundredth: integer math over the engine's `FeeRate` (fee over the
+/// virtual size, itself the BIP 141 weight/4 ceil), never a float
+/// (D-1-5). `None` only for a zero vsize, which a real transaction
+/// never has.
+pub fn fee_rate_hundredths_text(fee_sat: u64, vsize: u64) -> Option<String> {
+    let rate = anvil_core::FeeRate::new(fee_sat, vsize)?;
+    let hundredths = rate.satoshis().checked_mul(100)? / rate.virtual_bytes();
+    Some(format!("{}.{:02}", hundredths / 100, hundredths % 100))
+}
+
+/// One fee figure's dual-unit user-facing form: exact grouped sats
+/// plus the rate per virtual byte ("1,234 sats (1.05 sats/vByte)").
+pub fn fee_line_text(fee_sat: u64, vsize: u64) -> String {
+    let rate = fee_rate_hundredths_text(fee_sat, vsize).unwrap_or_else(|| "unavailable".into());
+    format!("{} sats ({} sats/vByte)", grouped(fee_sat), rate)
+}
+
+/// The honesty label for a fee RATE computed over an unsigned
+/// transaction's size: signing adds signatures, so the signed size is
+/// larger and the rate is an estimate. The sats figure stays exact.
+/// One phrasing, one path: the build report's evidence and the fee
+/// reports' Fee rows share this constant (the round-14 finding); a
+/// Conclusion never carries it (the round-15 finding).
+pub const UNSIGNED_SIZE_ESTIMATE: &str =
+    "estimated: the unsigned size; the signed transaction is larger";
+
+/// The dual-unit fee line whose rate rides an unsigned size: exact
+/// grouped sats, the rate labeled with the shared estimate phrase
+/// ("1,234 sats (1.05 sats/vByte, estimated: the unsigned size; the
+/// signed transaction is larger)").
+pub fn unsigned_fee_line_text(fee_sat: u64, vsize: u64) -> String {
+    let rate = fee_rate_hundredths_text(fee_sat, vsize).unwrap_or_else(|| "unavailable".into());
+    format!(
+        "{} sats ({} sats/vByte, {UNSIGNED_SIZE_ESTIMATE})",
+        grouped(fee_sat),
+        rate
+    )
+}
+
 /// Narrows a boundary index back to the engine's `usize`.
 ///
 /// Fallible inverse of [`widen`]; a 64-bit index on a narrow platform
@@ -88,4 +144,26 @@ macro_rules! wasm_door {
             $crate::support::to_js(&report)
         }
     };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn grouping_inserts_thousands_separators_only() {
+        assert_eq!(grouped(0), "0");
+        assert_eq!(grouped(999), "999");
+        assert_eq!(grouped(1_000), "1,000");
+        assert_eq!(grouped(12_345), "12,345");
+        assert_eq!(grouped(123_456_789), "123,456,789");
+    }
+
+    #[test]
+    fn the_rate_text_is_exact_two_decimal_floor() {
+        assert_eq!(fee_rate_hundredths_text(1_000, 126), Some("7.93".into()));
+        assert_eq!(fee_rate_hundredths_text(0, 100), Some("0.00".into()));
+        assert_eq!(fee_rate_hundredths_text(1_000, 0), None);
+        assert_eq!(fee_line_text(1_000, 126), "1,000 sats (7.93 sats/vByte)");
+    }
 }

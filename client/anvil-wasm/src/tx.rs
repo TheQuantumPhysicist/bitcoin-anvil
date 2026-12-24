@@ -6,7 +6,10 @@
 
 use crate::error::WasmError;
 use crate::report::{Badge, BadgeKind, EvidenceGroup, InspectionReport, Row, Verdict};
-use crate::support::{narrow, parse_raw, parse_tx_hex, tx_to_hex, widen};
+use crate::support::{
+    fee_line_text, narrow, parse_raw, parse_tx_hex, tx_to_hex, unsigned_fee_line_text, widen,
+};
+use anvil_chain::ChainProfile;
 use anvil_core::{
     DustCheck, FeeEstimate, FeeRate, ParseStatus, SignatureEvidence, SignatureLayer,
     SignatureStatus, SignatureUnknownReason, StructuralIssue, StructuralStatus, StructureError,
@@ -221,6 +224,50 @@ pub fn tx_validity_typed(tx_hex: &str) -> ValidityReport {
     validity_hex(tx_hex)
 }
 
+/// Whether any input lacks signature material: the engine's own
+/// completeness distinction, read from the layered validity's
+/// per-input statuses. An unsigned transaction's size is not final
+/// (signing grows it), so a fee rate over it is an estimate; a
+/// transaction whose every input carries signature material sizes
+/// exactly. A layer that never ran is treated as unfinished.
+pub fn unsigned_inputs_present(tx_hex: &str) -> bool {
+    match &validity_hex(tx_hex).signatures {
+        SignatureLayer::PerInput(statuses) => statuses.iter().any(|status| match status {
+            SignatureStatus::Unsigned => true,
+            SignatureStatus::Signed { evidence: _ } | SignatureStatus::Unknown { reason: _ } => {
+                false
+            }
+        }),
+        SignatureLayer::NotReached => true,
+    }
+}
+
+/// The verify page's next step from the signature layer: one pure
+/// decision over the per-input statuses, so the UI only renders it.
+/// Any unclassifiable input, an empty input list, or a layer that
+/// never ran is "unknown"; all-signed is "signed"; none signed is
+/// "unsigned"; a mix is "incomplete".
+pub fn signature_action(layer: &SignatureLayer) -> (&'static str, &'static str) {
+    let unknown = ("unknown", "Recheck transaction");
+    let SignatureLayer::PerInput(inputs) = layer else {
+        return unknown;
+    };
+    let mut signed = 0;
+    for status in inputs {
+        match status {
+            SignatureStatus::Unknown { reason: _ } => return unknown,
+            SignatureStatus::Signed { evidence: _ } => signed += 1,
+            SignatureStatus::Unsigned => {}
+        }
+    }
+    match (signed, inputs.len()) {
+        (_, 0) => unknown,
+        (0, _) => ("unsigned", "Sign transaction"),
+        (count, total) if count == total => ("signed", "Review broadcast"),
+        _ => ("incomplete", "Sign remaining inputs"),
+    }
+}
+
 pub fn counts(inputs: usize, outputs: usize) -> String {
     format!("Inputs: {inputs}, outputs: {outputs}")
 }
@@ -277,10 +324,23 @@ pub fn authorization_rows(
         .iter()
         .map(|p| p.as_ref().map(|out| out.value_sats))
         .collect();
-    rows.push(match tx_fee_typed(hex, &values)?.0 {
-        FeeEstimate::Exact(amount) => Row::sats("Fee (sats)", amount.to_sat()),
+    // The sign spending summary's fee figure carries both units (sats
+    // plus sats/vByte) when it is exact, and names what is missing when
+    // it is not (D-2-5).
+    let (estimate, vsize, _rate) = tx_fee_typed(hex, &values)?;
+    rows.push(match estimate {
+        FeeEstimate::Exact(amount) => {
+            // The sats figure is exact; the rate is labeled estimated
+            // exactly where the size it divides is not final (the
+            // build report's own distinction, the round-14 finding).
+            if unsigned_inputs_present(hex) {
+                Row::text("Fee", unsigned_fee_line_text(amount.to_sat(), vsize))
+            } else {
+                Row::text("Fee", fee_line_text(amount.to_sat(), vsize))
+            }
+        }
         FeeEstimate::Unknown { missing_count: _ } => {
-            Row::text("Fee (sats)", "Unknown: missing previous output values")
+            Row::text("Fee", "Unknown: missing previous output values")
         }
     });
     Ok(rows)
@@ -555,8 +615,19 @@ pub fn tx_replay_mark_typed(
 
 // --- report formation (pure; the UI renders these verbatim) ---------------
 
+/// One evidence group's or row's human label: the group's noun with
+/// the raw zero-based index (Bitcoin convention: the first input is
+/// input 0, the first output is vout 0; the displayed index IS the
+/// protocol index everywhere).
+pub fn human_index_label(noun: &str, index: usize) -> String {
+    format!("{noun} {index}")
+}
+
 /// The decode report as an inspection report (D-2-4).
-pub fn tx_decode_report(report: &anvil_core::DecodeReport) -> InspectionReport {
+pub fn tx_decode_report(
+    report: &anvil_core::DecodeReport,
+    profile: anvil_chain::ChainProfile,
+) -> InspectionReport {
     let mut evidence = Vec::new();
     for (index, input) in report.inputs.iter().enumerate() {
         let mut rows = vec![
@@ -579,20 +650,24 @@ pub fn tx_decode_report(report: &anvil_core::DecodeReport) -> InspectionReport {
             },
         ));
         if !input.witness_items.is_empty() {
+            rows.push(Row::text(
+                "Witness stack",
+                format!("{} items", input.witness_items.len()),
+            ));
             for (item, data) in input.witness_items.iter().enumerate() {
                 rows.push(Row::hex(format!("Witness item {item}"), data.clone()));
             }
         }
-        evidence.push(EvidenceGroup::new(format!("Input {index}"), rows));
+        evidence.push(EvidenceGroup::new(human_index_label("Input", index), rows));
     }
     for (index, output) in report.outputs.iter().enumerate() {
         evidence.push(EvidenceGroup::new(
-            format!("Output {index}"),
+            human_index_label("Output", index),
             vec![
                 Row::sats("Value", output.value.to_sat()),
                 Row::hex("scriptPubKey", output.script_pubkey_hex.clone()),
                 Row::asm("scriptPubKey asm", output.script_pubkey_asm.clone()),
-                Row::text("Script type", output.script_class.to_string()),
+                Row::text("Type", output_type_text(output, profile)),
             ],
         ));
     }
@@ -614,9 +689,60 @@ pub fn tx_decode_report(report: &anvil_core::DecodeReport) -> InspectionReport {
             conclusion: "The bytes decode into a well-formed transaction; this is a reading, not a validation.".into(),
             reason: "Every field parsed within the consensus encoding; no claim is made about signatures or policy.".into(),
             evidence: vec![format!("txid {}", report.txid), counts(report.inputs.len(), report.outputs.len())],
-            next_action: "Verify the transaction before signing or broadcasting it.".into(),
+            next_action: "The encoding and structure check out here; spend validity needs the spent outputs and signatures. Sign the inputs, then review the fee and each signature before broadcasting."
+                .into(),
         },
     }
+}
+
+/// One output's Type row: the classified script type, plus the address
+/// it pays under the report's chain profile when the script is an
+/// address form. P2SH and P2WSH name the missing spend condition: the
+/// script hash commits to a redeem/witness script the transaction does
+/// not carry. A bare multisig renders its threshold; a nonstandard
+/// script renders its honest verdict, never a near-miss guess.
+fn output_type_text(output: &anvil_core::OutputReport, profile: ChainProfile) -> String {
+    let class = output.script_class;
+    let script = ScriptBuf::from_hex(&output.script_pubkey_hex)
+        .expect("the decode report's own scriptPubKey hex re-parses");
+    match class {
+        anvil_core::ScriptClass::P2pkh
+        | anvil_core::ScriptClass::P2wpkh
+        | anvil_core::ScriptClass::P2tr => {
+            address_form_text(script.as_script(), profile, class, "")
+        }
+        anvil_core::ScriptClass::P2sh => address_form_text(
+            script.as_script(),
+            profile,
+            class,
+            "; spending needs the redeem script",
+        ),
+        anvil_core::ScriptClass::P2wsh => address_form_text(
+            script.as_script(),
+            profile,
+            class,
+            "; spending needs the witness script",
+        ),
+        anvil_core::ScriptClass::P2pk
+        | anvil_core::ScriptClass::OpReturn
+        | anvil_core::ScriptClass::Multisig { m: _, n: _ }
+        | anvil_core::ScriptClass::BareData
+        | anvil_core::ScriptClass::NonStandard => class.to_string(),
+    }
+}
+
+/// The Type text for a classified address form: type, address, and the
+/// named profile the address was derived under (D-2-2: the profile is
+/// always visible and always matters).
+fn address_form_text(
+    script: &bitcoin::Script,
+    profile: ChainProfile,
+    class: anvil_core::ScriptClass,
+    spend_note: &str,
+) -> String {
+    let address = crate::address::script_address(script, profile)
+        .expect("a classified address form derives its address");
+    format!("{class} - {address} (the address under {profile}{spend_note})")
 }
 
 /// The structure report as an inspection report.
@@ -652,7 +778,7 @@ pub fn tx_structure_report(report: &anvil_core::StructureReport) -> InspectionRe
     }
     for (index, input) in report.inputs.iter().enumerate() {
         evidence.push(EvidenceGroup::new(
-            format!("Input {index} bytes"),
+            format!("{} bytes", human_index_label("Input", index)),
             vec![
                 byte_row("Previous txid", &input.previous_txid),
                 byte_row("Previous vout", &input.previous_vout),
@@ -664,7 +790,7 @@ pub fn tx_structure_report(report: &anvil_core::StructureReport) -> InspectionRe
     }
     for (index, output) in report.outputs.iter().enumerate() {
         evidence.push(EvidenceGroup::new(
-            format!("Output {index} bytes"),
+            format!("{} bytes", human_index_label("Output", index)),
             vec![
                 byte_row("Value", &output.value),
                 varint_row("scriptPubKey length", &output.script_pubkey_len),
@@ -678,7 +804,10 @@ pub fn tx_structure_report(report: &anvil_core::StructureReport) -> InspectionRe
             rows.push(varint_row(format!("Item {item} length"), &structure.len));
             rows.push(byte_row(format!("Item {item} data"), &structure.data));
         }
-        evidence.push(EvidenceGroup::new(format!("Input {index} witness"), rows));
+        evidence.push(EvidenceGroup::new(
+            format!("{} witness", human_index_label("Input", index)),
+            rows,
+        ));
     }
     evidence.push(EvidenceGroup::new(
         "Footer",
@@ -835,7 +964,10 @@ pub fn tx_validity_report(report: &ValidityReport) -> InspectionReport {
         SignatureLayer::NotReached => rows.push(Row::text("Signature layer", "not reached")),
         SignatureLayer::PerInput(statuses) => {
             for (index, status) in statuses.iter().enumerate() {
-                rows.push(Row::text(format!("Input {index}"), status_sentence(status)));
+                rows.push(Row::text(
+                    human_index_label("Input", index),
+                    status_sentence(status),
+                ));
             }
         }
     }
@@ -926,25 +1058,44 @@ fn structure_error_sentence(error: &StructureError) -> String {
     }
 }
 
-/// The fee report as an inspection report. Unknown fee is an unknown
-/// badge naming the missing count -- never a fabricated number.
-pub fn tx_fee_report(
-    estimate: &FeeEstimate,
-    vsize: u64,
-    rate: Option<FeeRate>,
-) -> InspectionReport {
-    let fee_rate_text = rate.map(|rate| format!("{} sat/vB", rate.sat_per_vbyte_floor()));
+/// The fee report as an inspection report. The fee figure carries BOTH
+/// units (exact sats plus the rate per virtual byte from the engine's
+/// weight/4 ceil, integer math, no floats). Unknown fee is an unknown
+/// badge naming the missing count -- never a fabricated number. The
+/// rate is labeled estimated exactly where the size it divides is not
+/// final (`unsigned_size`: unsigned inputs present, the engine's own
+/// completeness distinction); the sats figure stays exact-labeled in
+/// both cases (the round-14 finding). The Conclusion carries the two
+/// facts as two clean statements (the round-15 finding); the Fee row
+/// keeps the long qualification.
+pub fn tx_fee_report(estimate: &FeeEstimate, vsize: u64, unsigned_size: bool) -> InspectionReport {
     let (badge, rows, conclusion, reason, next_action) = match estimate {
         FeeEstimate::Exact(amount) => {
             let fee_sat = amount.to_sat();
+            let fee_row = if unsigned_size {
+                Row::text("Fee", unsigned_fee_line_text(fee_sat, vsize))
+            } else {
+                Row::text("Fee", fee_line_text(fee_sat, vsize))
+            };
+            let conclusion = if unsigned_size {
+                // Two clean statements (the round-15 finding): the
+                // exact sats and the estimated rate never share one
+                // parenthetical; the long qualification stays on the
+                // Fee row above and in the build report's evidence.
+                format!(
+                    "The fee is exactly {} sats. The fee rate is estimated from the unsigned transaction size.",
+                    crate::support::grouped(fee_sat)
+                )
+            } else {
+                format!("The fee is exactly {}.", fee_line_text(fee_sat, vsize))
+            };
             (
                 Badge::new(BadgeKind::Verified, "Fee known"),
                 vec![
-                    Row::text("Fee", money_text(fee_sat)),
+                    fee_row,
                     Row::number("Virtual size (vbytes)", vsize),
-                    Row::text("Fee rate", fee_rate_text.unwrap_or_else(|| "unavailable".into())),
                 ],
-                format!("The fee is exactly {}.", money_text(fee_sat)),
+                conclusion,
                 "Every input's previous output value was supplied, so inputs minus outputs is exact.".into(),
                 "Check the fee rate against what you are willing to pay, then verify the transaction.".into(),
             )
@@ -952,7 +1103,7 @@ pub fn tx_fee_report(
         FeeEstimate::Unknown { missing_count } => (
             Badge::new(BadgeKind::Unknown, "Fee unknown"),
             vec![
-                Row::text("Fee", "unknown"),
+                Row::text("Fee", "Unknown: missing previous output values"),
                 Row::number("Inputs missing their value", widen(*missing_count)),
                 Row::number("Virtual size (vbytes)", vsize),
             ],
@@ -985,12 +1136,12 @@ pub fn tx_dust_report(checks: &[DustCheck]) -> InspectionReport {
     for (index, check) in checks.iter().enumerate() {
         match check {
             DustCheck::NotDust => rows.push(Row::text(
-                format!("Output {index}"),
+                human_index_label("Output", index),
                 "not below its applicable dust threshold",
             )),
             DustCheck::Dust { minimal_non_dust } => {
                 rows.push(Row::text(
-                    format!("Output {index}"),
+                    human_index_label("Output", index),
                     format!("DUST: below the {} sats minimum", minimal_non_dust.to_sat()),
                 ));
                 dust_free = false;
@@ -1167,4 +1318,48 @@ pub fn prevout_rows(prevouts: &[Option<TxOutSpec>]) -> Vec<Row> {
         .enumerate()
         .map(|(index, spec)| prevout_row(format!("Input {index} previous output"), spec))
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rstest::rstest;
+
+    /// The signature layer's one decision, every state it can name:
+    /// the fixture-status list per case and the exact (state, label)
+    /// pair the verify page renders verbatim.
+    #[rstest]
+    #[case::not_reached(SignatureLayer::NotReached, ("unknown", "Recheck transaction"))]
+    #[case::no_inputs(SignatureLayer::PerInput(vec![]), ("unknown", "Recheck transaction"))]
+    #[case::unknown_input(
+        SignatureLayer::PerInput(vec![
+            SignatureStatus::Signed { evidence: SignatureEvidence::Witness },
+            SignatureStatus::Unknown { reason: SignatureUnknownReason::ScriptSigNotPushOnly },
+        ]),
+        ("unknown", "Recheck transaction")
+    )]
+    #[case::all_signed(
+        SignatureLayer::PerInput(vec![
+            SignatureStatus::Signed { evidence: SignatureEvidence::ScriptSig },
+            SignatureStatus::Signed { evidence: SignatureEvidence::Witness },
+        ]),
+        ("signed", "Review broadcast")
+    )]
+    #[case::none_signed(
+        SignatureLayer::PerInput(vec![SignatureStatus::Unsigned, SignatureStatus::Unsigned]),
+        ("unsigned", "Sign transaction")
+    )]
+    #[case::partly_signed(
+        SignatureLayer::PerInput(vec![
+            SignatureStatus::Signed { evidence: SignatureEvidence::ScriptSigAndWitness },
+            SignatureStatus::Unsigned,
+        ]),
+        ("incomplete", "Sign remaining inputs")
+    )]
+    fn the_signature_action_names_the_next_step(
+        #[case] layer: SignatureLayer,
+        #[case] want: (&'static str, &'static str),
+    ) {
+        assert_eq!(signature_action(&layer), want);
+    }
 }

@@ -5,6 +5,11 @@
 use wasm_bindgen::{JsCast, closure::Closure};
 use web_sys::{Document, Element, HtmlElement};
 
+/// The boot lock's subject: the application element. The static page
+/// ships it inert and aria-busy, and both the wasm's ready flip and
+/// the failed state's Retry path account for it.
+const BOOT_APP_ELEMENT: &str = "app";
+
 /// The document handle for the page's lifetime.
 pub fn document() -> Document {
     web_sys::window()
@@ -96,6 +101,28 @@ pub fn focus(doc: &Document, id: &str) {
     element::<web_sys::HtmlElement>(doc, id).focus().ok();
 }
 
+/// Marks the boot complete: the body's data-boot attribute leaves
+/// "pending", which hides the full-screen boot curtain (the
+/// index.html head's critical CSS contract), and the application
+/// element leaves its inert + aria-busy lock (the static page ships
+/// it, so the pending boot blocks pointer, keyboard, and assistive
+/// access to the unwired controls). A panic earlier in the boot
+/// leaves "pending", which the page's 30s timeout flips to "failed":
+/// the curtain stays and focus moves to its Retry control. The
+/// curtain hides with no fade and no layout shift (a fixed overlay;
+/// the page beneath is already laid out).
+pub fn boot_ready(doc: &Document) {
+    // The attribute removals cannot fail on the shipped markup's
+    // element (the same DOM-op convention the wiring uses: .ok()).
+    let app = element::<Element>(doc, BOOT_APP_ELEMENT);
+    app.remove_attribute("inert").ok();
+    app.remove_attribute("aria-busy").ok();
+    doc.body()
+        .expect("the page has a body")
+        .set_attribute("data-boot", "ready")
+        .expect("the body accepts a data attribute");
+}
+
 /// Hides one field: the whole `.field` label around the named
 /// control, so the label and its teaching hint go with it (a hidden
 /// control whose label stays would teach about nothing).
@@ -105,5 +132,31 @@ pub fn set_field_hidden(doc: &Document, control_id: &str, hidden: bool) {
         && let Some(field) = field.dyn_ref::<HtmlElement>()
     {
         field.set_hidden(hidden);
+    }
+}
+
+/// The in-flight guard for an async round's controls: darkens them at
+/// construction and re-enables them at drop. The drop is the ONLY
+/// re-enable and runs on every completion the round can take
+/// (success, an error reply, a transport failure, a malformed reply,
+/// any refusal return, an unwind), so a new exit path cannot leave
+/// the controls stuck disabled. create_tx's fill round and the
+/// Broadcast page's two actions share it.
+pub struct RoundGuard<F: FnMut(bool)> {
+    set_disabled: F,
+}
+
+impl<F: FnMut(bool)> RoundGuard<F> {
+    /// Starts the guard: the controls go dark here, light up at
+    /// drop.
+    pub fn start(mut set_disabled: F) -> Self {
+        set_disabled(true);
+        Self { set_disabled }
+    }
+}
+
+impl<F: FnMut(bool)> Drop for RoundGuard<F> {
+    fn drop(&mut self) {
+        (self.set_disabled)(false);
     }
 }

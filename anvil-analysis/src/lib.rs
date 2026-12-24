@@ -11,7 +11,7 @@
 //!   names the mark's presence, the XBT restriction verdict names the
 //!   consensus violation that keeps it off the restrictive chain, and a
 //!   replay-protection claim additionally needs the caller's evidence that
-//!   the coin exists on both chains (docs/CHAIN_PROFILES.md).
+//!   the coin exists on both chains (DESIGN.md Chain profiles).
 #![forbid(unsafe_code)]
 
 mod cpfp;

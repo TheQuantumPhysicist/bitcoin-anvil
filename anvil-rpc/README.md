@@ -129,7 +129,7 @@ Config::from_json_str(text) -> Result<Config, ConfigError>  // + effective_port(
   the binary, runs the container, and captures artifacts) and re-asserts
   the scenario's core results from those artifacts. The full scenario and
   its honest boundaries are documented in `demo/regtest/README.md` and
-  docs/TEST_PLAN.md section 9.
+  README.md Test section 9.
 
 The host podman CLI fails at "creating events dirs: /run/user/501/libpod/
 tmp/events permission denied". The working invocation routes every podman

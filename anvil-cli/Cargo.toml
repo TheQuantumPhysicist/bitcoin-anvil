@@ -3,6 +3,7 @@ name = "anvil-cli"
 edition.workspace = true
 version.workspace = true
 license.workspace = true
+readme = "../README.md"
 
 [[bin]]
 name = "anvil"
@@ -13,6 +14,7 @@ anvil-analysis = { workspace = true }
 anvil-chain = { workspace = true }
 anvil-core = { workspace = true }
 anvil-keys = { workspace = true }
+anvil-network = { workspace = true }
 anvil-node = { workspace = true }
 anvil-psbt = { workspace = true }
 anvil-rpc = { workspace = true }

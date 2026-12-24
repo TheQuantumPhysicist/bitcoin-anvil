@@ -8,8 +8,42 @@
   --ok: #2e6b34;
   --warn: #8a6d1f;
   --bad: #a02020;
+  --info: #4a6d8c;
   --muted: #6b6455;
   --mono: ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
+
+  /* The severity visual grammar's tokens (D-2-5's chromatic
+     identity), light scheme. Roles per severity: the rail/edge hue,
+     the surface tint, the perimeter border, the heading and body
+     text, the badge ink. The dark scheme below carries the same
+     roles with the grammar's loudness order intact:
+     error > warning > success > info. */
+  --sev-error-edge: #b3261e;
+  --sev-error-surface: rgba(179, 38, 30, 0.07);
+  --sev-error-border: #ddb3ae;
+  --sev-error-heading: #8c1d18;
+  --sev-error-body: #4d1a16;
+  --sev-error-badge-ink: #ffffff;
+
+  --sev-warning-edge: #9a6b00;
+  --sev-warning-surface: rgba(154, 107, 0, 0.08);
+  --sev-warning-border: #d9c491;
+  --sev-warning-heading: #6d4c00;
+  --sev-warning-body: #463511;
+  --sev-warning-badge-ink: #241700;
+
+  --sev-info-edge: #4a6d8c;
+  --sev-info-heading: #3a5368;
+  --sev-info-body: #333f4c;
+  --sev-info-badge-ink: #3a5368;
+
+  --sev-success-edge: #2e6b34;
+  --sev-success-surface: rgba(46, 107, 52, 0.06);
+  --sev-success-border: #b7cbb9;
+  --sev-success-heading: #1f4a25;
+  --sev-success-body: #26332a;
+  --sev-success-badge-bg: #153d2b;
+  --sev-success-badge-ink: #86e8b2;
 }
 @media (prefers-color-scheme: dark) {
   :root {
@@ -22,10 +56,46 @@
     --ok: #6fbf7a;
     --warn: #d0b050;
     --bad: #e07070;
+    --info: #7fa3c0;
     --muted: #9a948a;
+
+    /* The grammar's dark-scheme tokens: the rail hues, tints, and
+       text tones tuned for the dark panel, same roles, same
+       loudness order. */
+    --sev-error-edge: #ff625c;
+    --sev-error-surface: rgba(248, 81, 73, 0.13);
+    --sev-error-border: #713a40;
+    --sev-error-heading: #ffb4ae;
+    --sev-error-body: #f2dadb;
+    --sev-error-badge-ink: #210807;
+
+    --sev-warning-edge: #f5b942;
+    --sev-warning-surface: rgba(245, 166, 35, 0.085);
+    --sev-warning-border: #514128;
+    --sev-warning-heading: #ffd580;
+    --sev-warning-body: #e8dfce;
+    --sev-warning-badge-ink: #241700;
+
+    --sev-info-edge: #526b86;
+    --sev-info-heading: #b5c9e0;
+    --sev-info-body: #abb7c6;
+    --sev-info-badge-ink: #a9c8ea;
+
+    --sev-success-edge: #2ecc85;
+    --sev-success-surface: rgba(46, 204, 133, 0.065);
+    --sev-success-border: #293c35;
+    --sev-success-heading: #91e5b8;
+    --sev-success-body: #cbddd3;
+    --sev-success-badge-bg: #153d2b;
+    --sev-success-badge-ink: #86e8b2;
   }
 }
 * { box-sizing: border-box; }
+/* The scrollbar's gutter stays reserved: a page tall enough to scroll
+   must not squeeze the viewport and re-wrap the nav -- every page's
+   layout, and the nav's geometry in particular, is identical whether
+   the page under it scrolls or not. */
+html { scrollbar-gutter: stable; }
 /* A hidden element is hidden, whatever class rules say (the honesty
    panels and swapped fields are display:block by class; without this,
    the Verify page's secret warning would show in non-secret mode). */
@@ -50,7 +120,23 @@ body {
 .brand { font-weight: 700; letter-spacing: 0.08em; }
 .chain-picker { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin-left: auto; font-size: 14px; }
 .chain-picker .hint { flex-basis: auto; margin-top: 0; font-size: 12px; max-width: 56ch; }
-.profile-note { color: var(--warn); font-size: 13px; }
+/* The profile-change notice: a full-width strip UNDER the header bar
+   (its own block in normal flow), never a flex sibling of the picker,
+   so its appearance cannot shift the header's layout. The chrome
+   comes from the severity strip classes the writers set (the
+   grammar block). */
+.profile-note {
+  display: block;
+  font-size: 13px;
+}
+/* The gate strip: the question, then its two answers, one compact
+   row that wraps on narrow viewports. */
+#profile-gate {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 12px;
+}
 #nav {
   display: flex;
   flex-wrap: wrap;
@@ -74,6 +160,13 @@ body {
 main { max-width: 1060px; margin: 0 auto; padding: 14px; }
 .page > h2 { margin: 0 0 4px; }
 .empty { color: var(--muted); margin-top: 0; }
+/* The Saved Data page's grouped draft list: each page's drafts under
+   a page entry, each item's raw storage key as small evidence detail
+   (never the headline). */
+.saved-keys { font-family: var(--mono); font-size: 14px; margin-top: 8px; }
+.saved-keys .saved-page { font-weight: 700; }
+.saved-keys ul { margin: 4px 0 8px; padding-left: 22px; }
+.saved-keys code { color: var(--muted); font-size: 12px; margin-left: 10px; }
 form, .card {
   background: var(--card);
   border: 1px solid var(--line);
@@ -86,15 +179,19 @@ legend { font-weight: 600; font-size: 14px; padding: 0 6px 0 0; }
 .field { display: block; margin-bottom: 12px; min-width: 0; }
 .field-name { display: block; font-weight: 600; font-size: 14px; margin-bottom: 3px; }
 .hint { display: block; color: var(--muted); font-size: 13px; margin-top: 3px; }
+/* The Broadcast page's test button rides BESIDE the destination
+   field's input (one flex row; the button keeps its own width, the
+   input takes the rest). */
+.field-with-button { display: flex; gap: 8px; align-items: center; }
+.field-with-button input { flex: 1 1 auto; min-width: 0; }
+.field-with-button .secondary { margin: 0; white-space: nowrap; }
+/* The honesty panels: page-level strips on the severity grammar
+   (the secret cautions ride sev-warning, the fetch disclosures ride
+   sev-info, set in the markup); this class carries only layout. */
 .honesty {
   display: block;
   margin-top: 6px;
-  padding: 8px 10px;
-  border: 1px dashed var(--warn);
-  border-radius: 6px;
-  color: var(--ink);
   font-size: 13px;
-  background: color-mix(in srgb, var(--warn) 10%, transparent);
 }
 input, select, textarea {
   font: inherit;
@@ -113,8 +210,26 @@ textarea { resize: vertical; }
 }
 /* Control heights normalize: selects match the 14px inputs' box, so
    one row's controls share their tops AND their centers. */
-select { font-size: 14px; }
+/* Control heights normalize: selects match the 14px inputs' box, so
+   one row's controls share their tops AND their centers. */
+/* The native select arrow ignores padding and collides with the corner
+   radius; paint our own chevron at a fixed inset instead. */
+select {
+  font-size: 14px;
+  appearance: none;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='8' viewBox='0 0 12 8'%3E%3Cpath d='M1 1.5 6 6.5 11 1.5' fill='none' stroke='%238b93a3' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+  background-repeat: no-repeat;
+  background-position: right 10px center;
+  padding-right: 28px;
+}
 button { font: inherit; border-radius: 6px; padding: 8px 14px; cursor: pointer; }
+/* A disabled control reads as disabled, not dead: the fill round's
+   in-flight guard darkens both buttons while a fetch runs. */
+button:disabled { opacity: 0.5; cursor: not-allowed; }
+/* The saved-state control's armed step: the same button names its
+   consequence before acting (D-2-3), color matching the warning. */
+button.danger-armed { border-color: var(--bad); color: var(--bad); }
+
 button.primary {
   background: var(--accent);
   color: var(--accent-ink);
@@ -151,9 +266,21 @@ fieldset.row-group { padding: 0; }
   border-radius: 8px;
   background: color-mix(in srgb, var(--paper) 55%, var(--card));
 }
+/* The row's visible index ("Input 2"): a full-width stamp above the
+   fields, written by the shared row component and re-stamped on every
+   add/remove, so the verdicts' "input N" references name the numbers
+   the row cards show (D-2-10: one pattern, every group). */
+.row-index {
+  grid-column: 1 / -1;
+  grid-row: 1;
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  color: var(--muted);
+}
 .row-grid .field {
   display: grid;
-  grid-row: 1 / 4;
+  grid-row: 2 / 5;
   grid-template-rows: subgrid;
   min-width: 0;
   margin-bottom: 0;
@@ -163,12 +290,24 @@ fieldset.row-group { padding: 0; }
 .cols-3 { --row-cols: 3; }
 .cols-4 { --row-cols: 4; }
 .cols-5 { --row-cols: 5; }
-.row-remove {
+/* The row's action cluster: the move pair (where the group declares
+   reordering) and the remove cross, one compact icon group in the
+   row's dedicated right-hand column, centered on the control row.
+   Every button is a 44x44 touch target in the same visual
+   vocabulary (1px border, 6px radius, muted icon); the impossible
+   move disables (visible, dimmed), it never hides. */
+.row-actions {
   grid-column: -2 / -1;
-  grid-row: 2;
+  grid-row: 3;
   align-self: center;
-  width: 30px;
-  height: 34px;
+  justify-self: end;
+  display: inline-flex;
+  gap: 4px;
+}
+.row-move,
+.row-remove {
+  width: 44px;
+  height: 44px;
   padding: 0;
   display: inline-flex;
   align-items: center;
@@ -180,6 +319,8 @@ fieldset.row-group { padding: 0; }
   font-size: 14px;
   line-height: 1;
 }
+.row-move:disabled { opacity: 0.35; cursor: default; }
+.row-move:hover:not(:disabled) { border-color: var(--accent); color: var(--accent); }
 .row-remove:hover { border-color: var(--bad); color: var(--bad); }
 .row-add {
   margin-top: 10px;
@@ -192,8 +333,214 @@ fieldset.row-group { padding: 0; }
 }
 .row-add:hover { border-color: var(--accent); color: var(--accent); }
 .row-empty { color: var(--muted); font-size: 13px; font-style: italic; margin: 4px 0 2px; }
+
+/* The Inputs group's EXPANDABLE BAR (the fill surface): one
+   full-width native-button bar under the heading, above the rows; a
+   subtle raised surface, thin neutral border, the group's radius,
+   ~44px tall; primary message left, completeness count right,
+   chevron far right. The resting state's glyph carries the state in
+   SHAPE (● missing, ✓ complete, ✕ held error, ○ nothing loaded), so
+   color is never the only signal. An empty builder shows the
+   informational no-transaction bar (D-2-8: zero rows, nothing to
+   act on). */
+.fill-bar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  min-height: 44px;
+  margin: 8px 0 0;
+  padding: 8px 12px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--muted) 9%, var(--card));
+  font: inherit;
+  font-size: 14px;
+  text-align: left;
+}
+button.fill-bar { cursor: pointer; }
+button.fill-bar:hover { border-color: var(--muted); }
+.fill-bar-glyph { flex: none; }
+/* The bar stays a neutral control; the state's glyph alone carries
+   the severity hue (the grammar's edge tokens). */
+.fill-bar[data-state="missing"] .fill-bar-glyph { color: var(--sev-warning-edge); }
+.fill-bar[data-state="complete"] .fill-bar-glyph { color: var(--sev-success-edge); }
+.fill-bar[data-error="true"] .fill-bar-glyph { color: var(--sev-error-edge); }
+.fill-bar-message { min-width: 0; font-weight: 600; }
+.fill-bar-count { margin-left: auto; color: var(--muted); font-variant-numeric: tabular-nums; }
+.fill-bar-chevron {
+  flex: none;
+  width: 8px;
+  height: 8px;
+  border-right: 1.6px solid var(--muted);
+  border-bottom: 1.6px solid var(--muted);
+  transform: rotate(45deg);
+}
+.fill-bar[aria-expanded="true"] { border-bottom-left-radius: 0; border-bottom-right-radius: 0; }
+.fill-bar[aria-expanded="true"] .fill-bar-chevron { transform: rotate(225deg); }
+/* The chevron's rotation animates only where motion is welcome
+   (prefers-reduced-motion); the rotation itself is not motion-gated. */
+@media (prefers-reduced-motion: no-preference) {
+  .fill-bar-chevron { transition: transform 150ms ease; }
+}
+
+/* The fill panel: ONE continuous bordered panel whose header is the
+   expanded bar above -- attached under the bar with the top border
+   and top corners dropped, so the bar's own bottom border is the
+   thin divider between header and body. */
+.fill-panel {
+  border: 1px solid var(--line);
+  border-top: 0;
+  border-radius: 0 0 8px 8px;
+  margin: -1px 0 12px;
+  padding: 12px;
+  background: color-mix(in srgb, var(--muted) 6%, var(--card));
+}
+.method-toggle { display: flex; flex-wrap: wrap; gap: 6px 18px; margin: 8px 0 10px; }
+.method-choice { display: inline-flex; align-items: center; gap: 6px; font-size: 14px; font-weight: 600; }
+
+/* The balance strip: the persistent remainder line under the outputs
+   list, with its state actions and the compact change editor. */
+.balance-strip {
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 10px 12px;
+  margin: 0 0 14px;
+  background: color-mix(in srgb, var(--paper) 55%, var(--card));
+}
+.balance-line { margin: 0; font-weight: 600; font-variant-numeric: tabular-nums; }
+/* The change action is primary-ISH, not the page's primary (D-2-7:
+   one primary action per state): accent outline, accent text. */
+.balance-action { border-color: var(--accent); color: var(--accent); font-weight: 600; margin-top: 8px; }
+.balance-strip .secondary { margin-top: 8px; }
+
+/* The over-assigned suggestions panel: the balance strip's expandable
+   adjustment list. Each entry is one Address output's alternative:
+   the row it edits, the before -> after line, and its own Apply
+   button (which overrides the strip's secondary top margin). */
+.suggest-panel {
+  border-top: 1px dashed var(--line);
+  margin-top: 10px;
+  padding-top: 10px;
+}
+/* The transaction checks checklist (the panel's top block): three
+   fixed facts, each row's status icon right-aligned. The icons ride
+   the severity edges (shape + color: the check, the cross, the
+   dash), the muted dash the not-yet-known default. */
+.checks-title { margin: 0 0 4px; font-size: 1em; }
+.checks-list { list-style: none; margin: 0 0 8px; padding: 0; }
+.check-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 2px 0;
+}
+.check-icon { flex: none; font-variant-numeric: tabular-nums; }
+.check-passed { color: var(--sev-success-edge); }
+.check-failed { color: var(--sev-error-edge); }
+.check-unknown { color: var(--muted); }
+.checks-divider { border: 0; border-top: 1px solid var(--line); margin: 8px 0; }
+.suggest-title { margin: 0 0 4px; font-weight: 600; }
+/* The rate selector (the panel's top block): the preset chips, the
+   Custom toggle and its inline field, and the figures + notes beside
+   them. The selected control paints the accent. */
+.suggest-rate {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+  margin: 0 0 8px;
+}
+.rate-name { font-weight: 600; }
+.suggest-rate .secondary { margin-top: 0; min-width: 34px; }
+.rate-preset[aria-pressed="true"] {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--accent-ink);
+}
+.rate-unit { color: var(--sev-info-body); }
+/* The custom field's stepper: the row's own button vocabulary (the
+   44px move/remove targets), flanking the editable field. A step
+   that cannot move is honestly disabled. */
+.rate-step {
+  width: 44px;
+  height: 44px;
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: none;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  color: var(--muted);
+  font-size: 14px;
+  line-height: 1;
+}
+.rate-step:disabled { opacity: 0.35; cursor: default; }
+.rate-step:hover:not(:disabled) { border-color: var(--accent); color: var(--accent); }
+.rate-input { width: 5em; height: 44px; text-align: center; }
+.rate-figures { font-variant-numeric: tabular-nums; font-weight: 600; }
+#tx-suggest-rate-note, #tx-suggest-rate-refusal, #tx-suggest-rate-teach {
+  flex-basis: 100%;
+  margin: 0;
+}
+.suggest-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 14px;
+  padding: 6px 0;
+  border-top: 1px solid var(--line);
+}
+.suggest-row:first-child { border-top: 0; }
+.suggest-label { font-weight: 600; }
+.suggest-delta { font-variant-numeric: tabular-nums; }
+.suggest-row .secondary { margin-top: 0; }
+/* The cannot-cover line: the info voice (quiet, circled-i), never a
+   loud box -- the panel itself is the surface around it. */
+.suggest-cannot { color: var(--sev-info-body); }
+.suggest-cannot::before { content: "\24d8"; color: var(--sev-info-edge); margin-right: 6px; }
+
+/* The combined plans (the no-single-payment-covers case): one
+   subtle bordered card per alternative -- the shipped card
+   vocabulary (--card surface, --line border), all equal weight: no
+   badge, no emphasis hierarchy, one Apply-plan button per card. */
+.suggest-plan {
+  background: var(--card);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  margin-top: 10px;
+  padding: 10px 12px;
+}
+.suggest-plan-title { font-weight: 600; margin: 0; }
+.suggest-step {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 14px;
+  padding: 4px 0;
+  font-variant-numeric: tabular-nums;
+}
+.suggest-step-label { font-weight: 600; }
+.suggest-step-cut { color: var(--sev-info-body); }
+.suggest-plan-total { font-variant-numeric: tabular-nums; margin: 6px 0 0; }
+.suggest-plan .secondary { margin-top: 8px; }
+
+.change-editor { margin-top: 10px; border-top: 1px dashed var(--line); padding-top: 10px; }
+.change-editor .field { margin-bottom: 8px; }
+#tx-change-fee, #tx-change-note { margin: 4px 0 8px; }
 .report-block { border-top: 1px solid var(--line); margin-top: 20px; padding-top: 16px; }
+/* The fill verdict's slot: NO card chrome -- the report's own verdict
+   box is the one border, so a fill result is never a card nested in a
+   card (the compact fill report renders inside the fill panel). */
+.fill-report { margin-top: 12px; }
 #sign-result { grid-column: 1 / -1; min-width: 0; margin-bottom: 16px; }
+/* The derived-key (session) panel: full width on the form's grid, a
+   simple stack inside (the provenance rows, then the deliberate
+   confirmation). The WIF field's own teaching carries the WIF mode;
+   the panel's copy carries the session mode's scope. */
+#sign-derived-panel { grid-column: 1 / -1; display: block; }
 @media (min-width: 901px) {
   #sign-form, #sign-form fieldset { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); column-gap: 14px; }
   #sign-form fieldset { grid-column: span 2; grid-template-columns: 1fr 1fr; margin: 0; }
@@ -206,9 +553,18 @@ fieldset.row-group { padding: 0; }
   .brand { font-size: 12px; }
   .chain-picker { display: grid; grid-template-columns: auto 1fr; flex: 1; font-size: 12px; }
   .chain-picker .hint { grid-column: 1 / -1; line-height: 1.2; }
-  #chain-profile { padding: 4px; }
-  #nav { padding: 3px 5px; gap: 1px; }
-  .navlink { font-size: 12px; padding: 4px; }
+  #chain-profile { padding: 4px 24px 4px 8px; }
+  #nav { padding: 4px 6px; gap: 3px; }
+  /* The nav is the only way between the eleven pages (D-2-1): at the
+     phone width each link is a real tap target (at least 40px tall)
+     with visible separation between the wrapped rows. */
+  .navlink {
+    font-size: 12px;
+    padding: 4px 6px;
+    min-height: 40px;
+    display: inline-flex;
+    align-items: center;
+  }
   main { padding: 8px; }
   form { padding: 10px; }
   #sign-form { display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 3fr); column-gap: 8px; }
@@ -222,11 +578,14 @@ fieldset.row-group { padding: 0; }
 }
 @media (max-width: 900px) {
   /* The subgrid placement resets: fields stack full-width, and the
-     remove control keeps a dedicated right-hand position inside the
-     row box (never an orphan under the row). */
+     action cluster keeps a dedicated position inside the row box
+     (never an orphan under the row), the move pair and the remove
+     cross wrapping beneath the fields TOGETHER (one flex unit). The
+     index stamp flows in DOM order too (first child, full width). */
   .row-grid { grid-template-columns: minmax(0, 1fr); grid-template-rows: none; }
+  .row-index { grid-row: auto; }
   .row-grid .field { grid-row: auto; grid-template-rows: none; }
-  .row-remove { grid-column: 1; grid-row: auto; justify-self: end; margin-top: 2px; }
+  .row-actions { grid-column: 1; grid-row: auto; justify-self: end; margin-top: 2px; }
 }
 
 /* The "Load from transaction" control: one collapsed line until
@@ -236,26 +595,117 @@ fieldset.row-group { padding: 0; }
 .load-box > summary { cursor: pointer; font-weight: 600; font-size: 14px; }
 .load-box[open] > summary { margin-bottom: 10px; }
 .load-box .secondary { margin-top: 2px; }
-.load-note { display: block; margin-top: 8px; color: var(--ok); font-size: 13px; overflow-wrap: anywhere; }
-.load-note.bad { color: var(--bad); }
+.load-note { margin-top: 8px; overflow-wrap: anywhere; }
 
 .result { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 16px; }
 .result, .result *, .verdict, .verdict * { min-width: 0; overflow-wrap: anywhere; }
 .result h3 { margin: 0 0 8px; font-size: 18px; }
-.badge {
+/* The severity visual grammar (D-2-5): one structure of roles, four
+   chromatic identities. Every notice renders through the same role
+   classes -- .sev-surface (a full verdict box: tinted containment),
+   .sev-strip (a page-level notice: glyph + label + one line,
+   transparent, rail only, no box), .sev-badge (the status chip) --
+   plus exactly one severity class .sev-error / .sev-warning /
+   .sev-info / .sev-success. The rail carries the severity hue; the
+   glyphs differ per severity, so color is never the only signal.
+   Silhouettes in loudness order: error (containment box, thick red
+   rail, bold red heading), warning (caution panel, amber rail,
+   medium heading), info (marginal note, hairline rail, quiet, no
+   box), success (confirmation tile, no rail, green). Renderers pick
+   the class set through the severity module's one mapping
+   (anvil-ui severity.rs); no class string is written by hand at a
+   call site. */
+
+/* Badges: the glyph rides ::before, so the badge's text stays the
+   report's own label. */
+.sev-badge {
   display: inline-block;
-  font-size: 12px;
-  font-weight: 700;
-  letter-spacing: 0.04em;
-  text-transform: uppercase;
-  border-radius: 999px;
-  padding: 2px 10px;
   margin-bottom: 10px;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  border-radius: 4px;
+  padding: 4px 8px;
 }
-.badge.decoded { background: color-mix(in srgb, var(--muted) 18%, transparent); color: var(--ink); }
-.badge.verified { background: color-mix(in srgb, var(--ok) 20%, transparent); color: var(--ok); }
-.badge.unknown { background: color-mix(in srgb, var(--warn) 20%, transparent); color: var(--warn); }
-.badge.rejected { background: color-mix(in srgb, var(--bad) 18%, transparent); color: var(--bad); }
+.sev-badge::before { margin-right: 6px; }
+.sev-badge.sev-error { background: var(--sev-error-edge); color: var(--sev-error-badge-ink); }
+.sev-badge.sev-error::before { content: "\2715"; } /* cross */
+.sev-badge.sev-warning { background: var(--sev-warning-edge); color: var(--sev-warning-badge-ink); }
+.sev-badge.sev-warning::before { content: "\25b2"; } /* triangle */
+.sev-badge.sev-info { background: transparent; border: 1px solid var(--sev-info-edge); color: var(--sev-info-badge-ink); }
+.sev-badge.sev-info::before { content: "\24d8"; } /* circled i */
+.sev-badge.sev-success { background: var(--sev-success-badge-bg); color: var(--sev-success-badge-ink); }
+.sev-badge.sev-success::before { content: "\2713"; } /* check */
+
+/* Full surfaces: tinted containment is for verdicts only. Each
+   severity sets the whole chrome (background, border, rail, padding,
+   radius) and the heading (the Conclusion line's) size, weight, and
+   color; the remaining layers take the severity's body tone. */
+.sev-surface p { font-size: 14px; line-height: 1.5; }
+.sev-surface.sev-error {
+  background: var(--sev-error-surface);
+  border: 1px solid var(--sev-error-border);
+  border-left: 5px solid var(--sev-error-edge);
+  border-radius: 8px;
+  padding: 20px 22px;
+}
+.sev-surface.sev-error .conclusion { font-size: 17px; font-weight: 700; color: var(--sev-error-heading); }
+.sev-surface.sev-error .reason,
+.sev-surface.sev-error .evidence-line,
+.sev-surface.sev-error .next-action { color: var(--sev-error-body); }
+.sev-surface.sev-warning {
+  background: var(--sev-warning-surface);
+  border: 1px solid var(--sev-warning-border);
+  border-left: 3px solid var(--sev-warning-edge);
+  border-radius: 8px;
+  padding: 16px 18px;
+}
+.sev-surface.sev-warning .conclusion { font-size: 16px; font-weight: 650; color: var(--sev-warning-heading); }
+.sev-surface.sev-warning .reason,
+.sev-surface.sev-warning .evidence-line,
+.sev-surface.sev-warning .next-action { color: var(--sev-warning-body); }
+.sev-surface.sev-info {
+  background: transparent;
+  border: 0;
+  border-left: 2px solid var(--sev-info-edge);
+  border-radius: 0;
+  padding: 8px 14px;
+}
+.sev-surface.sev-info .conclusion { font-size: 14px; font-weight: 550; color: var(--sev-info-heading); }
+.sev-surface.sev-info .reason,
+.sev-surface.sev-info .evidence-line,
+.sev-surface.sev-info .next-action { color: var(--sev-info-body); }
+.sev-surface.sev-success {
+  background: var(--sev-success-surface);
+  border: 1px solid var(--sev-success-border);
+  border-radius: 8px;
+  padding: 12px 16px;
+}
+.sev-surface.sev-success .conclusion { font-size: 15px; font-weight: 600; color: var(--sev-success-heading); }
+.sev-surface.sev-success .reason,
+.sev-surface.sev-success .evidence-line,
+.sev-surface.sev-success .next-action { color: var(--sev-success-body); }
+
+/* Page-level strips: glyph + label + one line, transparent
+   background, the severity rail only, NO enclosing box. Rail widths
+   follow the surfaces (5/3/2/none), so the silhouettes stay
+   distinct even in grayscale. */
+.sev-strip {
+  display: block;
+  padding: 6px 12px;
+  background: transparent;
+  font-size: 13px;
+}
+.sev-strip::before { margin-right: 6px; }
+.sev-strip.sev-error { border-left: 5px solid var(--sev-error-edge); color: var(--sev-error-body); }
+.sev-strip.sev-error::before { content: "\2715"; color: var(--sev-error-edge); }
+.sev-strip.sev-warning { border-left: 3px solid var(--sev-warning-edge); color: var(--sev-warning-body); }
+.sev-strip.sev-warning::before { content: "\25b2"; color: var(--sev-warning-edge); }
+.sev-strip.sev-info { border-left: 2px solid var(--sev-info-edge); color: var(--sev-info-body); }
+.sev-strip.sev-info::before { content: "\24d8"; color: var(--sev-info-edge); }
+.sev-strip.sev-success { color: var(--sev-success-body); }
+.sev-strip.sev-success::before { content: "\2713"; color: var(--sev-success-edge); }
 dl.rows { margin: 0 0 10px; display: grid; grid-template-columns: minmax(140px, max-content) minmax(0, 1fr); gap: 4px 14px; }
 @media (max-width: 540px) {
   dl.rows { grid-template-columns: minmax(0, 1fr); }
@@ -268,14 +718,167 @@ details.evidence { margin: 10px 0; }
 details.evidence > summary { cursor: pointer; color: var(--muted); font-size: 14px; }
 details.evidence .group { margin: 8px 0 0 0; padding: 8px 10px; border-left: 3px solid var(--line); }
 details.evidence .group > p:first-child { margin: 0 0 4px; font-weight: 600; font-size: 13px; }
-.verdict {
-  border: 1px solid var(--line);
-  border-left: 4px solid var(--accent);
-  border-radius: 8px;
-  padding: 10px 12px;
-  margin-top: 12px;
-}
+/* The verdict box's own layout: the severity surface classes carry
+   the whole chrome (the grammar block above). */
+.verdict { margin-top: 12px; }
 .verdict p { margin: 3px 0; }
 .verdict .layer { font-weight: 700; font-size: 12px; text-transform: uppercase; letter-spacing: 0.05em; color: var(--muted); }
-.error-report { border-left-color: var(--bad); }
+/* Evidence + Next action collapse under one native disclosure; the
+   summary reads like the evidence groups' summaries. */
+details.verdict-more { margin-top: 6px; }
+details.verdict-more > summary { cursor: pointer; color: var(--muted); font-size: 13px; }
+details.verdict-more[open] > summary { margin-bottom: 4px; }
 footer { color: var(--muted); font-size: 13px; padding: 12px 18px 30px; }
+
+/* A field and its action joined into one control: no gap, the button
+   overlapping the field's border by 1px so the seam is a single line.
+   The joined corners square off; the buttons need an opaque background
+   so the overlapped border does not show through. In the paste shape
+   the button hangs below-right of the textarea instead. */
+.input-group { display: flex; flex-wrap: wrap; }
+.input-group input, .input-group textarea { flex: 1 0 12rem; }
+.input-group > button { background: var(--card); }
+.input-group:not(.paste) > button { margin-left: -1px; border-top-left-radius: 0; border-bottom-left-radius: 0; }
+.input-group.paste { flex-direction: column; }
+.input-group.paste textarea { border-bottom-left-radius: 0; border-bottom-right-radius: 0; }
+.input-group.paste > button { align-self: flex-end; margin-top: -1px; border-top-left-radius: 0; border-top-right-radius: 0; }
+
+/* An input that carries page state but is read by the counts and the
+   progress line, never by the user: visually removed, still a real
+   labeled field (the persistence inventory names its label). */
+.sr-only { position: absolute; width: 1px; height: 1px; margin: -1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+
+/* Seed Generation: the observation buttons, the numbered masked word
+   grid, and the paginated address list. */
+.seed-obs-group { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin: 6px 0; }
+.seed-obs-group .obs-name { font-weight: 600; font-size: 14px; }
+.seed-obs-group .obs-count { font-variant-numeric: tabular-nums; }
+.seed-obs-group .secondary, #seed-reveal, #seed-xprv-reveal, #seed-more { font-size: 14px; }
+.seed-progress { font-weight: 600; color: var(--ink); }
+/* The seed words' standing caution: layout only; the warning strip
+   classes carry the chrome (the grammar block). */
+.seed-warning {
+  font-weight: 600;
+  margin: 6px 0;
+}
+.seed-words-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(10rem, 1fr)); gap: 6px; margin: 8px 0; }
+.seed-word-review { display: flex; flex-direction: column; gap: 4px; margin: 8px 0; }
+.seed-review-row { display: flex; gap: 8px; align-items: center; }
+.seed-review-row .seed-review-word { width: 12rem; padding: 2px 4px; font-size: 14px; background: transparent; border: 1px solid var(--line); border-radius: 4px; }
+.seed-review-row .seed-review-reveal { font-size: 13px; }
+.seed-review-row .seed-review-state { font-size: 12px; color: var(--bad); }
+.seed-word-cell {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  padding: 4px 8px;
+  background: color-mix(in srgb, var(--paper) 55%, var(--card));
+}
+.seed-word-cell .seed-word-num { font-size: 12px; color: var(--muted); min-width: 1.6em; text-align: right; font-variant-numeric: tabular-nums; }
+.seed-word-cell input { padding: 2px 4px; font-size: 14px; background: transparent; border: 0; }
+.seed-address-row { padding: 6px 0; border-bottom: 1px dashed var(--line); }
+.seed-address-row:last-child { border-bottom: 0; }
+.seed-address-row .seed-address-label { font-weight: 600; font-size: 13px; color: var(--muted); margin-right: 10px; }
+.seed-address-row details { margin: 2px 0 0; }
+.seed-address-row summary { cursor: pointer; color: var(--muted); font-size: 12px; }
+#seed-more, #xkey-more { margin-top: 8px; }
+
+/* The seed workbench's four tabs: the nav's own link vocabulary at a
+   section scale (the same border/radius/padding rhythm), the chosen
+   tab painted like the nav's active link. The bar's bottom rule
+   separates the tabs from the panel content. */
+.seed-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 3px;
+  padding: 4px 0;
+  border-bottom: 1px solid var(--line);
+  margin-bottom: 12px;
+}
+.seed-tab {
+  border: 1px solid transparent;
+  background: none;
+  color: var(--ink);
+  font: inherit;
+  font-size: 13px;
+  padding: 4px 9px;
+  border-radius: 6px;
+  cursor: pointer;
+}
+.seed-tab:hover { border-color: var(--line); }
+.seed-tab[aria-selected="true"] { background: var(--accent); color: var(--accent-ink); }
+
+/* The session context strip: the non-secret facts on every tab, one
+   quiet row that wraps beneath the tab bar; a dash separates the
+   facts (the strip's shape: "24 words - BIP-39 passphrase: Empty
+   [Edit] - BTC mainnet - Master fingerprint ..."), the clear control
+   rides at the row's end. Empty and Set render the same neutral way:
+   an empty passphrase is a valid wallet, not a warning. */
+.seed-context {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+  align-items: center;
+  background: var(--card);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 8px 12px;
+  margin-bottom: 12px;
+  font-size: 13px;
+}
+.seed-context-fact { color: var(--muted); }
+.seed-context-fact + .seed-context-fact::before { content: "-"; margin-right: 8px; }
+.seed-context-fact span { color: var(--ink); font-weight: 600; }
+.seed-context .mono { font-family: var(--mono); font-weight: 600; }
+#seed-clear-session { font-size: 13px; margin-left: auto; }
+#seed-passphrase-edit { font-size: 12px; padding: 1px 8px; }
+
+/* The passphrase apply's amber notice: it sits beneath the strip and
+   survives the tab switches; only its Dismiss control (or the
+   session's words reset) retires it. */
+#seed-passphrase-notice { margin: 0 0 12px; }
+#seed-passphrase-notice button { font-size: 12px; padding: 1px 8px; margin-left: 6px; }
+
+/* The shared empty states' Seed link: one component renders the line
+   on the three tabs that point back at the Seed tab. */
+.seed-empty-link { color: var(--accent); cursor: pointer; }
+.seed-empty-link:hover { text-decoration: underline; }
+
+/* The Root Keys tab's stacked expandable cards. */
+details.seed-card {
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 10px 12px;
+  margin-bottom: 10px;
+  background: color-mix(in srgb, var(--paper) 55%, var(--card));
+}
+details.seed-card > summary { cursor: pointer; font-weight: 600; font-size: 14px; }
+
+/* The BIP-85 tab's standing warning card: the grammar's warning
+   surface carries the chrome; this class only lays it out. */
+.seed-warning-card { margin: 8px 0 12px; }
+.seed-warning-card p { margin: 0; }
+
+/* A derived address's private-key row: the WIF field joins the
+   address row's own column flow. */
+.seed-address-row .seed-row-wif { max-width: 34rem; }
+.seed-address-row .seed-row-wif-reveal { font-size: 13px; }
+
+/* The Seed QR card: the matrix renders as an inline SVG on a white
+   tile (the QR must stay light-backed and dark-moded to scan, in any
+   theme), sized to the card. The import group's file input hides
+   behind its label control. */
+.seed-qr-figure {
+  background: #ffffff;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 12px;
+  margin: 8px 0;
+  width: fit-content;
+}
+.seed-qr-svg { display: block; width: 240px; height: 240px; image-rendering: pixelated; }
+#seed-qr-import-file { position: absolute; width: 1px; height: 1px; opacity: 0; pointer-events: none; }
+#seed-qr-import-file-label { cursor: pointer; }
+#seed-qr-import { display: flex; flex-direction: column; gap: 8px; margin-top: 10px; }

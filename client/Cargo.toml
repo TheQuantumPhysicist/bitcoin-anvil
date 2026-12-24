@@ -23,6 +23,24 @@ anvil-sign = { path = "../anvil-sign" }
 # Engine's bitcoin pin (mirrors the root workspace's spec; the two
 # locks resolve the same version so the engine's types line up).
 bitcoin = { version = "0.32", features = ["serde", "base64"] }
+# BIP 39 mnemonics (rust-bitcoin org): English wordlist only (no language
+# features), std only. Shares the graph's bitcoin_hashes (0.14.x), so no
+# second hash stack lands (docs/DEPENDENCIES.md).
+bip39 = { version = "3.0", default-features = false, features = ["std"] }
+# Seed QR set (docs/DEPENDENCIES.md section 1c, PENDING OWNER APPROVAL):
+# qrcodegen renders the QR matrix, rqrr decodes an uploaded image's QR
+# (image stack off; pixels come from the browser canvas), zeroize wipes
+# the payload buffers (a Seed QR IS the seed).
+qrcodegen = "1.8"
+rqrr = { version = "0.9", default-features = false }
+zeroize = "1.8"
+# Feature-activation only: enables getrandom's wasm_js backend (the
+# browser's Crypto.getRandomValues) so `randomness::rngs::SysRng` works
+# on wasm32-unknown-unknown. Pulled target-gated by anvil-wasm; native
+# builds never see it. anvil-wasm already depends on wasm-bindgen
+# unconditionally, the getrandom crate's own exception clause for
+# enabling this feature.
+getrandom = { version = "0.4", features = ["wasm_js"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1"
 strum = { version = "0.28", features = ["derive"] }
@@ -32,6 +50,7 @@ rstest = "0.29"
 # wasm-bindgen-futures, console_error_panic_hook, plus serde-wasm-bindgen
 # as the serialization door named in the same order.
 wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"
 serde-wasm-bindgen = "0.6"
 console_error_panic_hook = "0.1"
 web-sys = { version = "0.3", features = [] }

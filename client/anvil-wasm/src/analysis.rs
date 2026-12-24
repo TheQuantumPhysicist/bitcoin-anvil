@@ -286,8 +286,11 @@ fn chain_rule_sentence(
             } else {
                 "ordinary scriptPubKey"
             };
+            // The zero-based output index IS the displayed index (the
+            // shared label seam; Bitcoin convention).
             format!(
-                "Output {output_index} ({size} bytes) exceeds the XBT {kind} limit ({limit} bytes)"
+                "{} ({size} bytes) exceeds the XBT {kind} limit ({limit} bytes)",
+                crate::tx::human_index_label("Output", *output_index)
             )
         }
     }

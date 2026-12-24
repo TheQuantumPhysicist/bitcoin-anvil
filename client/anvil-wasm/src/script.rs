@@ -189,8 +189,22 @@ pub fn script_disassemble_report(disassembly: &ScriptDisassembly) -> InspectionR
     }
 }
 
+/// Where a trace ran: alone (the Script Trace page's interpreter, no
+/// transaction supplied) or inside a transaction context. The next
+/// action names what the result establishes per context (the
+/// round-14 finding): a standalone trace cannot send the user to
+/// "check this transaction in Analysis" -- no transaction was
+/// supplied.
+pub enum TraceContext {
+    Standalone,
+    Transaction,
+}
+
 /// Depths are sampled before each instruction; only completion supplies stack contents.
-pub fn script_trace_report(report: &anvil_script::TraceReport) -> InspectionReport {
+pub fn script_trace_report(
+    report: &anvil_script::TraceReport,
+    context: TraceContext,
+) -> InspectionReport {
     let mut rows = Vec::new();
     let mut evidence = Vec::new();
     for step in &report.steps {
@@ -222,11 +236,23 @@ pub fn script_trace_report(report: &anvil_script::TraceReport) -> InspectionRepo
                     format!("[{stack_text}]"),
                 )],
             ));
+            // The next action is contextual (the round-14 finding): a
+            // standalone trace explains what the result establishes
+            // and what full validation still needs; a transaction
+            // context keeps the Analysis referral.
+            let next_action = match context {
+                TraceContext::Standalone => {
+                    "This trace ran on the script alone. Full spend validation also needs the transaction and its previous outputs."
+                }
+                TraceContext::Transaction => {
+                    "Review the instruction depths. Full spend validation needs the previous outputs: check this transaction in Analysis, and verify signatures after signing."
+                }
+            };
             (
                 Badge::new(BadgeKind::Verified, "Standalone execution completed"),
                 "The standalone interpreter completed; no transaction was verified.".into(),
                 "The final stack has a true top element.",
-                "Inspect the final stack and verify the full spend separately with its previous output.",
+                next_action,
             )
         }
         TraceVerdict::Failed { error } => {

@@ -1,9 +1,13 @@
-//! The report renderer (DESIGN.md D-2-4, D-2-5): heading, badge,
-//! labeled rows, expandable evidence, four-layer verdict. One
-//! component renders every capability's report; no per-page DOM code
-//! repeats it.
+//! The report renderer (DESIGN.md D-2-4, D-2-5): heading, labeled
+//! rows, expandable evidence, four-layer verdict. One component
+//! renders every capability's report; no per-page DOM code repeats
+//! it. The verdict's severity treatment (the grammar's four
+//! surfaces) comes from the severity module's one mapping of the
+//! report's own badge kind, never from styling guesses; the verdict's
+//! Evidence and Next action layers collapse under one disclosure.
 
 use crate::dom::{el, el_text};
+use crate::severity::Severity;
 use anvil_wasm::report::{BadgeKind, InspectionReport, Row, RowValue};
 use wasm_bindgen::JsCast;
 use web_sys::{Document, Element, HtmlElement};
@@ -16,14 +20,6 @@ pub fn render(panel: &Element, report: &InspectionReport) {
 
     panel
         .append_child(&el_text(&doc, "h3", "", &report.heading))
-        .ok();
-    panel
-        .append_child(&el_text(
-            &doc,
-            "span",
-            &format!("badge {}", badge_class(&report.badge.kind)),
-            &report.badge.label,
-        ))
         .ok();
 
     let rows = build_rows(&doc, &report.rows);
@@ -44,28 +40,52 @@ pub fn render(panel: &Element, report: &InspectionReport) {
         panel.append_child(&details).ok();
     }
 
-    let verdict = el(&doc, "div", "verdict");
-    let layer = |name: &str, text: &str, class: &str| {
-        verdict
-            .append_child(&el_text(&doc, "p", "layer", name))
-            .ok();
-        let line = if let Some((before, rest)) = text.split_once('`')
-            && let Some((command, after)) = rest.split_once('`')
-            && command.starts_with("anvil ")
-        {
-            let line = el_text(&doc, "p", class, before);
-            line.append_child(&el_text(&doc, "code", "", command)).ok();
-            line.append_child(&el_text(&doc, "span", "", after)).ok();
-            line
-        } else {
-            el_text(&doc, "p", class, text)
-        };
-        verdict.append_child(&line).ok();
-    };
-    layer("Conclusion", &report.verdict.conclusion, "conclusion");
-    layer("Reason", &report.verdict.reason, "reason");
+    panel.append_child(&build_verdict(&doc, report)).ok();
+
+    panel
+        .dyn_ref::<HtmlElement>()
+        .expect("result panels are HtmlElements")
+        .set_hidden(false);
+}
+
+/// The four-layer verdict box (D-2-5), rendered as one severity
+/// surface: the badge kind's severity (the one mapping in
+/// `crate::severity`) picks the surface class set, and the badge
+/// rides the box inline before the Conclusion. Conclusion and Reason
+/// stay visible; Evidence and Next action collapse by default under
+/// one native disclosure (the same details/summary pattern the
+/// evidence groups use).
+fn build_verdict(doc: &Document, report: &InspectionReport) -> Element {
+    let severity = Severity::from(report.badge.kind);
+    let verdict = el(
+        doc,
+        "div",
+        &format!("verdict {}", severity.surface_classes()),
+    );
+    verdict
+        .append_child(&el_text(
+            doc,
+            "span",
+            &format!("badge {}", severity.badge_classes()),
+            &report.badge.label,
+        ))
+        .ok();
+    emit_layer(
+        doc,
+        &verdict,
+        "Conclusion",
+        &report.verdict.conclusion,
+        "conclusion",
+    );
+    emit_layer(doc, &verdict, "Reason", &report.verdict.reason, "reason");
+
+    let more = el(doc, "details", "verdict-more");
+    let summary = el_text(doc, "summary", "", "Show more details");
+    more.append_child(&summary).ok();
     if report.verdict.evidence.is_empty() {
-        layer(
+        emit_layer(
+            doc,
+            &more,
             "Evidence",
             &format!(
                 "{}: {}. No additional observations reported.",
@@ -74,26 +94,59 @@ pub fn render(panel: &Element, report: &InspectionReport) {
             "evidence-line",
         );
     } else {
-        verdict
-            .append_child(&el_text(&doc, "p", "layer", "Evidence"))
+        more.append_child(&el_text(doc, "p", "layer", "Evidence"))
             .ok();
         for fact in &report.verdict.evidence {
-            verdict
-                .append_child(&el_text(&doc, "p", "evidence-line", fact))
+            more.append_child(&el_text(doc, "p", "evidence-line", fact))
                 .ok();
         }
     }
-    layer("Next action", &report.verdict.next_action, "next-action");
-    panel.append_child(&verdict).ok();
+    emit_layer(
+        doc,
+        &more,
+        "Next action",
+        &report.verdict.next_action,
+        "next-action",
+    );
+    verdict.append_child(&more).ok();
+    verdict
+}
 
-    panel
-        .dyn_ref::<HtmlElement>()
-        .expect("result panels are HtmlElements")
-        .set_hidden(false);
+/// One verdict layer: the layer's name, then its line.
+fn emit_layer(doc: &Document, container: &Element, name: &str, text: &str, class: &str) {
+    container
+        .append_child(&el_text(doc, "p", "layer", name))
+        .ok();
+    container.append_child(&el_text(doc, "p", class, text)).ok();
+}
+
+/// The offending field's visible human label: the `.field-name` span
+/// of the label the control sits in ("Previous transactions (hex)"
+/// style). Internal ids never reach the visible layers (the round-14
+/// finding); the id itself stays in the collapsed evidence. A control
+/// without a field label (the header's chain profile) has none.
+fn field_display_label(doc: &Document, control_id: &str) -> Option<String> {
+    let name = doc
+        .get_element_by_id(control_id)?
+        .closest("label.field")
+        .ok()??
+        .query_selector(".field-name")
+        .ok()??;
+    let label = name
+        .dyn_ref::<web_sys::Element>()?
+        .text_content()?
+        .trim()
+        .to_string();
+    (!label.is_empty()).then_some(label)
 }
 
 /// Renders an error as the same report shape (D-2-6): what failed,
-/// why nothing was computed, and the corrective action.
+/// why nothing was computed, and the corrective action. The visible
+/// layers carry the actionable plain text and the offending field's
+/// HUMAN label (no internal ids); the technical evidence -- the
+/// engine's raw rejection and the internal field id -- stays in the
+/// collapsed details (the round-14 finding). The strong treatment
+/// rides the verdict box (the badge kind's data), not the panel.
 pub fn render_error(
     panel: &Element,
     detail: &str,
@@ -101,24 +154,38 @@ pub fn render_error(
     offending_field: Option<&str>,
 ) {
     let doc = panel.owner_document().expect("the panel has a document");
+    let label = offending_field.and_then(|id| field_display_label(&doc, id));
     let report = InspectionReport {
         heading: "The request could not run".into(),
         badge: anvil_wasm::report::Badge::new(BadgeKind::Rejected, "Needs attention"),
-        rows: vec![Row::text("What failed", detail)],
+        rows: match &label {
+            Some(label) => vec![Row::text("Refused field", label.clone())],
+            None => vec![],
+        },
         evidence: vec![],
         verdict: anvil_wasm::report::Verdict {
-            conclusion: detail.to_string(),
-            reason: "The engine refused the request; nothing was computed, and everything you entered is still in place.".into(),
+            conclusion: match &label {
+                Some(label) => format!(
+                    "The {label} field's input was refused before anything was computed; everything you entered is still in place."
+                ),
+                None => {
+                    "The engine refused the request before anything was computed; everything you entered is still in place.".into()
+                }
+            },
+            // The visible Reason is the actionable plain text (the
+            // page's own corrective sentence), never the engine's raw
+            // rejection and never a generic refusal.
+            reason: corrective.to_string(),
             evidence: vec![match offending_field {
-                Some(field) => format!("Input refusal. Check field: {field}."),
-                None => "Request refused before a result was available.".into(),
+                Some(field) => format!(
+                    "Input refusal. Check field: {field}. The engine's rejection: {detail}"
+                ),
+                None => format!("The engine's rejection: {detail}"),
             }],
             next_action: corrective.into(),
         },
     };
-    panel.set_class_name("result error-report");
     render(panel, &report);
-    panel.set_class_name("result");
     if let Some(field) = offending_field {
         crate::dom::focus(&doc, field);
     }
@@ -131,15 +198,6 @@ pub fn render_append(panel: &Element, report: &InspectionReport) {
     let block = el(&doc, "div", "report-block");
     render(&block, report);
     panel.append_child(&block).ok();
-}
-
-fn badge_class(kind: &BadgeKind) -> &'static str {
-    match kind {
-        BadgeKind::Decoded => "decoded",
-        BadgeKind::Verified => "verified",
-        BadgeKind::Unknown => "unknown",
-        BadgeKind::Rejected => "rejected",
-    }
 }
 
 fn build_rows(doc: &Document, rows: &[Row]) -> Element {

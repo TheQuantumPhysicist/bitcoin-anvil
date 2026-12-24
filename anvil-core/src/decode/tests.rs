@@ -145,16 +145,49 @@ fn bip143_p2wpkh_unsigned() {
     "5120ec0960fd554d64b44e5b5b62b5be6b5c0bca29a79b2ea3cd03b9d7eee53fbe1b",
     ScriptClass::P2tr
 )]
+// The signed Coinbin fixture's own input pubkey, as a bare P2PK output.
+#[case(
+    "410450863ad64a87ae8a2fe83c1af1a8403cb53f53e486d8511dad8a04887e5b23522cd470243453a299fa9e77237716103abc11a1df38855ed6f2ee187e9c582ba6ac",
+    ScriptClass::P2pk
+)]
 #[case("6a03935587", ScriptClass::OpReturn)]
-#[case("", ScriptClass::Unknown)]
-#[case("93", ScriptClass::Unknown)]
+// Data pushed bare, without OP_RETURN: a short push and a 4C-prefixed
+// long-form push of the same bytes.
+#[case("02616e", ScriptClass::BareData)]
+#[case("4c05616e76696c", ScriptClass::BareData)]
+#[case("", ScriptClass::NonStandard)]
+#[case("93", ScriptClass::NonStandard)]
+// A push and an opcode mixed: not bare data, not any known form.
+#[case("016187", ScriptClass::NonStandard)]
+// A truncated push (length prefix 02, one byte present).
+#[case("0261", ScriptClass::NonStandard)]
+// Witness version 16: a witness program shape the engine's forms do
+// not name.
+#[case(
+    "6020ec0960fd554d64b44e5b5b62b5be6b5c0bca29a79b2ea3cd03b9d7eee53fbe1b",
+    ScriptClass::NonStandard
+)]
 fn classification_table(#[case] script_hex: &str, #[case] class: ScriptClass) {
     let script = ScriptBuf::from_hex(script_hex).unwrap();
     assert_eq!(super::classify(script.as_script()), class);
 }
 
-/// Bare multisig classification: 1-of-2 and 2-of-3 shapes, with near-misses
-/// (m > n) left Unknown.
+/// The canonical display names: the vocabulary every report renders.
+#[test]
+fn script_class_display_names() {
+    assert_eq!(ScriptClass::P2pkh.to_string(), "P2PKH");
+    assert_eq!(ScriptClass::P2sh.to_string(), "P2SH");
+    assert_eq!(ScriptClass::P2wpkh.to_string(), "P2WPKH");
+    assert_eq!(ScriptClass::P2wsh.to_string(), "P2WSH");
+    assert_eq!(ScriptClass::P2tr.to_string(), "P2TR");
+    assert_eq!(ScriptClass::P2pk.to_string(), "P2PK");
+    assert_eq!(ScriptClass::OpReturn.to_string(), "OP_RETURN");
+    assert_eq!(ScriptClass::BareData.to_string(), "Bare data");
+    assert_eq!(ScriptClass::NonStandard.to_string(), "Nonstandard");
+}
+
+/// Bare multisig classification: 1-of-2 and 2-of-3 shapes with their
+/// m and n named, with near-misses (m > n) left NonStandard.
 #[test]
 fn multisig_classification() {
     use bitcoin::opcodes::all::{OP_CHECKMULTISIG, OP_PUSHNUM_1, OP_PUSHNUM_2, OP_PUSHNUM_3};
@@ -166,7 +199,7 @@ fn multisig_classification() {
     script_1_of_2.push_opcode(OP_CHECKMULTISIG);
     assert_eq!(
         super::classify(script_1_of_2.as_script()),
-        ScriptClass::Multisig
+        ScriptClass::Multisig { m: 1, n: 2 }
     );
 
     let mut script_2_of_3 = ScriptBuf::new();
@@ -178,10 +211,10 @@ fn multisig_classification() {
     script_2_of_3.push_opcode(OP_CHECKMULTISIG);
     assert_eq!(
         super::classify(script_2_of_3.as_script()),
-        ScriptClass::Multisig
+        ScriptClass::Multisig { m: 2, n: 3 }
     );
 
-    // m > n: not a well-formed multisig, Unknown.
+    // m > n: not a well-formed multisig, NonStandard.
     let mut script_m_gt_n = ScriptBuf::new();
     script_m_gt_n.push_opcode(OP_PUSHNUM_2);
     push_key(&mut script_m_gt_n, 0x11);
@@ -189,7 +222,13 @@ fn multisig_classification() {
     script_m_gt_n.push_opcode(OP_CHECKMULTISIG);
     assert_eq!(
         super::classify(script_m_gt_n.as_script()),
-        ScriptClass::Unknown
+        ScriptClass::NonStandard
+    );
+
+    // Display renders the threshold: the report's "Multisig 2-of-3" form.
+    assert_eq!(
+        ScriptClass::Multisig { m: 2, n: 3 }.to_string(),
+        "Multisig 2-of-3"
     );
 }
 

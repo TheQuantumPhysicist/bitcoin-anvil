@@ -149,9 +149,11 @@ fn input_kind(psbt: &Psbt, index: usize) -> Result<InputKind, crate::SignError> 
         }
         ScriptClass::P2wsh
         | ScriptClass::P2tr
+        | ScriptClass::P2pk
         | ScriptClass::OpReturn
-        | ScriptClass::Multisig
-        | ScriptClass::Unknown => Err(crate::SignError::PsbtUnsupportedScriptClass {
+        | ScriptClass::Multisig { m: _, n: _ }
+        | ScriptClass::BareData
+        | ScriptClass::NonStandard => Err(crate::SignError::PsbtUnsupportedScriptClass {
             input: index,
             class: classify(&txout.script_pubkey),
         }),

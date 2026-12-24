@@ -20,7 +20,7 @@
 //!   prevouts from the vector.
 //! - Live hardware (Sparrow plus a device) is never claimed here; the
 //!   recorded checklist for a real device test lives in
-//!   docs/TEST_PLAN.md.
+//!   README.md Test.
 
 use crate::edit::set_value;
 use crate::finalize::finalize;

@@ -766,9 +766,15 @@ pub fn input_type(input: &psbt::Input, psbt: &psbt::Psbt, index: usize) -> Input
             Some(ScriptClass::P2wsh) => InputType::P2shP2wsh,
             _ => InputType::P2sh,
         },
-        // OP_RETURN, bare multisig, and unrecognized scripts as an input's
-        // scriptPubKey are not spendable input types.
-        ScriptClass::OpReturn | ScriptClass::Multisig | ScriptClass::Unknown => InputType::Unknown,
+        // OP_RETURN, bare multisig, bare data, bare P2PK, and
+        // unrecognized scripts as an input's scriptPubKey are not input
+        // types this surface names (P2PK spending arrives with a Phase 5
+        // surface; the others are not spendable inputs).
+        ScriptClass::OpReturn
+        | ScriptClass::Multisig { m: _, n: _ }
+        | ScriptClass::P2pk
+        | ScriptClass::BareData
+        | ScriptClass::NonStandard => InputType::Unknown,
     }
 }
 

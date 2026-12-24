@@ -44,9 +44,10 @@ pub enum DecodeError {
 
 /// Best-effort classification of an output's scriptPubKey form.
 ///
-/// Best effort by design: unknown or exotic scripts are `Unknown`, never
-/// guessed into a near-miss class.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, strum::EnumIter, strum::Display)]
+/// Best effort by design: unknown or exotic scripts are `NonStandard`,
+/// never guessed into a near-miss class. The verdict is honest, not an
+/// error: a nonstandard output decodes and renders like any other.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, strum::EnumIter)]
 pub enum ScriptClass {
     /// Pay-to-pubkey-hash (legacy).
     P2pkh,
@@ -58,12 +59,43 @@ pub enum ScriptClass {
     P2wsh,
     /// Pay-to-taproot (v1 witness).
     P2tr,
+    /// Pay-to-public-key (bare key + OP_CHECKSIG).
+    P2pk,
     /// Data-carrying OP_RETURN output.
     OpReturn,
-    /// Bare multisig (OP_m <pubkeys> OP_n OP_CHECKMULTISIG).
-    Multisig,
+    /// Bare multisig (OP_m <pubkeys> OP_n OP_CHECKMULTISIG) with its
+    /// threshold m and key count n.
+    Multisig {
+        /// Required signatures (the OP_m threshold).
+        m: u8,
+        /// Total keys (the OP_n count).
+        n: u8,
+    },
+    /// A scriptPubKey made only of data pushes: data carried bare,
+    /// without OP_RETURN.
+    BareData,
     /// Anything the classifier cannot name.
-    Unknown,
+    NonStandard,
+}
+
+impl core::fmt::Display for ScriptClass {
+    // A hand-written match is deliberate here: strum's derive renders a
+    // variant name only, and Multisig carries its m-of-n data. A new
+    // variant must decide its own canonical name below.
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            ScriptClass::P2pkh => write!(f, "P2PKH"),
+            ScriptClass::P2sh => write!(f, "P2SH"),
+            ScriptClass::P2wpkh => write!(f, "P2WPKH"),
+            ScriptClass::P2wsh => write!(f, "P2WSH"),
+            ScriptClass::P2tr => write!(f, "P2TR"),
+            ScriptClass::P2pk => write!(f, "P2PK"),
+            ScriptClass::OpReturn => write!(f, "OP_RETURN"),
+            ScriptClass::Multisig { m, n } => write!(f, "Multisig {m}-of-{n}"),
+            ScriptClass::BareData => write!(f, "Bare data"),
+            ScriptClass::NonStandard => write!(f, "Nonstandard"),
+        }
+    }
 }
 
 /// One input's decoded facts.
@@ -219,8 +251,9 @@ fn script_hex(script: &ScriptBuf) -> String {
 }
 
 /// Best-effort classification, checked so that no earlier class can swallow a
-/// later one: OP_RETURN first, then the fixed programs, then bare multisig.
-/// Shared seam: anvil-psbt reuses it to classify PSBT UTXO scripts.
+/// later one: OP_RETURN first, then the fixed forms, then the push-shape
+/// forms (bare multisig, bare data). Shared seam: anvil-psbt reuses it to
+/// classify PSBT UTXO scripts.
 pub fn classify(script: &Script) -> ScriptClass {
     if script.is_op_return() {
         ScriptClass::OpReturn
@@ -234,19 +267,24 @@ pub fn classify(script: &Script) -> ScriptClass {
         ScriptClass::P2wsh
     } else if script.is_p2tr() {
         ScriptClass::P2tr
-    } else if is_multisig(script) {
-        ScriptClass::Multisig
+    } else if script.is_p2pk() {
+        ScriptClass::P2pk
+    } else if let Some((m, n)) = multisig_threshold(script) {
+        ScriptClass::Multisig { m, n }
+    } else if is_bare_data(script) {
+        ScriptClass::BareData
     } else {
-        ScriptClass::Unknown
+        ScriptClass::NonStandard
     }
 }
 
 /// Bare-multisig shape check per Core's `IsPayToMultisig`: OP_m, exactly n
-/// data pushes, OP_n, OP_CHECKMULTISIG, with 1 <= m <= n <= 16.
-fn is_multisig(script: &Script) -> bool {
+/// data pushes, OP_n, OP_CHECKMULTISIG, with 1 <= m <= n <= 16. Returns the
+/// threshold (m) and key count (n) the shape names.
+fn multisig_threshold(script: &Script) -> Option<(u8, u8)> {
     let items = disassemble(script);
     if items.len() < 4 {
-        return false;
+        return None;
     }
     // One exhaustive match per site: a new `ItemPayload` variant must
     // decide here whether it can open, close, or carry a bare multisig.
@@ -254,38 +292,54 @@ fn is_multisig(script: &Script) -> bool {
         Some(ItemPayload::Opcode(op)) => op,
         Some(ItemPayload::Push { opcode: _, data: _ })
         | Some(ItemPayload::Truncated { opcode: _ })
-        | None => return false,
+        | None => return None,
     };
     let n_op = match items.get(items.len() - 2).map(|item| item.payload) {
         Some(ItemPayload::Opcode(op)) => op,
         Some(ItemPayload::Push { opcode: _, data: _ })
         | Some(ItemPayload::Truncated { opcode: _ })
-        | None => return false,
+        | None => return None,
     };
     let last_op = match items.last().map(|item| item.payload) {
         Some(ItemPayload::Opcode(op)) => op,
         Some(ItemPayload::Push { opcode: _, data: _ })
         | Some(ItemPayload::Truncated { opcode: _ })
-        | None => return false,
+        | None => return None,
     };
     if last_op.to_u8() != bitcoin::opcodes::all::OP_CHECKMULTISIG.to_u8() {
-        return false;
+        return None;
     }
-    // OP_1..OP_16 encode 1..=16 as bytes 0x51..=0x60.
+    // OP_1..OP_16 encode 1..=16 as bytes 0x51..=0x60; OP_0 underflows
+    // to None, and 1..=16 is exactly the legal m and n range.
     let (Some(m), Some(n)) = (
-        m_op.to_u8().checked_sub(0x50).map(usize::from),
-        n_op.to_u8().checked_sub(0x50).map(usize::from),
+        m_op.to_u8().checked_sub(0x50),
+        n_op.to_u8().checked_sub(0x50),
     ) else {
-        return false;
+        return None;
     };
-    let key_count_ok = items.len() == n + 3;
+    let key_count_ok = usize::from(n) + 3 == items.len();
     let middle_pushes_only = items[1..items.len() - 2]
         .iter()
         .all(|item| match item.payload {
             ItemPayload::Push { opcode: _, data: _ } => true,
             ItemPayload::Opcode(_) | ItemPayload::Truncated { opcode: _ } => false,
         });
-    m <= n && key_count_ok && middle_pushes_only
+    (m <= n && key_count_ok && middle_pushes_only).then_some((m, n))
+}
+
+/// Bare-data shape: the script's every instruction is a complete data
+/// push, at least one of them, with no opcode at all. An OP_RETURN-led
+/// script classifies earlier (OpReturn); a truncated push is malformed,
+/// not data, and lands in NonStandard.
+fn is_bare_data(script: &Script) -> bool {
+    let mut pushes = 0usize;
+    for item in disassemble(script) {
+        match item.payload {
+            ItemPayload::Push { opcode: _, data: _ } => pushes += 1,
+            ItemPayload::Opcode(_) | ItemPayload::Truncated { opcode: _ } => return false,
+        }
+    }
+    pushes > 0
 }
 
 #[cfg(test)]

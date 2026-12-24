@@ -19,7 +19,8 @@ use anvil_wasm::psbt::{
 };
 use anvil_wasm::report::{BadgeKind, InspectionReport};
 use anvil_wasm::script::{
-    AsmModeArg, script_assemble_typed, script_disassemble_report, script_disassemble_typed,
+    AsmModeArg, TraceContext, script_assemble_typed, script_disassemble_report,
+    script_disassemble_typed, script_trace_report, script_trace_typed,
 };
 use anvil_wasm::sighash::{
     SighashExplainArgs, SighashVerifyArgs, sighash_explain_typed, sighash_verify_report,
@@ -27,8 +28,9 @@ use anvil_wasm::sighash::{
 };
 use anvil_wasm::tx::{
     tx_decode_report, tx_decode_typed, tx_dust_report, tx_dust_typed, tx_edit_add_output_typed,
-    tx_fee_report, tx_fee_typed, tx_validity_report, tx_validity_typed,
+    tx_fee_report, tx_fee_typed, tx_validity_report, tx_validity_typed, unsigned_inputs_present,
 };
+use bitcoin::hex::{DisplayHex as _, FromHex as _};
 use rstest::rstest;
 use std::path::PathBuf;
 use std::sync::OnceLock;
@@ -99,12 +101,57 @@ fn row_value(report: &InspectionReport, label: &str) -> String {
         .unwrap_or_else(|| panic!("no {label:?} row in {}", report.heading))
 }
 
+/// The row value inside one named evidence group, for the per-output
+/// and per-input fact checks.
+fn evidence_row_value(report: &InspectionReport, group: &str, label: &str) -> String {
+    let group = report
+        .evidence
+        .iter()
+        .find(|candidate| candidate.label == group)
+        .unwrap_or_else(|| panic!("no {group:?} group in {}", report.heading));
+    group
+        .rows
+        .iter()
+        .find(|row| row.label == label)
+        .map(|row| row.value.clone())
+        .unwrap_or_else(|| panic!("no {label:?} row in group {group:?}"))
+}
+
+/// A minimal one-output transaction paying the script hex, for the
+/// per-output Type checks (the report formation's own input).
+fn tx_with_output(script_hex: &str) -> String {
+    use bitcoin::consensus::encode::serialize;
+    let tx = bitcoin::Transaction {
+        version: bitcoin::transaction::Version::ONE,
+        lock_time: bitcoin::absolute::LockTime::ZERO,
+        input: vec![],
+        output: vec![bitcoin::TxOut {
+            value: bitcoin::Amount::from_sat(1),
+            script_pubkey: bitcoin::ScriptBuf::from_hex(script_hex).expect("a fixed script vector"),
+        }],
+    };
+    serialize(&tx).as_hex().to_string()
+}
+
+/// The decode report's Type row: the Type group of the one-output tx
+/// paying `script_hex`, decoded under `profile`.
+fn output_type(script_hex: &str, profile: ChainProfile) -> String {
+    let report = tx_decode_report(
+        &tx_decode_typed(&tx_with_output(script_hex)).unwrap(),
+        profile,
+    );
+    evidence_row_value(&report, "Output 0", "Type")
+}
+
 // --- tx decode -------------------------------------------------------------
 
 #[test]
 fn decode_fixture_matches_its_expected_facts() {
     let expected = &fixture("tx-decode/signed-mainnet.json")["expected"];
-    let report = tx_decode_report(&tx_decode_typed(&mainnet_tx_hex()).unwrap());
+    let report = tx_decode_report(
+        &tx_decode_typed(&mainnet_tx_hex()).unwrap(),
+        ChainProfile::Mainnet,
+    );
     assert_report_shape(&report);
     assert_eq!(report.badge.kind, BadgeKind::Decoded);
     assert_eq!(
@@ -118,6 +165,152 @@ fn decode_fixture_matches_its_expected_facts() {
     assert_eq!(
         row_value(&report, "Total size (bytes)"),
         expected["size_bytes"].to_string()
+    );
+    // The per-output money row is the fixture's own sats figure: the
+    // displayed value comes from the decoded bytes, pinned by the
+    // committed vector.
+    assert_eq!(
+        evidence_row_value(&report, "Output 0", "Value"),
+        expected["outs"][0]["value_sats"].as_str().unwrap()
+    );
+}
+
+/// The fixture output's Type row: the classified class plus the
+/// address it pays under the report's profile. The address is the
+/// Coinbin fixture output's hash160 (097072524438d003d23a2f23edb65aae1bb3e469),
+/// base58check encoded with version byte 0x00, computed independently
+/// of the engine's address code.
+#[test]
+fn decode_fixture_output_names_its_type_and_address() {
+    let report = tx_decode_report(
+        &tx_decode_typed(&mainnet_tx_hex()).unwrap(),
+        ChainProfile::Mainnet,
+    );
+    assert_eq!(report.evidence.len(), 2, "one group per input and output");
+    assert_eq!(
+        evidence_row_value(&report, "Output 0", "Type"),
+        "P2PKH - 1runeksijzfVxyrpiyCY2LCBvYsSiFsCm (the address under Mainnet)"
+    );
+}
+
+/// The address re-derives under the profile: testnet3 renders its own
+/// base58 form; Xbt is byte-identical to mainnet by design (its
+/// chaincfg keeps Bitcoin's version bytes and HRP).
+#[test]
+fn decode_addresses_rederive_under_the_profile() {
+    let report = tx_decode_report(
+        &tx_decode_typed(&mainnet_tx_hex()).unwrap(),
+        ChainProfile::Testnet3,
+    );
+    assert_eq!(
+        evidence_row_value(&report, "Output 0", "Type"),
+        "P2PKH - mgNs5hqrXmRvH5TUYHwaMwYX3v9aPQwvXn (the address under Testnet3)"
+    );
+    let report = tx_decode_report(
+        &tx_decode_typed(&mainnet_tx_hex()).unwrap(),
+        ChainProfile::Xbt,
+    );
+    assert_eq!(
+        evidence_row_value(&report, "Output 0", "Type"),
+        "P2PKH - 1runeksijzfVxyrpiyCY2LCBvYsSiFsCm (the address under Xbt)"
+    );
+}
+
+/// The P2SH spend note: the script hash needs the redeem script to
+/// spend, named beside the address. The address is the table script's
+/// hash160, base58check encoded with version byte 0x05.
+#[test]
+fn p2sh_output_names_the_redeem_script_note() {
+    assert_eq!(
+        output_type(
+            "a914010966776006953d5567439e5e39f86a0d273bee87",
+            ChainProfile::Mainnet
+        ),
+        "P2SH - 31nVrspaydBz8aMpxH9WkS2DuhgqS1fCuG (the address under Mainnet; spending needs the redeem script)"
+    );
+}
+
+/// The Type matrix through the report door, one case per class: the
+/// witness forms' addresses are the BIP 173/350 reference encodings
+/// of the table scripts' programs (validated against BIP 173's own
+/// P2WPKH vector), the threshold renders "m-of-n", and the
+/// addressless forms render bare.
+#[test]
+fn output_type_matrix_renders_each_class() {
+    let multisig = {
+        // OP_2, three 33-byte key pushes, OP_3, OP_CHECKMULTISIG.
+        let key = format!("2102{}", "11".repeat(32));
+        format!("52{key}{key}{key}53ae")
+    };
+    let cases = [
+        (
+            "001479091972186c449eb1ded22b78e40d009bdf0089",
+            "P2WPKH - bc1q0yy3juscd3zfavw76g4h3eqdqzda7qyf58rj4m (the address under Mainnet)",
+        ),
+        (
+            "0020ec0960fd554d64b44e5b5b62b5be6b5c0bca29a79b2ea3cd03b9d7eee53fbe1b",
+            "P2WSH - bc1qasykpl24f4jtgnjmtd3tt0ntts9u52d8nvh28ngrh8t7aeflhcdsvq2t9e (the address under Mainnet; spending needs the witness script)",
+        ),
+        (
+            "5120ec0960fd554d64b44e5b5b62b5be6b5c0bca29a79b2ea3cd03b9d7eee53fbe1b",
+            "P2TR - bc1pasykpl24f4jtgnjmtd3tt0ntts9u52d8nvh28ngrh8t7aeflhcdsxh2za9 (the address under Mainnet)",
+        ),
+        (multisig.as_str(), "Multisig 2-of-3"),
+        ("6a03935587", "OP_RETURN"),
+        ("02616e", "Bare data"),
+        ("51", "Nonstandard"),
+    ];
+    for (script_hex, expected) in cases {
+        assert_eq!(output_type(script_hex, ChainProfile::Mainnet), expected);
+    }
+}
+
+/// A segwit input's evidence names the witness stack size beside its
+/// items; the legacy fixture's inputs carry none and render none.
+#[test]
+fn witnessed_input_shows_its_stack_size() {
+    use bitcoin::consensus::encode::serialize;
+    let mut tx = bitcoin::Transaction {
+        version: bitcoin::transaction::Version::TWO,
+        lock_time: bitcoin::absolute::LockTime::ZERO,
+        input: vec![bitcoin::TxIn {
+            previous_output: bitcoin::OutPoint::null(),
+            script_sig: bitcoin::ScriptBuf::new(),
+            sequence: bitcoin::Sequence::ENABLE_RBF_NO_LOCKTIME,
+            witness: bitcoin::Witness::new(),
+        }],
+        output: vec![],
+    };
+    let mut witness = bitcoin::Witness::new();
+    witness.push(Vec::from_hex(
+        "30440220299fffaf20745458111e7826e5c2cca3b78dd27c97e0a513aab807f0d724103402203247498cfb019bbbd3d629814c8703e974f177478f6fde53503a9b1088852fad01",
+    ).unwrap());
+    witness.push(vec![0x11; 33]);
+    tx.input[0].witness = witness;
+    let report = tx_decode_report(
+        &tx_decode_typed(&serialize(&tx).as_hex().to_string()).unwrap(),
+        ChainProfile::Mainnet,
+    );
+    assert_eq!(
+        evidence_row_value(&report, "Input 0", "Witness stack"),
+        "2 items"
+    );
+    // The legacy fixture's input carries no witness stack and names
+    // none: absence, not a zero.
+    let legacy = tx_decode_report(
+        &tx_decode_typed(&mainnet_tx_hex()).unwrap(),
+        ChainProfile::Mainnet,
+    );
+    let input_group = legacy
+        .evidence
+        .iter()
+        .find(|group| group.label == "Input 0")
+        .expect("the fixture's input group");
+    assert!(
+        !input_group
+            .rows
+            .iter()
+            .any(|row| row.label == "Witness stack")
     );
 }
 
@@ -165,11 +358,71 @@ fn fee_is_inputs_minus_outputs_with_prevouts_supplied() {
     // The fixture's one output pays 99900000 sats; the spent prevout's
     // value is chosen so the fee is a whole, known number.
     let prevouts = vec![Some(100_000_000u64)];
-    let (estimate, vsize, rate) = tx_fee_typed(&mainnet_tx_hex(), &prevouts).unwrap();
-    let report = tx_fee_report(&estimate, vsize, rate);
+    let (estimate, vsize, _rate) = tx_fee_typed(&mainnet_tx_hex(), &prevouts).unwrap();
+    // The signed fixture's size is final: the rate renders exact.
+    let unsigned = unsigned_inputs_present(&mainnet_tx_hex());
+    assert!(!unsigned, "the signed fixture carries signature material");
+    let report = tx_fee_report(&estimate, vsize, unsigned);
     assert_report_shape(&report);
     assert_eq!(report.badge.label, "Fee known");
-    assert_eq!(row_value(&report, "Fee"), "100000 sats (0.00100000 BTC)");
+    // Both units: exact grouped sats plus the exact rate per vByte
+    // (integer math over the engine's weight/4 ceil).
+    let fee_row = row_value(&report, "Fee");
+    assert!(fee_row.starts_with("100,000 sats ("), "fee row {fee_row:?}");
+    assert!(fee_row.ends_with("sats/vByte)"), "fee row {fee_row:?}");
+    assert!(!fee_row.contains("estimated"), "fee row {fee_row:?}");
+}
+
+/// The round-14 finding: a fee rate over an UNSIGNED transaction's
+/// size is an estimate, labeled with the build report's own phrase;
+/// the sats figure stays exact-labeled.
+#[test]
+fn a_fee_rate_over_an_unsigned_size_is_labeled_estimated() {
+    // A minimal unsigned legacy transaction: two inputs with empty
+    // scriptSigs and no witnesses (the builder's own shape).
+    let unsigned_hex = "020000000222222222222222222222222222222222222222222222222222222222222222220000000000ffffffff11111111111111111111111111111111111111111111111111111111111111110000000000ffffffff01e803000000000000015100000000";
+    assert!(unsigned_inputs_present(unsigned_hex));
+    let prevouts = vec![Some(1_000u64), Some(2_000u64)];
+    let (estimate, vsize, _rate) = tx_fee_typed(unsigned_hex, &prevouts).unwrap();
+    let report = tx_fee_report(&estimate, vsize, unsigned_inputs_present(unsigned_hex));
+    assert_eq!(report.badge.label, "Fee known");
+    let fee_row = row_value(&report, "Fee");
+    // The sats figure stays exact; the rate names the estimate.
+    assert!(fee_row.starts_with("2,000 sats ("), "fee row {fee_row:?}");
+    assert!(
+        fee_row.contains(
+            "sats/vByte, estimated: the unsigned size; the signed transaction is larger)"
+        ),
+        "fee row {fee_row:?}"
+    );
+    // The Conclusion's two-fact split (the round-15 finding): the
+    // exact sats, then the estimated rate as its own sentence. The
+    // long qualification stays only on the Fee row.
+    assert_eq!(
+        report.verdict.conclusion,
+        "The fee is exactly 2,000 sats. The fee rate is estimated from the unsigned transaction size."
+    );
+}
+
+/// The round-14 finding: a standalone trace's next action explains
+/// what the result establishes and what is missing, and never refers
+/// to "this transaction in Analysis"; a transaction context keeps the
+/// referral.
+#[test]
+fn the_trace_next_action_follows_the_context() {
+    let trace = script_trace_typed("5151", &[]).expect("the trace runs");
+    let standalone = script_trace_report(&trace, TraceContext::Standalone);
+    assert_eq!(
+        standalone.verdict.next_action,
+        "This trace ran on the script alone. Full spend validation also needs the transaction and its previous outputs."
+    );
+    let contextual = script_trace_report(&trace, TraceContext::Transaction);
+    assert!(
+        contextual
+            .verdict
+            .next_action
+            .contains("check this transaction in Analysis")
+    );
 }
 
 // --- edit ---------------------------------------------------------------------
@@ -319,6 +572,31 @@ fn ecdsa_verify_fixture_verifies_over_the_same_digest() {
     let validity = sighash_verify_typed(&args).unwrap();
     let report = sighash_verify_report(&validity, 0);
     assert_eq!(report.badge.label, "Signature valid");
+}
+
+// --- authorization rows (sign) -------------------------------------------------
+
+/// The sign page's authorization rows over the Coinbin signed fixture
+/// with the fixture's own prevout: the three money facts the signer
+/// must see before authorizing, each in exact sats.
+#[test]
+fn authorization_rows_pin_the_signed_fixture_money_facts() {
+    let rows = anvil_wasm::tx::authorization_rows(
+        &mainnet_tx_hex(),
+        0,
+        &legacy_prevout(),
+        ChainProfile::Mainnet,
+    )
+    .unwrap();
+    let row = |label: &str| {
+        rows.iter()
+            .find(|row| row.label == label)
+            .map(|row| row.value.clone())
+            .unwrap_or_else(|| panic!("no {label:?} row"))
+    };
+    assert_eq!(row("Previous output (sats)"), "100000000");
+    assert_eq!(row("Output 0 (sats)"), "99900000");
+    assert_eq!(row("Total outputs (sats)"), "99900000");
 }
 
 // --- script ------------------------------------------------------------------------
@@ -498,6 +776,18 @@ fn psbt_inspect_reports_inputs_and_outputs() {
     assert_report_shape(&shaped);
     assert_eq!(row_value(&shaped, "Inputs"), "1");
     assert_eq!(row_value(&shaped, "Outputs"), "1");
+    // The per-output rows carry the exact sats figure and the exact
+    // recipient: the address the build fixture pays (the same one its
+    // own JSON pins), the sats its 0.999 BTC output is in whole sats.
+    let spend_address =
+        fixture("tx-build-sign/build-unsigned-p2pkh.json")["input"]["spend_address"]
+            .as_str()
+            .unwrap();
+    assert_eq!(evidence_row_value(&shaped, "Output 0", "Value"), "99900000");
+    assert_eq!(
+        evidence_row_value(&shaped, "Output 0", "Address"),
+        spend_address
+    );
 }
 
 #[test]
@@ -526,51 +816,144 @@ fn psbt_add_output_edit_reports_the_change() {
     assert_eq!(report.badge.label, "Edited");
 }
 
-// --- network: the honest no-send surfaces -------------------------------------------
+// --- network: the destination-first surfaces ----------------------------------------
+
+/// A destination for the native rounds: the URL passes the shape
+/// check but never dials (the browser fetch is not reachable from a
+/// native test, so only the pre-network refusals run here).
+fn probe_destination() -> anvil_wasm::network::NodeDestination {
+    anvil_wasm::network::NodeDestination {
+        url: "http://192.168.1.46:8332".to_string(),
+        username: "anvil-user".to_string(),
+        password: "anvil-pass".to_string(),
+    }
+}
 
 #[test]
-fn broadcast_report_shows_the_request_and_never_claims_a_send() {
-    let request = anvil_wasm::network::rpc_broadcast_request_typed(
-        "local-node",
+fn broadcast_review_report_states_the_destination_and_the_txid() {
+    let report = anvil_wasm::network::broadcast_review_report(
+        "http://192.168.1.46:8332",
         &mainnet_tx_hex(),
         "Mainnet",
     )
     .unwrap();
-    let report = anvil_wasm::network::rpc_broadcast_report(&request).unwrap();
     assert_report_shape(&report);
-    assert_eq!(report.badge.label, "Not sent");
+    // The destination is the report's first fact: the broadcast sends
+    // there and nowhere else.
+    assert_eq!(
+        report.rows.first().map(|row| row.label.as_str()),
+        Some("Destination")
+    );
+    assert_eq!(
+        row_value(&report, "Destination"),
+        "http://192.168.1.46:8332"
+    );
     assert_eq!(row_value(&report, "Chain profile"), "Mainnet");
-    assert_eq!(row_value(&report, "Node"), "local-node");
-    // The verdict says plainly that nothing was submitted, and names
-    // the CLI command that runs the request against a node.
+    // The armed gate's facts: the txid, the cannot-recall warning,
+    // and the nothing-sent-yet statement.
+    assert_eq!(report.badge.label, "Armed");
     let verdict_text = format!(
         "{} {} {}",
         report.verdict.conclusion, report.verdict.reason, report.verdict.next_action
     );
     assert!(
-        verdict_text.to_lowercase().contains("nothing is submitted"),
+        verdict_text.contains("Nothing is sent yet"),
         "the verdict states the no-send fact: {verdict_text}"
     );
     assert!(
-        verdict_text.contains("anvil rpc broadcast"),
-        "the verdict names the CLI command: {verdict_text}"
+        verdict_text.contains("Broadcasting cannot be recalled"),
+        "the verdict carries the cannot-recall warning: {verdict_text}"
     );
     assert!(
-        !report.heading.to_lowercase().contains("acceptance"),
-        "the heading claims no acceptance: {}",
-        report.heading
+        verdict_text.contains("the transaction goes there and nowhere else"),
+        "the verdict carries the destination statement: {verdict_text}"
     );
 }
 
 #[test]
-fn broadcast_request_refuses_an_unknown_profile() {
-    let error = anvil_wasm::network::rpc_broadcast_request_typed(
-        "local-node",
+fn broadcast_review_report_refuses_garbage_before_any_send() {
+    let error = anvil_wasm::network::broadcast_review_report(
+        "http://192.168.1.46:8332",
+        "not-hex",
+        "Mainnet",
+    )
+    .expect_err("garbage is refused before any send question arises");
+    assert!(!error.detail.is_empty());
+}
+
+/// A minimal block-on for the async door tests that never reach a
+/// browser call: a plain poll loop drives them to completion without
+/// a runtime (the explorer pattern's helper).
+fn drive_to_completion<F: std::future::Future>(future: F) -> F::Output {
+    use std::task::{Context, Poll, Waker};
+    let mut future = std::pin::pin!(future);
+    let waker = Waker::noop();
+    let mut context = Context::from_waker(waker);
+    loop {
+        match future.as_mut().poll(&mut context) {
+            Poll::Ready(output) => return output,
+            Poll::Pending => std::thread::yield_now(),
+        }
+    }
+}
+
+#[test]
+fn the_broadcast_and_probe_doors_refuse_an_unknown_profile() {
+    let error = drive_to_completion(anvil_wasm::network::node_broadcast_typed(
+        &probe_destination(),
         &mainnet_tx_hex(),
         "chaosnet",
-    )
+    ))
     .expect_err("unknown profile refused");
     assert!(error.detail.contains("chain profile"));
+    let error = drive_to_completion(anvil_wasm::network::node_connection_probe_typed(
+        &probe_destination(),
+        "chaosnet",
+    ))
+    .expect_err("unknown profile refused");
+    assert!(error.detail.contains("chain profile"));
+}
+
+#[test]
+fn a_malformed_destination_refuses_both_doors_without_a_request() {
+    let mut destination = probe_destination();
+    destination.url = "192.168.1.46:8332".to_string();
+    let outcome = drive_to_completion(anvil_wasm::network::node_connection_probe_typed(
+        &destination,
+        "Mainnet",
+    ))
+    .unwrap();
+    assert_eq!(
+        outcome,
+        anvil_wasm::network::ProbeOutcome::Failed(
+            anvil_wasm::network::NodeCallFailure::BadDestination
+        )
+    );
+    let verdict = drive_to_completion(anvil_wasm::network::node_broadcast_typed(
+        &destination,
+        &mainnet_tx_hex(),
+        "Mainnet",
+    ))
+    .unwrap();
+    assert_eq!(
+        verdict,
+        anvil_wasm::network::BroadcastVerdict::Failed(
+            anvil_wasm::network::NodeCallFailure::BadDestination
+        )
+    );
+}
+
+#[test]
+fn the_broadcast_door_refuses_garbage_before_any_send() {
+    let verdict = drive_to_completion(anvil_wasm::network::node_broadcast_typed(
+        &probe_destination(),
+        "zzzz",
+        "Mainnet",
+    ));
+    assert!(
+        verdict.is_err(),
+        "garbage hex is refused before any send question arises"
+    );
 }
 
 // --- error shape -------------------------------------------------------------------------

@@ -5,20 +5,148 @@
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="color-scheme" content="light dark">
 <title>Bitcoin Anvil</title>
+    <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Ccircle cx='32' cy='32' r='30' fill='%23f7931a'/%3E%3Cg stroke='%23fff' stroke-width='4.5' fill='none' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M23 17v30M23 17h10a6.5 6.5 0 0 1 0 13H23M23 30h12a6.5 6.5 0 0 1 0 13H23M27 13v4M33 13v4M27 47v4M33 47v4'/%3E%3C/g%3E%3C/svg%3E">
 <link data-trunk rel="css" href="style.css">
 <link data-trunk rel="rust" data-bin="anvil-ui">
+<!-- The boot curtain's critical CSS, INLINE in the head: the curtain
+     must cover the page at first paint, before any stylesheet fetch,
+     so the uninitialized shell never flashes the raw page beneath.
+     This block is the curtain's ONLY style home (no copy in
+     style.css): pending shows the curtain, ready hides it (the wasm
+     boot's last act flips the body attribute), failed keeps it and
+     swaps the contents for the failure report. The stack's contents
+     reveal 200ms after the surface paints (the animation-delay), so
+     a fast boot shows only the dark background with no flash. -->
+<style id="boot-curtain-css">
+#boot-curtain {
+  position: fixed;
+  inset: 0;
+  z-index: 9999;
+  display: grid;
+  place-items: center;
+  background: #0B0E12;
+}
+.boot-stack {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  transform: translateY(-24px);
+  animation: boot-reveal 0s linear 200ms backwards;
+}
+@keyframes boot-reveal { from { visibility: hidden; } to { visibility: visible; } }
+.boot-wordmark { font-size: 24px; font-weight: 600; line-height: 1.2; color: #E6EDF3; }
+.boot-spinner {
+  width: 20px;
+  height: 20px;
+  margin-top: 24px;
+  border: 2px solid #303843;
+  border-top-color: #F7931A;
+  border-radius: 50%;
+}
+.boot-wait { margin-top: 12px; font-size: 14px; line-height: 20px; color: #9BA6B2; }
+.boot-fail-text { display: none; margin-top: 12px; font-size: 14px; line-height: 20px; color: #9BA6B2; }
+.boot-retry {
+  display: none;
+  height: 40px;
+  margin-top: 20px;
+  padding: 0 24px;
+  border: 0;
+  border-radius: 8px;
+  background: #F7931A;
+  color: #0B0E12;
+  font: inherit;
+  font-size: 14px;
+  font-weight: 600;
+  cursor: pointer;
+}
+body[data-boot="failed"] .boot-spinner,
+body[data-boot="failed"] .boot-wait { display: none; }
+body[data-boot="failed"] .boot-fail-text { display: block; }
+body[data-boot="failed"] .boot-retry { display: inline-flex; align-items: center; }
+body[data-boot="ready"] #boot-curtain { display: none; }
+/* The spinner rotates only where motion is welcome; reduced motion
+   keeps the static ring. The 200ms reveal above is timing, not
+   motion: it gates the flash, so it applies either way. */
+@media (prefers-reduced-motion: no-preference) {
+  .boot-spinner { animation: boot-rotate 900ms linear infinite; }
+}
+@keyframes boot-rotate { to { transform: rotate(360deg); } }
+</style>
 </head>
-<body>
+<body data-boot="pending">
+<!-- The boot curtain: a full-viewport opaque overlay, the boot's
+     single honest surface. It ships visible so the uninitialized
+     shell paints it over the raw page (the critical CSS above is in
+     the head, before any fetch), the wasm boot's last act flips
+     data-boot to "ready" and the curtain hides immediately (no fade,
+     no minimum display time, no layout shift: it is a fixed overlay,
+     the page beneath is already laid out). The 30s inline glue below
+     flips "failed": the spinner leaves, the failure line and the
+     Retry control replace it, and focus moves to Retry on failure
+     only. No fake progress, no automatic retries, no technical
+     dumps: the curtain says only what is true.
+     The lock beneath: the application element (not the body) ships
+     inert and aria-busy while nothing is wired, so neither pointer
+     nor keyboard nor AT reaches the unwired controls. Both exits
+     manage the attribute pair -- ready removes it in the wasm (the
+     run() last act), failed leaves the app locked behind the opaque
+     curtain with Retry as the one live control. -->
+<div id="boot-curtain" role="status" aria-atomic="true">
+  <div class="boot-stack">
+    <span class="boot-wordmark">Anvil</span>
+    <span class="boot-spinner" aria-hidden="true"></span>
+    <span class="boot-wait">Starting Anvil…</span>
+    <span class="boot-fail-text">Anvil didn't finish starting. Reload to try again.</span>
+    <button type="button" id="boot-retry" class="boot-retry" onclick="location.reload()">Retry</button>
+  </div>
+</div>
+<div id="app" inert aria-busy="true">
 <header class="topbar">
   <div class="brand"><span>BITCOIN ANVIL</span></div>
+  <!-- The boot indicator: the static shell paints before the wasm
+       module instantiates and wires the handlers, so until the boot
+       completes the page is dimmed and inert (style.css). Both the
+       starting line and the failure line ship in the markup; CSS
+       shows the one the body's data-boot state names, so the flip
+       stays pure styling and the copy is honest from first paint. -->
   <label class="chain-picker">Chain profile
-    <select id="chain-profile" aria-label="Chain profile"></select>
+    <!-- Options ship in the markup so the menu is complete at first
+         paint: otherwise a fresh reload waits out the whole wasm
+         download before any option exists. The wasm boot only adds
+         behavior (listeners, persistence, invalidation). -->
+    <select id="chain-profile" aria-label="Chain profile">
+      <optgroup label="BTC">
+        <option value="Mainnet">BTC mainnet</option>
+        <option value="Testnet3">testnet3</option>
+        <option value="Testnet4">testnet4</option>
+        <option value="Signet">signet</option>
+        <option value="Regtest">regtest</option>
+      </optgroup>
+      <optgroup label="XBT">
+        <option value="Xbt">XBT</option>
+      </optgroup>
+    </select>
     <span class="hint">Choose the chain whose address formats and transaction rules apply.</span>
   </label>
-  <span id="profile-note" class="profile-note" hidden></span>
 </header>
+<!-- The profile-change notice: a full-width strip directly under the
+     header bar, never a sibling of the picker. Appearing or clearing
+     it cannot shift the header's layout, so the chain profile's
+     bounding box stays exactly where the user clicked it. -->
+<span id="profile-note" class="profile-note" hidden></span>
+<!-- The populated-draft profile gate (the same full-width strip
+     area, never a sibling of the picker): a change that would clear
+     a populated draft is not applied until confirmed; the select
+     reverts while this asks. The count is computed in the wasm
+     layer from the same draft inventory the Saved Data page shows. -->
+<span id="profile-gate" class="profile-note sev-strip sev-warning" hidden>
+  <span id="profile-gate-text" role="status"></span>
+  <button type="button" class="secondary" id="profile-gate-keep">Keep current profile</button>
+  <button type="button" class="primary" id="profile-gate-switch">Switch and clear</button>
+</span>
 <nav id="nav" aria-label="Capabilities">
   <button type="button" data-page="open-wallet" id="nav-open-wallet" class="navlink">Open Wallet</button>
+  <button type="button" data-page="seed-gen" id="nav-seed-gen" class="navlink">Seed Generation</button>
   <button type="button" data-page="new-address" id="nav-new-address" class="navlink">New Address</button>
   <button type="button" data-page="multisig" id="nav-multisig" class="navlink">MultiSig Address</button>
   <button type="button" data-page="create-tx" id="nav-create-tx" class="navlink">Create/Edit Transaction</button>
@@ -28,8 +156,9 @@
   <button type="button" data-page="analysis" id="nav-analysis" class="navlink">Analysis</button>
   <button type="button" data-page="trace" id="nav-trace" class="navlink">Script Trace</button>
   <button type="button" data-page="psbt" id="nav-psbt" class="navlink">PSBT Workbench</button>
+  <button type="button" data-page="saved-data" id="nav-saved-data" class="navlink">Saved Data</button>
 </nav>
-<main>
+<main id="main">
 
 <!-- 1. Open Wallet -->
 <section class="page" id="page-open-wallet">
@@ -39,31 +168,454 @@
     <label class="field"><span class="field-name">Private key (WIF)</span>
       <input type="password" id="open-wif" autocomplete="off" spellcheck="false">
       <span class="hint">Enter the WIF key belonging to the wallet you wish to open.</span>
-      <span class="honesty">Processed locally. Not saved by Anvil. Your browser, extensions or device may still expose this secret. Keep your own backup.</span>
+      <span class="honesty sev-strip sev-warning">Processed locally. Not saved by Anvil. Your browser, extensions or device may still expose this secret. Keep your own backup.</span>
     </label>
     <button type="submit" class="primary" id="open-wallet-action">Open wallet</button>
   </form>
   <section class="result" id="open-wallet-result" hidden aria-live="polite"></section>
 </section>
 
-<!-- 2. New Address -->
-<section class="page" id="page-new-address">
+<!-- 2. Seed Generation -->
+<section class="page" id="page-seed-gen" hidden>
+  <h2>Seed Generation</h2>
+  <p class="empty">Generate a new BIP 39 mnemonic from the operating system's randomness, optionally reinforced with coins and dice, or import an existing mnemonic to derive from it. Anvil never stores the words.</p>
+  <!-- The four-tab workbench: one seed context shared by every tab.
+       The tabs are VIEWS of that context, not steps: the moment a
+       valid mnemonic exists every tab derives from it at the applied
+       passphrase and the chain profile, with no confirmation gate.
+       The tab bar is a real ARIA tablist (role=tab on the buttons,
+       role=tabpanel on the panels); the arrow keys move between the
+       tabs, the wiring re-masks every revealed secret on a switch,
+       and the chosen tab persists as a preference (a storage key of
+       its own; never a secret). -->
+  <div class="seed-tabs" role="tablist" aria-label="Seed workbench sections">
+    <button type="button" class="seed-tab" role="tab" id="seed-tab-seed" aria-controls="seed-panel-seed" aria-selected="true">Seed</button>
+    <button type="button" class="seed-tab" role="tab" id="seed-tab-root-keys" aria-controls="seed-panel-root-keys" aria-selected="false" tabindex="-1">Root Keys</button>
+    <button type="button" class="seed-tab" role="tab" id="seed-tab-derivation" aria-controls="seed-panel-derivation" aria-selected="false" tabindex="-1">Derivation &amp; Addresses</button>
+    <button type="button" class="seed-tab" role="tab" id="seed-tab-bip85" aria-controls="seed-panel-bip85" aria-selected="false" tabindex="-1">BIP-85</button>
+  </div>
+  <!-- The context strip: NON-SECRET facts about the seed this page
+       holds in memory, beneath the tabs on every view. The strip never
+       carries the words, the passphrase, or any key material -- the
+       count, whether a passphrase is APPLIED (Empty is a valid,
+       neutral state; Edit jumps to the Seed tab's passphrase editor),
+       the network, and the master key's public fingerprint. The
+       values are session facts: a reload keeps nothing secret
+       (D-2-9), so they reset with the seed; only the network (the
+       header profile) survives. -->
+  <div class="seed-context" id="seed-context">
+    <span class="seed-context-fact"><span id="seed-context-words">No mnemonic loaded</span></span>
+    <span class="seed-context-fact" id="seed-context-passphrase-fact" hidden>BIP-39 passphrase: <span id="seed-context-passphrase">Empty</span> <button type="button" class="secondary" id="seed-passphrase-edit">Edit</button></span>
+    <span class="seed-context-fact"><span id="seed-context-network"></span></span>
+    <span class="seed-context-fact" id="seed-context-fingerprint-fact" hidden>Master fingerprint <span class="mono" id="seed-context-fingerprint"></span></span>
+    <button type="button" class="secondary" id="seed-clear-session" hidden>Clear session</button>
+  </div>
+  <!-- The passphrase apply's amber notice: shown when an applied
+       passphrase change re-derives every artifact, across tab
+       switches, until dismissed or until the session's words reset. -->
+  <p class="seed-warning sev-strip sev-warning" id="seed-passphrase-notice" hidden>Your keys have changed. Changing the BIP 39 passphrase produces a different wallet. All root keys, addresses, and BIP 85 outputs have been recalculated. <button type="button" class="secondary" id="seed-notice-dismiss">Dismiss</button></p>
+  <form id="seed-gen-form" novalidate>
+  <div class="seed-panel" id="seed-panel-seed" role="tabpanel" aria-labelledby="seed-tab-seed">
+    <p class="empty" id="seed-seed-empty" hidden></p>
+    <fieldset id="seed-entry">
+      <legend>Entry</legend>
+      <div class="method-toggle">
+        <label class="method-choice"><input type="radio" name="seed-entry-mode" id="seed-mode-generate" checked> Generate a new mnemonic</label>
+        <label class="method-choice"><input type="radio" name="seed-entry-mode" id="seed-mode-import"> Import an existing mnemonic</label>
+      </div>
+    </fieldset>
+    <fieldset id="seed-entropy-stage">
+      <legend>Entropy</legend>
+      <label class="field"><span class="field-name">Strength</span>
+        <select id="seed-strength">
+          <option value="128" selected>12 words (128 bits)</option>
+          <option value="160">15 words (160 bits)</option>
+          <option value="192">18 words (192 bits)</option>
+          <option value="224">21 words (224 bits)</option>
+          <option value="256">24 words (256 bits)</option>
+        </select>
+        <span class="hint">Choose how many words the mnemonic holds. More words cost more writing and are harder to guess.</span>
+      </label>
+      <!-- Additional entropy folds in under one disclosure: the coin
+           and dice counters and the hex paste, every one of them
+           supplemental to the OS draw. -->
+      <details id="seed-additional-entropy">
+        <summary>Additional entropy (coins, dice, hex paste)</summary>
+        <p class="hint" id="seed-entropy-teaching">Record coin tosses and dice rolls to mix your own physical randomness into the draw. With none recorded, the entropy is the operating system's randomness alone.</p>
+        <div class="seed-obs-group">
+          <span class="obs-name">Coin tosses: <span id="seed-coin-count" class="obs-count">0</span></span>
+          <button type="button" class="secondary" id="seed-coin-heads">Heads</button>
+          <button type="button" class="secondary" id="seed-coin-tails">Tails</button>
+        </div>
+        <div class="seed-obs-group">
+          <span class="obs-name">Dice rolls: <span id="seed-dice-count" class="obs-count">0</span></span>
+          <button type="button" class="secondary" id="seed-die-1">1</button>
+          <button type="button" class="secondary" id="seed-die-2">2</button>
+          <button type="button" class="secondary" id="seed-die-3">3</button>
+          <button type="button" class="secondary" id="seed-die-4">4</button>
+          <button type="button" class="secondary" id="seed-die-5">5</button>
+          <button type="button" class="secondary" id="seed-die-6">6</button>
+        </div>
+        <button type="button" class="secondary" id="seed-obs-clear" hidden>Clear observations</button>
+        <p class="hint seed-progress" id="seed-progress" role="status" hidden></p>
+        <p class="hint">Assumes independent, fair tosses. Supplemental input is optional. OS randomness is always used and never replaced.</p>
+        <!-- The observation transcript is the entropy stage's own state
+             (coin faces and dice throws, no key material): it persists
+             with the page's other non-secret fields and is kept out of
+             sight -- the counts and the progress line carry what the
+             user reads. -->
+        <label class="field sr-only"><span class="field-name">Observation transcript</span>
+          <input type="text" id="seed-transcript" tabindex="-1" autocomplete="off" spellcheck="false">
+        </label>
+        <label class="field"><span class="field-name">Hex paste (optional)</span>
+          <input type="password" id="seed-hex-paste" autocomplete="off" spellcheck="false">
+          <span class="hint">Optionally paste up to 1024 bytes as hex characters (0-9, a-f, A-F) to mix into the draw.</span>
+          <span class="honesty sev-strip sev-warning">Mixed with the operating system's randomness: the same input will not reproduce the same mnemonic. Processed locally. Not saved by Anvil.</span>
+        </label>
+      </details>
+    </fieldset>
+    <fieldset id="seed-import-stage" hidden>
+      <legend>Existing mnemonic</legend>
+      <label class="field"><span class="field-name">Mnemonic words</span>
+        <input type="password" id="seed-import-words" autocomplete="off" spellcheck="false">
+        <span class="hint">Type or paste the 12 to 24 words, in order, separated by spaces.</span>
+        <span class="honesty sev-strip sev-warning">Processed locally. Not saved by Anvil. Your browser, extensions or device may still expose this secret. Keep your own backup.</span>
+      </label>
+      <section class="fill-report" id="seed-import-verdict" hidden aria-live="polite"></section>
+      <button type="button" class="secondary" id="seed-review-words" hidden>Review words</button>
+      <div id="seed-word-review" class="seed-word-review" hidden></div>
+      <!-- Import from QR: the SAME decode chain as every other Seed
+           QR form. The paste field is a SECRET input (a Seed QR IS
+           the seed); the image file is read in-session, never
+           persisted; no live camera in this build. -->
+      <div id="seed-qr-import">
+        <label class="field"><span class="field-name">Import from QR (paste the payload)</span>
+          <input type="password" id="seed-qr-import-payload" autocomplete="off" spellcheck="false">
+          <span class="hint">Paste a Seed QR's payload: the words (full or 4-letter form), the numeric form, a ur:seed/ QR, or the compact byte forms as a paste.</span>
+          <span class="honesty sev-strip sev-warning">A Seed QR IS the seed: anyone who scans it holds the funds. Processed locally. Not saved by Anvil.</span>
+        </label>
+        <button type="button" class="secondary" id="seed-qr-import-load">Load from QR payload</button>
+        <label class="method-choice secondary" for="seed-qr-import-file" id="seed-qr-import-file-label">Load from an image file</label>
+        <input type="file" id="seed-qr-import-file" accept="image/*" autocomplete="off">
+        <span class="hint">The image is read in this session and never saved. Large photos downscale before the QR is searched.</span>
+        <section class="fill-report" id="seed-qr-import-verdict" hidden aria-live="polite"></section>
+      </div>
+    </fieldset>
+    <fieldset id="seed-words-stage" hidden>
+      <legend>Mnemonic words</legend>
+      <p class="seed-warning sev-strip sev-warning" id="seed-words-warning">These words ARE the wallet. Anyone who sees them can take everything. Write them on paper. Anvil never stores them.</p>
+      <div id="seed-words-grid" class="seed-words-grid"></div>
+      <button type="button" class="secondary" id="seed-reveal">Reveal mnemonic</button>
+      <!-- The entropy reveal (the iancoleman parity): the mixed
+           entropy this draw used and the supplemental sources'
+           canonical form, both SECRET (as secret as the mnemonic) and
+           rendered behind the same D-1-6 treatment: password-style
+           fields, one reveal, never persisted. -->
+      <div id="seed-entropy-reveal-block" hidden>
+        <label class="field"><span class="field-name">Entropy this draw used (hex)</span>
+          <input type="password" id="seed-entropy-hex" readonly autocomplete="off" spellcheck="false">
+          <span class="hint">The mixed entropy this draw used, as secret as the mnemonic: the operating system's draw mixed with any supplemental sources; these are the bytes the words encode.</span>
+          <span class="honesty sev-strip sev-warning">Processed locally. Not saved by Anvil. Your browser, extensions or device may still expose this secret. Keep your own backup.</span>
+        </label>
+        <label class="field" id="seed-supplemental-row"><span class="field-name">Supplemental sources (canonical form)</span>
+          <input type="password" id="seed-supplemental-hex" readonly autocomplete="off" spellcheck="false">
+          <span class="hint">The recorded coins, dice and hex paste in the canonical encoding the mix used. Empty when nothing was recorded.</span>
+        </label>
+        <button type="button" class="secondary" id="seed-entropy-reveal">Reveal entropy</button>
+      </div>
+      <label class="method-choice"><input type="checkbox" id="seed-recorded"> I have recorded the words</label>
+    </fieldset>
+    <!-- The Seed QR card: the loaded mnemonic's QR, in one of four
+         payload forms, rendered as an inline SVG from the wasm door's
+         matrix. The QR IS the seed: masked until the explicit reveal,
+         cleared by the page's re-mask rule and by Clear session. -->
+    <fieldset id="seed-qr-card" hidden>
+      <legend>Seed QR</legend>
+      <label class="field"><span class="field-name">Payload form</span>
+        <select id="seed-qr-variant">
+          <option value="standard_words">Standard words (4-letter form)</option>
+          <option value="numeric">Numeric (4 digits per word)</option>
+          <option value="compact_entropy">Compact bytes (entropy only)</option>
+          <option value="canonical_compact">Canonical compact (entropy + checksum)</option>
+        </select>
+        <span class="hint">The 4-letter words form loads back in any wallet that completes BIP 39 prefixes; the numeric form carries the words' numbers; the compact forms are the binary SeedQR encodings.</span>
+      </label>
+      <button type="button" class="secondary" id="seed-qr-reveal">Show Seed QR</button>
+      <div id="seed-qr-figure" class="seed-qr-figure" hidden></div>
+      <p class="honesty sev-strip sev-warning">A Seed QR IS the seed: anyone who scans it holds the funds. Processed locally. Not saved by Anvil. The QR disappears when you hide it, leave the page, or clear the session.</p>
+    </fieldset>
+    <fieldset id="seed-passphrase-stage" hidden>
+      <legend>Passphrase (optional)</legend>
+      <label class="field"><span class="field-name">Passphrase</span>
+        <input type="password" id="seed-passphrase" autocomplete="off" spellcheck="false">
+        <span class="hint">Enter a passphrase to fold into the seed, or leave both fields empty.</span>
+        <span class="honesty sev-strip sev-warning">Processed locally. Not saved by Anvil. Your browser, extensions or device may still expose this secret. Keep your own backup.</span>
+      </label>
+      <label class="field"><span class="field-name">Passphrase, again</span>
+        <input type="password" id="seed-passphrase-confirm" autocomplete="off" spellcheck="false">
+        <span class="hint">Repeat the passphrase exactly.</span>
+      </label>
+      <p class="hint">A passphrase does not repair weak entropy. Every passphrase produces a different valid wallet; a typo opens a different one.</p>
+    </fieldset>
+    <button type="submit" class="primary" id="seed-gen-action">Generate mnemonic</button>
+  </div>
+  <div class="seed-panel" id="seed-panel-root-keys" role="tabpanel" aria-labelledby="seed-tab-root-keys" hidden>
+    <p class="empty" id="seed-root-empty" hidden></p>
+    <div id="seed-root-cards" hidden>
+      <details class="seed-card" id="seed-card-seedhex" open>
+        <summary>BIP 39 seed</summary>
+        <label class="field"><span class="field-name">Seed (hex, 64 bytes)</span>
+          <input type="password" id="seed-seedhex" readonly autocomplete="off" spellcheck="false">
+          <span class="hint">The mnemonic words and the passphrase folded through PBKDF2. Every key this wallet can reach derives from these bytes.</span>
+          <span class="honesty sev-strip sev-warning">Processed locally. Not saved by Anvil. Your browser, extensions or device may still expose this secret. Keep your own backup.</span>
+        </label>
+        <button type="button" class="secondary" id="seed-seedhex-reveal">Reveal seed</button>
+      </details>
+      <details class="seed-card" id="seed-card-root-key" open>
+        <summary>BIP 32 root key</summary>
+        <label class="field"><span class="field-name">Master extended private key (xprv)</span>
+          <input type="password" id="seed-root-xprv" readonly autocomplete="off" spellcheck="false">
+          <span class="honesty sev-strip sev-warning">Processed locally. Not saved by Anvil. Your browser, extensions or device may still expose this secret. Keep your own backup.</span>
+        </label>
+        <button type="button" class="secondary" id="seed-root-xprv-reveal">Reveal xprv</button>
+        <label class="field"><span class="field-name">Master extended public key (xpub)</span>
+          <input type="text" id="seed-root-xpub" readonly class="mono" autocomplete="off" spellcheck="false">
+          <span class="hint">Not secret. This xpub exposes every address in every chain this wallet can reach: share it only with software you trust to watch, never to spend.</span>
+        </label>
+      </details>
+      <details class="seed-card" id="seed-card-encoding" open>
+        <summary>Extended key encoding</summary>
+        <p class="hint">Changing the prefix changes key serialization, not the underlying key or derivation path.</p>
+        <label class="field"><span class="field-name">Account encoding</span>
+          <select id="seed-encode-scheme">
+            <option value="bip44" selected>xprv/xpub (BIP 44 account)</option>
+            <option value="bip49">yprv/ypub (BIP 49 account)</option>
+            <option value="bip84">zprv/zpub (BIP 84 account)</option>
+          </select>
+          <span class="hint" id="seed-encode-note">The testnet profiles serialize the same accounts under the cousins tprv/tpub, uprv/upub and vprv/vpub; the selector follows the chain profile.</span>
+        </label>
+        <label class="field"><span class="field-name">Account path</span>
+          <input type="text" id="seed-encode-path" readonly class="mono" tabindex="-1">
+        </label>
+        <label class="field"><span class="field-name" id="seed-encode-priv-name">Encoded private key</span>
+          <input type="password" id="seed-encode-priv" readonly autocomplete="off" spellcheck="false">
+          <span class="honesty sev-strip sev-warning">Processed locally. Not saved by Anvil. Your browser, extensions or device may still expose this secret. Keep your own backup.</span>
+        </label>
+        <button type="button" class="secondary" id="seed-encode-priv-reveal">Reveal key</button>
+        <label class="field"><span class="field-name" id="seed-encode-pub-name">Encoded public key</span>
+          <input type="text" id="seed-encode-pub" readonly class="mono" autocomplete="off" spellcheck="false">
+        </label>
+      </details>
+    </div>
+  </div>
+  <div class="seed-panel" id="seed-panel-derivation" role="tabpanel" aria-labelledby="seed-tab-derivation" hidden>
+    <p class="empty" id="seed-derive-empty" hidden></p>
+    <fieldset id="seed-derive-stage" hidden>
+      <legend>Derivation</legend>
+      <p class="hint" id="seed-resolved-path-line">Resolved path: <span id="seed-resolved-path" class="mono"></span></p>
+      <label class="field"><span class="field-name">Path preset</span>
+        <select id="seed-path-preset">
+          <option value="84" selected>BIP 84 (native segwit)</option>
+          <option value="44">BIP 44 (legacy)</option>
+          <option value="49">BIP 49 (nested segwit)</option>
+          <option value="86">BIP 86 (taproot)</option>
+          <option value="48">BIP 48 (multisig)</option>
+          <option value="custom">Custom path</option>
+        </select>
+        <span class="hint">Choose the BIP whose purpose decides the address kind, or enter a custom path.</span>
+      </label>
+      <label class="field" id="seed-bip48-script-field" hidden><span class="field-name">Script version</span>
+        <select id="seed-bip48-script">
+          <option value="0" selected>0' (P2SH-P2WSH)</option>
+          <option value="1">1' (P2WSH)</option>
+          <option value="2">2' (P2WSH, alternate account level)</option>
+        </select>
+        <span class="hint" id="seed-bip48-note">The BIP 48 hierarchy's account keys serialize under the level's registered SLIP-0132 versions; addresses need the full quorum.</span>
+      </label>
+      <label class="field" id="seed-path-custom-field" hidden><span class="field-name">Custom derivation path</span>
+        <input type="text" id="seed-path-custom" class="mono" placeholder="m/84'/0'/0'/0" autocomplete="off" spellcheck="false">
+        <span class="hint">Any valid BIP 32 path. Address chains list addresses; deeper account nodes list their keys.</span>
+      </label>
+      <label class="field" id="seed-account-field"><span class="field-name">Account</span>
+        <input type="number" id="seed-account" min="0" value="0">
+        <span class="hint">Choose the account number along the preset's purpose.</span>
+      </label>
+      <label class="field" id="seed-change-field"><span class="field-name">Change</span>
+        <select id="seed-change">
+          <option value="0" selected>0 (receive)</option>
+          <option value="1">1 (change)</option>
+        </select>
+        <span class="hint">Choose the receive or change branch of the account.</span>
+      </label>
+      <label class="field"><span class="field-name">First address index</span>
+        <input type="number" id="seed-start-index" min="0" value="0">
+        <span class="hint">Choose the index the address list starts at; zero is the account's first address.</span>
+      </label>
+      <button type="button" class="primary" id="seed-derive-action" data-state="derive" disabled>Derive</button>
+      <div id="seed-keys" hidden>
+        <label class="field"><span class="field-name" id="seed-xprv-name">Extended private key (xprv)</span>
+          <input type="password" id="seed-xprv" readonly autocomplete="off" spellcheck="false">
+          <span class="honesty sev-strip sev-warning">Processed locally. Not saved by Anvil. Your browser, extensions or device may still expose this secret. Keep your own backup.</span>
+        </label>
+        <button type="button" class="secondary" id="seed-xprv-reveal">Reveal xprv</button>
+        <button type="button" class="secondary" id="seed-send-to-sign" hidden>Send this key to Sign</button>
+        <label class="field"><span class="field-name" id="seed-xpub-name">Extended public key (xpub)</span>
+          <input type="text" id="seed-xpub" readonly class="mono" autocomplete="off" spellcheck="false">
+          <span class="hint" id="seed-xpub-hint">The exact scope of this xpub's exposure is labeled after deriving.</span>
+        </label>
+        <div id="seed-encoding-rows" hidden>
+          <label class="field"><span class="field-name" id="seed-account-enc-priv-name">Account key encoding</span>
+            <input type="password" id="seed-account-enc-priv" readonly autocomplete="off" spellcheck="false">
+            <span class="honesty sev-strip sev-warning">Processed locally. Not saved by Anvil. Your browser, extensions or device may still expose this secret. Keep your own backup.</span>
+          </label>
+          <button type="button" class="secondary" id="seed-account-enc-priv-reveal">Reveal key</button>
+          <label class="field"><span class="field-name" id="seed-account-enc-pub-name">Account key encoding (public)</span>
+            <input type="text" id="seed-account-enc-pub" readonly class="mono" autocomplete="off" spellcheck="false">
+          </label>
+        </div>
+        <p class="hint" id="seed-account-note" hidden>Account level: this path ends at an account node, so it names no addresses. Pick a leaf chain (a path whose last component is not hardened) to list addresses.</p>
+        <button type="button" class="secondary" id="seed-to-multisig" hidden>Take the account key to the MultiSig page</button>
+      </div>
+      <p class="hint" id="seed-addresses-honesty" hidden>Each address's private key (WIF) renders masked above its row and is never saved: reveal only what you are about to move.</p>
+      <div id="seed-addresses"></div>
+      <button type="button" class="secondary" id="seed-more" hidden>Show more addresses</button>
+    </fieldset>
+  </div>
+  <div class="seed-panel" id="seed-panel-bip85" role="tabpanel" aria-labelledby="seed-tab-bip85" hidden>
+    <h3>Deterministic child secrets</h3>
+    <section class="seed-warning-card sev-surface sev-warning" id="seed-bip85-warning">
+      <p>Each child wallet is a full, independent wallet. Anyone with the parent seed and required passphrase can recreate every child. Losing the parent backup can mean losing all children without separate backups.</p>
+    </section>
+    <p class="empty" id="seed-bip85-empty" hidden></p>
+    <fieldset id="seed-bip85-controls" hidden>
+      <legend>BIP 85 application</legend>
+      <label class="field"><span class="field-name">Application</span>
+        <select id="seed-bip85-app">
+          <option value="mnemonic" selected>Mnemonic (39')</option>
+          <option value="hex">Hex (128169')</option>
+          <option value="wif">WIF (2')</option>
+          <option value="xprv">Extended private key (32')</option>
+          <option value="base64">Base64 password (707764')</option>
+        </select>
+        <span class="hint">Choose which kind of child secret the derivation produces.</span>
+      </label>
+      <label class="field" id="seed-bip85-words-field"><span class="field-name">Child word count</span>
+        <select id="seed-bip85-words">
+          <option value="12" selected>12 words</option>
+          <option value="15">15 words</option>
+          <option value="18">18 words</option>
+          <option value="21">21 words</option>
+          <option value="24">24 words</option>
+        </select>
+        <span class="hint">Choose the child mnemonic's length.</span>
+      </label>
+      <label class="field" id="seed-bip85-bytes-field" hidden><span class="field-name">Byte length</span>
+        <input type="number" id="seed-bip85-bytes" min="16" max="64" value="32">
+        <span class="hint">Enter 16 to 64, the hex entropy's byte length.</span>
+      </label>
+      <label class="field" id="seed-bip85-password-length-field" hidden><span class="field-name">Character length</span>
+        <input type="number" id="seed-bip85-password-length" min="20" max="86" value="20">
+        <span class="hint">Enter 20 to 86, the password's character length.</span>
+      </label>
+      <label class="field"><span class="field-name">Child index</span>
+        <input type="number" id="seed-bip85-index" min="0" value="0">
+        <span class="hint">Choose the child's index, from 0 to 2147483647.</span>
+      </label>
+      <label class="field"><span class="field-name">Resolved path</span>
+        <input type="text" id="seed-bip85-path" readonly class="mono" tabindex="-1">
+        <span class="hint">The fully hardened path the next derive runs; it follows the application and the parameters.</span>
+      </label>
+      <button type="button" class="primary" id="seed-bip85-derive" disabled>Derive child</button>
+      <div id="seed-bip85-out-block" hidden>
+        <label class="field"><span class="field-name" id="seed-bip85-out-name">Derived mnemonic</span>
+          <input type="password" id="seed-bip85-output" readonly autocomplete="off" spellcheck="false">
+          <span class="honesty sev-strip sev-warning">Processed locally. Not saved by Anvil. Your browser, extensions or device may still expose this secret. Keep your own backup.</span>
+        </label>
+        <button type="button" class="secondary" id="seed-bip85-reveal">Reveal</button>
+        <p class="hint">Deriving again replaces this child. Nothing here changes the active seed.</p>
+      </div>
+      <p class="hint sev-strip sev-info" id="seed-bip85-vector-note">Tested against the official BIP-85 vectors.</p>
+    </fieldset>
+  </div>
+    <input type="hidden" id="seed-gen-first-address">
+    <input type="hidden" id="seed-passphrase-applied" data-session-carry="true" autocomplete="off">
+  </form>
+  <section class="result" id="seed-gen-result" hidden aria-live="polite"></section>
+</section>
+
+<!-- 3. New Address -->
+<section class="page" id="page-new-address" hidden>
   <h2>New Address</h2>
-  <p class="hint">Extended-key inspection and xprv derivation are CLI-only. Use <code>anvil key derive</code> for derivation. Enter only a public key here.</p>
-  <p class="empty">Derive addresses from an existing public key. Anvil does not generate keys, in the browser or anywhere else.</p>
+  <p class="hint">Derivation from a supplied key happens here, locally: extended keys are inspected and their children derived on this page. The key material never leaves the page.</p>
+  <p class="empty">This page derives addresses from keys you supply. Fresh wallets and mnemonics are generated on the Seed Generation page.</p>
   <form id="new-address-form" novalidate>
-    <label class="field"><span class="field-name">Public key (hex)</span>
+    <fieldset id="new-address-entry">
+      <legend>Entry</legend>
+      <div class="method-toggle">
+        <label class="method-choice"><input type="radio" name="new-address-entry-mode" id="new-address-mode-pubkey" checked> Public key (hex)</label>
+        <label class="method-choice"><input type="radio" name="new-address-entry-mode" id="new-address-mode-xkey"> Extended key (xprv or xpub)</label>
+      </div>
+    </fieldset>
+    <label class="field" id="new-pubkey-field"><span class="field-name">Public key (hex)</span>
       <input type="text" id="new-pubkey" autocomplete="off" spellcheck="false" class="mono">
       <span class="hint">Enter the hexadecimal public key to derive the addresses from.</span>
     </label>
+    <fieldset id="xkey-entry" hidden>
+      <legend>Extended key</legend>
+      <label class="field"><span class="field-name">Extended private key (xprv)</span>
+        <input type="password" id="new-xprv" autocomplete="off" spellcheck="false" class="mono">
+        <span class="hint">Paste the xprv to derive any child path from it, hardened and non-hardened. Leave empty when deriving from the xpub below.</span>
+        <span class="honesty sev-strip sev-warning">Processed locally. Not saved by Anvil. Your browser, extensions or device may still expose this secret. Keep your own backup.</span>
+      </label>
+      <label class="field"><span class="field-name">Extended public key (xpub)</span>
+        <input type="text" id="new-xpub" autocomplete="off" spellcheck="false" class="mono">
+        <span class="hint">Paste the xpub to derive NON-HARDENED children from it. A hardened component in the path is refused: a public key cannot derive hardened children.</span>
+      </label>
+      <p class="hint" id="xkey-watch-note" hidden>watch-only: this page cannot spend from an xpub. Every key and address derived from it is public material; spending needs the corresponding private key.</p>
+      <section class="fill-report" id="new-xkey-verdict" hidden aria-live="polite"></section>
+      <fieldset id="xkey-derive-stage" hidden>
+        <legend>Child derivation</legend>
+        <label class="field"><span class="field-name">Child derivation path</span>
+          <input type="text" id="xkey-path" class="mono" placeholder="84'/0'/0'/0" autocomplete="off" spellcheck="false">
+          <span class="hint">Enter the path RELATIVE to the key, for example 84'/0'/0'/0 or 0/1. The key does not remember the path that produced it; the child's position is the parent's plus these steps.</span>
+        </label>
+        <label class="field"><span class="field-name">Address kind</span>
+          <select id="xkey-kind">
+            <option value="p2wpkh" selected>BIP 84 (native segwit, P2WPKH)</option>
+            <option value="p2sh_p2wpkh">BIP 49 (nested segwit, P2SH-P2WPKH)</option>
+            <option value="p2pkh">BIP 44 (legacy, P2PKH)</option>
+            <option value="p2tr">BIP 86 (taproot, P2TR)</option>
+          </select>
+          <span class="hint">The extended key carries no purpose, so choose the kind the key's wallet uses. The pubkey entry mode shows every kind at once.</span>
+        </label>
+        <label class="field"><span class="field-name">First address index</span>
+          <input type="number" id="xkey-start-index" min="0" value="0">
+          <span class="hint">Choose the index the address list starts at; zero is the chain's first address.</span>
+        </label>
+      </fieldset>
+      <div id="xkey-keys" hidden>
+        <label class="field" id="xkey-child-xprv-field"><span class="field-name" id="xkey-child-xprv-name">Child extended private key (xprv)</span>
+          <input type="password" id="xkey-child-xprv" readonly autocomplete="off" spellcheck="false">
+          <span class="honesty sev-strip sev-warning">Processed locally. Not saved by Anvil. Your browser, extensions or device may still expose this secret. Keep your own backup.</span>
+        </label>
+        <button type="button" class="secondary" id="xkey-child-xprv-reveal">Reveal xprv</button>
+        <label class="field"><span class="field-name" id="xkey-child-xpub-name">Child extended public key (xpub)</span>
+          <input type="text" id="xkey-child-xpub" readonly class="mono" autocomplete="off" spellcheck="false">
+          <span class="hint" id="xkey-child-xpub-hint">The exact scope of this xpub's exposure is labeled after deriving.</span>
+        </label>
+      </div>
+      <p class="hint" id="xkey-account-note" hidden>Account level: this path ends at an account node, so it names no addresses. Pick a leaf chain (a path whose last component is not hardened) to list addresses.</p>
+      <div id="xkey-addresses"></div>
+      <button type="button" class="secondary" id="xkey-more" hidden>Show more addresses</button>
+    </fieldset>
     <button type="submit" class="primary" id="new-address-action">Derive addresses</button>
     <input type="hidden" id="new-address-derived">
   </form>
   <section class="result" id="new-address-result" hidden aria-live="polite"></section>
 </section>
 
-<!-- 3. MultiSig Address -->
-<section class="page" id="page-multisig">
+<!-- 4. MultiSig Address -->
+<section class="page" id="page-multisig" hidden>
   <h2>MultiSig Address</h2>
   <p class="empty">Combine participants' public keys and decide how many must sign.</p>
   <form id="multisig-form" novalidate>
@@ -97,8 +649,8 @@
   <section class="result" id="multisig-result" hidden aria-live="polite"></section>
 </section>
 
-<!-- 4. Create/Edit Transaction -->
-<section class="page" id="page-create-tx">
+<!-- 5. Create/Edit Transaction -->
+<section class="page" id="page-create-tx" hidden>
   <h2>Create/Edit Transaction</h2>
   <p class="empty">Build a transaction from scratch, or start from a serialized transaction below.</p>
   <form id="create-tx-form" novalidate>
@@ -107,13 +659,80 @@
       <label class="field"><span class="field-name">Serialized transaction (hex)</span>
         <textarea id="tx-load-hex" rows="4" spellcheck="false" class="mono"></textarea>
         <span class="hint">Paste the raw transaction whose structure the rows should start from.</span>
-        <span class="honesty" id="tx-load-honesty">Loads the transaction's structure; signatures are not carried. This draft may persist locally. Never paste private material here.</span>
+        <span class="honesty sev-strip sev-warning" id="tx-load-honesty">Loads the transaction's structure; signatures are not carried. This draft may persist locally. Never paste private material here.</span>
       </label>
       <button type="button" class="secondary" id="tx-load-button">Load from transaction</button>
     </details>
     <p class="load-note" id="tx-load-note" role="status" hidden></p>
+    <!-- The row-reordering teaching hint (one line above both row
+         groups): the arrows arrange rows, the last output's special
+         role, and the amount-neutrality of a reorder in one
+         sentence. -->
+    <p class="hint" id="tx-reorder-teach">Use the arrows to arrange rows; the last output receives fee and remainder adjustments, but reordering alone does not change the fee.</p>
     <fieldset id="tx-inputs" class="row-group">
       <legend>Inputs</legend>
+      <!-- The fill EXPANDABLE BAR: one full-width bar under the
+           heading, above the input rows. The resting state encodes
+           the draft's completeness (shape glyph + message + count,
+           never color alone); with no transaction loaded the bar is
+           informational and non-interactive (a div, no chevron, no
+           panel behind it). The interactive bar is a native <button>
+           (Enter/Space for free) whose aria-expanded/aria-controls
+           name the collapsible region; the whole bar opens it. -->
+      <div class="fill-bar" id="tx-fill-bar-static" hidden>
+        <span class="fill-bar-glyph" aria-hidden="true">○</span>
+        <span class="fill-bar-message">No transaction loaded</span>
+      </div>
+      <button type="button" class="fill-bar" id="tx-fill-bar" aria-expanded="false" aria-controls="tx-fill-panel" data-state="missing" data-error="false" hidden>
+        <span class="fill-bar-glyph" id="tx-fill-bar-glyph" aria-hidden="true">●</span>
+        <span class="fill-bar-message" id="tx-fill-bar-message"></span>
+        <span class="fill-bar-count" id="tx-fill-bar-count" role="status"></span>
+        <span class="fill-bar-chevron" aria-hidden="true"></span>
+      </button>
+      <!-- The fill block: ONE continuous bordered panel whose header
+           is the bar above (a thin divider separates them), holding
+           the teaching sentence, the method toggle, and the verdict
+           slot. Two exclusive methods: fetch is the DEFAULT (one
+           click, the endpoint below names its format in the
+           placeholder); paste is the offline fallback. ONLY the
+           chosen method's field, disclosure, and action button
+           show. Opening, closing, and the post-fill stay-expanded
+           behavior live in create_tx.rs (set_fill_expanded). -->
+      <div id="tx-fill-panel" class="fill-panel" hidden>
+        <p class="hint" id="tx-fill-concept">Each input spends an earlier output. Its amount and locking script come from the previous transaction.</p>
+        <div class="method-toggle" id="tx-fill-methods">
+          <label class="method-choice"><input type="radio" name="tx-fill-method" id="tx-fill-method-fetch" checked> Fetch from explorer</label>
+          <label class="method-choice"><input type="radio" name="tx-fill-method" id="tx-fill-method-paste"> Paste transactions (offline)</label>
+        </div>
+        <div id="tx-fill-paste-method" hidden>
+          <label class="field"><span class="field-name">Previous transactions (hex)</span>
+            <!-- The fill action is joined to its textarea: one group, no
+                 gap, the button attached below-right (the action reads
+                 as belonging to the field it fills). -->
+            <div class="input-group paste">
+              <textarea id="tx-fill-parents" rows="4" spellcheck="false" class="mono"></textarea>
+              <button type="button" class="secondary" id="tx-fill-button">Fill from pasted transactions</button>
+            </div>
+            <span class="hint">Paste one raw transaction per line, in any order.</span>
+            <span class="honesty sev-strip sev-warning" id="tx-fill-honesty">The paste path runs offline, in this page. This draft may persist locally. Never paste private material here.</span>
+          </label>
+        </div>
+        <div id="tx-fill-fetch-method">
+          <label class="field"><span class="field-name">Explorer endpoint</span>
+            <!-- The fetch action is joined to the endpoint field: one
+                 group, no gap, the button attached to the field's right
+                 edge (the action reads as belonging to the field it
+                 drives). -->
+            <div class="input-group">
+              <input type="text" id="tx-fill-endpoint" spellcheck="false" class="mono" value="https://mempool.space/api" placeholder="https://mempool.space/api">
+              <button type="button" class="secondary" id="tx-fetch-button">Fetch missing details from the explorer</button>
+            </div>
+            <span class="hint">Enter an Esplora-compatible API base, such as https://mempool.space/api or your own electrs or esplora instance.</span>
+            <span class="honesty sev-strip sev-info" id="tx-fetch-honesty">One click sends one request per distinct parent transaction to this endpoint, carrying only the transaction ids being spent: no keys, no amounts, no signatures, nothing else. The explorer can associate the requested transaction IDs with your IP address. A wrong endpoint just fails the fetch and names what failed.</span>
+          </label>
+        </div>
+        <section class="fill-report" id="tx-fill-verdict" hidden aria-live="polite"></section>
+      </div>
       <div id="tx-input-rows" class="row-rows"></div>
       <button type="button" class="row-add" id="tx-add-input">Add input</button>
     </fieldset>
@@ -122,17 +741,99 @@
       <div id="tx-output-rows" class="row-rows"></div>
       <button type="button" class="row-add" id="tx-add-output">Add output</button>
     </fieldset>
+    <!-- The row moves' polite live region (role="status", announced
+         when its text changes): both groups' move arrows write their
+         announcement here ("Output moved to position 2 of 3, now
+         last."). Visually silent: the reorder is visible in the rows
+         themselves. -->
+    <p class="sr-only" id="tx-move-note" role="status"></p>
+    <!-- The persistent balance strip: the remainder inputs minus
+         outputs minus the fee, computed by the wasm doors -- at the
+         EXACT basis for a loaded transaction's own unedited rows,
+         the rate estimate otherwise. Positive offers the change
+         editor; negative offers the outputs review; zero reads
+         balanced; unknown names what is missing. Never hidden once
+         the page exists. -->
+    <section class="balance-strip" id="tx-balance-strip" aria-live="polite">
+      <p class="balance-line" id="tx-balance-line" role="status"></p>
+      <button type="button" class="secondary balance-action" id="tx-balance-action" hidden>Add remainder as change output</button>
+      <button type="button" class="secondary" id="tx-balance-review" hidden>Review output amounts</button>
+      <!-- The suggestions: the toggle exists whenever the balance
+           snapshot carries a fee figure (the panel stays open at
+           balanced, where the reduction cards hide and the checks
+           remain). The panel's top block is the transaction checks
+           checklist: three fixed facts with right-aligned status
+           icons, rendered from the SAME balance snapshot as the
+           strip. Then the divider, then the fee-rate selector:
+           preset chips plus a Custom button with one inline numeric
+           rate field; the selected rate is the door's fee basis for
+           the figures and reductions below it. Expanding shows each
+           Address output's reduction alternative (computed by the
+           wasm door), one Apply button per qualifying entry, and
+           nothing changes until an Apply is clicked. -->
+      <button type="button" class="secondary" id="tx-suggest-toggle" aria-expanded="false" aria-controls="tx-suggest-panel" hidden>Suggest adjustments</button>
+      <div id="tx-suggest-panel" class="suggest-panel" hidden>
+        <h4 class="checks-title">Transaction checks</h4>
+        <ul class="checks-list" id="tx-checks">
+          <li class="check-row"><span>All input amounts known</span><span class="check-icon check-unknown" id="tx-check-amounts-icon" aria-label="Not yet known">–</span></li>
+          <li class="check-row"><span>Payments and fee covered</span><span class="check-icon check-unknown" id="tx-check-coverage-icon" aria-label="Not yet known">–</span></li>
+          <li class="check-row"><span>All outputs meet dust limits</span><span class="check-icon check-unknown" id="tx-check-dust-icon" aria-label="Not yet known">–</span></li>
+        </ul>
+        <hr class="checks-divider">
+        <h4 class="checks-title">Fee-rate suggestions</h4>
+        <div class="suggest-rate" id="tx-suggest-rate">
+          <span class="rate-name" id="tx-suggest-rate-name">Choose fee rate</span>
+          <span class="rate-presets">
+            <button type="button" class="secondary rate-preset" data-rate="1" aria-pressed="false">1</button>
+            <button type="button" class="secondary rate-preset" data-rate="3" aria-pressed="false">3</button>
+            <button type="button" class="secondary rate-preset" data-rate="5" aria-pressed="false">5</button>
+            <button type="button" class="secondary rate-preset" data-rate="10" aria-pressed="false">10</button>
+          </span>
+          <button type="button" class="secondary rate-preset" id="tx-suggest-rate-custom" aria-pressed="false" aria-controls="tx-suggest-rate-input">Custom</button>
+          <span class="rate-unit">sats/vByte</span>
+          <button type="button" class="rate-step" id="tx-suggest-rate-step-down" aria-label="Step the custom fee rate down by 0.1 sats per vByte" hidden>−</button>
+          <input type="text" id="tx-suggest-rate-input" class="mono rate-input" inputmode="decimal" autocomplete="off" spellcheck="false" hidden aria-label="Custom fee rate in sats per vByte, up to three decimals">
+          <button type="button" class="rate-step" id="tx-suggest-rate-step-up" aria-label="Step the custom fee rate up by 0.1 sats per vByte" hidden>+</button>
+          <span class="rate-figures" id="tx-suggest-rate-figures"></span>
+          <span class="hint" id="tx-suggest-rate-note">The fee estimate uses your selected rate and estimated transaction size. The actual fee is the difference between final inputs and outputs. The final signed size determines the effective fee rate.</span>
+          <span class="hint" id="tx-suggest-rate-refusal" role="status"></span>
+          <span class="hint" id="tx-suggest-rate-teach">Changing the fee rate changes how much you need to reduce.</span>
+        </div>
+        <p class="suggest-title" id="tx-suggest-title">Subtract the shortfall from one payment</p>
+        <p class="hint" id="tx-suggest-teach">Press Adjust on one payment: it gives the whole shortfall and the draft balances. Nothing changes until you press.</p>
+        <p class="hint" id="tx-suggest-facts"></p>
+        <div id="tx-suggest-rows"></div>
+        <div id="tx-suggest-plans"></div>
+        <p class="hint" id="tx-suggest-none" hidden></p>
+        <div id="tx-suggest-last"></div>
+      </div>
+      <div id="tx-change-editor" class="change-editor" hidden>
+        <label class="field"><span class="field-name">Change address</span>
+          <input type="text" id="tx-change-address" spellcheck="false" class="mono" autocomplete="off">
+          <span class="hint">Enter your own address to receive the change. Anvil never infers a destination for you.</span>
+        </label>
+        <label class="field"><span class="field-name">Change amount (sats)</span>
+          <input type="text" id="tx-change-amount" class="mono" readonly>
+          <span class="hint">Calculated: inputs minus outputs minus the estimated fee, including this output's size. Later edits never resize it.</span>
+        </label>
+        <p class="hint" id="tx-change-fee"></p>
+        <p class="hint" id="tx-change-note" role="status"></p>
+        <button type="button" class="primary" id="tx-change-confirm" disabled>Add as change</button>
+        <button type="button" class="secondary" id="tx-change-cancel">Cancel</button>
+      </div>
+    </section>
     <label class="field"><span class="field-name">Version</span>
       <select id="tx-version">
-        <option value="1">1</option>
-        <option value="2" selected>2</option>
-        <option value="3">3</option>
+        <option value="1">1 - the original semantics</option>
+        <option value="2" selected>2 - BIP 68 (per-input relative locks) and BIP 65 (lock time) semantics</option>
+        <option value="3">3 - experimental (rare)</option>
       </select>
-      <span class="hint">Choose the transaction version.</span>
+      <span class="hint">1 - the original semantics. 2 - BIP 68 (per-input relative locks) and BIP 65 (lock time) semantics, required to use those features. 3 - experimental (rare).</span>
     </label>
     <label class="field"><span class="field-name">Lock time</span>
       <input type="number" id="tx-locktime" min="0" value="0">
-      <span class="hint">Enter a block height, timestamp or zero.</span>
+      <span class="hint">0 = no lock (spendable as soon as valid). 1-499,999,999 = a block height (spendable from that block). 500,000,000+ = a Unix timestamp (spendable from that median-past-time). While every input's sequence is final (0xFFFFFFFF), the lock time is ignored.</span>
+      <span class="hint" id="tx-locktime-note" role="status"></span>
     </label>
     <button type="submit" class="primary" id="create-tx-action">Build transaction</button>
     <input type="hidden" id="create-tx-result-hex">
@@ -140,8 +841,8 @@
   <section class="result" id="create-tx-result" hidden aria-live="polite"></section>
 </section>
 
-<!-- 5. Verify -->
-<section class="page" id="page-verify">
+<!-- 6. Verify -->
+<section class="page" id="page-verify" hidden>
   <h2>Verify</h2>
   <p class="empty">Decode an artifact before trusting, signing or broadcasting it.</p>
   <form id="verify-form" novalidate>
@@ -159,7 +860,7 @@
       <textarea id="verify-data" rows="6" spellcheck="false" class="mono"></textarea>
       <input type="password" id="verify-data-secret" autocomplete="off" spellcheck="false" hidden>
       <span class="hint">Enter the selected artifact to inspect its contents.</span>
-      <span class="honesty" id="verify-secret-panel" hidden>Processed locally. Not saved by Anvil. Your browser, extensions or device may still expose this secret. Keep your own backup.</span>
+      <span class="honesty sev-strip sev-warning" id="verify-secret-panel" hidden>Processed locally. Not saved by Anvil. Your browser, extensions or device may still expose this secret. Keep your own backup.</span>
     </label>
     <button type="submit" class="primary" id="verify-action">Verify</button>
     <input type="hidden" id="verify-result-artifact">
@@ -167,8 +868,8 @@
   <section class="result" id="verify-result" hidden aria-live="polite"></section>
 </section>
 
-<!-- 6. Sign -->
-<section class="page" id="page-sign">
+<!-- 7. Sign -->
+<section class="page" id="page-sign" hidden>
   <h2>Sign</h2>
   <p class="empty">Verify the recipients, amounts and fee before authorizing a spend.</p>
   <form id="sign-form" novalidate>
@@ -218,37 +919,70 @@
       </select>
       <span class="hint">Choose which transaction fields your signature commits to.</span>
     </label>
+    <div class="method-toggle" id="sign-key-mode">
+      <label class="method-choice"><input type="radio" name="sign-key-mode" id="sign-key-mode-wif" checked> WIF</label>
+      <label class="method-choice"><input type="radio" name="sign-key-mode" id="sign-key-mode-derived"> Derived key (session)</label>
+    </div>
     <label class="field"><span class="field-name">Private key (WIF)</span>
       <input type="password" id="sign-wif" autocomplete="off" spellcheck="false">
       <span class="hint">Enter the key authorized to spend this input.</span>
-      <span class="honesty">Processed locally. Not saved by Anvil. Your browser, extensions or device may still expose this secret. Keep your own backup.</span>
+      <span class="honesty sev-strip sev-warning">Processed locally. Not saved by Anvil. Your browser, extensions or device may still expose this secret. Keep your own backup.</span>
     </label>
+    <fieldset id="sign-derived-panel" hidden>
+      <legend>Derived key (session)</legend>
+      <p class="hint">Signing uses the leaf key carried in from Seed Generation: THIS derived leaf only, at the path and address below. The key lives in this tab's memory only: a refresh drops it, and changing the chain profile clears it. Nothing about the key is saved.</p>
+      <dl class="rows">
+        <dt>Derivation path</dt><dd class="mono" id="sign-derived-path"></dd>
+        <dt>Address</dt><dd class="mono" id="sign-derived-address"></dd>
+        <dt>Chain profile</dt><dd id="sign-derived-profile"></dd>
+      </dl>
+      <label class="field"><span class="field-name">Deliberate confirmation</span>
+        <input type="checkbox" id="sign-derived-confirm">
+        <span class="hint">I understand this key can spend: review the address and path.</span>
+      </label>
+    </fieldset>
     <section class="result" id="sign-result" hidden aria-live="polite"></section>
     <button type="submit" class="primary" id="sign-action">Review authorization</button>
     <input type="hidden" id="sign-result-artifact">
+    <input type="hidden" id="sign-carry-xprv" data-session-carry="true">
+    <input type="hidden" id="sign-carry-path" data-session-carry="true">
+    <input type="hidden" id="sign-carry-address" data-session-carry="true">
+    <input type="hidden" id="sign-carry-profile" data-session-carry="true">
   </form>
 </section>
 
-<!-- 7. Broadcast -->
-<section class="page" id="page-broadcast">
+<!-- 8. Broadcast -->
+<section class="page" id="page-broadcast" hidden>
   <h2>Broadcast</h2>
-  <p class="empty">Broadcasting sends your signed transaction to a node. It cannot be recalled. <strong>Nothing is sent</strong> from this page: run <code>anvil rpc broadcast --yes</code> against your own node.</p>
+  <p class="empty">Broadcasting sends your signed transaction to a Bitcoin node. It cannot be recalled. <strong>Nothing is sent</strong> until you press the broadcast action, and then the transaction goes to the destination you entered, and nowhere else.</p>
   <form id="broadcast-form" novalidate>
     <label class="field"><span class="field-name">Signed transaction</span>
       <textarea id="broadcast-tx" rows="6" spellcheck="false" class="mono"></textarea>
       <span class="hint">Enter the complete signed transaction in hex.</span>
     </label>
-    <label class="field"><span class="field-name">Node (optional)</span>
-      <input type="text" id="broadcast-node" spellcheck="false">
-      <span class="hint">Name the intended node or leave this blank.</span>
+    <label class="field"><span class="field-name">Destination node (RPC URL)</span>
+      <span class="field-with-button">
+        <input type="text" id="broadcast-node" spellcheck="false" placeholder="http://192.168.1.46:8332">
+        <button type="button" class="secondary" id="broadcast-test">Test connection</button>
+      </span>
+      <span class="hint">This node is the destination: the transaction goes there and nowhere else. Enter the node's RPC URL, like http://192.168.1.46:8332.</span>
+      <span class="hint">The test asks the destination for its chain facts from this page (one request, only when you press it) and compares the node's chain with the selected chain profile.</span>
     </label>
-    <button type="submit" class="primary" id="broadcast-action">Prepare broadcast request</button>
+    <label class="field"><span class="field-name">RPC username</span>
+      <input type="password" id="broadcast-user" autocomplete="off" spellcheck="false">
+      <span class="hint">Enter the destination node's RPC username.</span>
+    </label>
+    <label class="field"><span class="field-name">RPC password</span>
+      <input type="password" id="broadcast-password" autocomplete="off" spellcheck="false">
+      <span class="hint">Enter the destination node's RPC password. The credentials are processed locally, sent only to the destination node inside the request, never saved by Anvil, and dropped when this tab closes.</span>
+    </label>
+    <button type="submit" class="primary" id="broadcast-action">Review broadcast</button>
   </form>
   <section class="result" id="broadcast-result" hidden aria-live="polite"></section>
 </section>
 
-<!-- 8. Analysis -->
-<section class="page" id="page-analysis">
+<!-- 9. Analysis -->
+<section class="page" id="page-analysis" hidden>
   <h2>Analysis</h2>
   <p class="empty">Check transaction costs, replacement options and chain-specific rules.</p>
   <form id="analysis-form" novalidate>
@@ -287,8 +1021,8 @@
   <section class="result" id="analysis-result" hidden aria-live="polite"></section>
 </section>
 
-<!-- 9. Script Trace -->
-<section class="page" id="page-trace">
+<!-- 10. Script Trace -->
+<section class="page" id="page-trace" hidden>
   <h2>Script Trace</h2>
   <p class="empty">Follow the standalone interpreter by byte offset. Each recorded instruction shows stack and altstack depths before execution, not their contents. Transaction context is unavailable.</p>
   <form id="trace-form" novalidate>
@@ -307,8 +1041,8 @@
   <section class="result" id="trace-result" hidden aria-live="polite"></section>
 </section>
 
-<!-- 10. PSBT Workbench -->
-<section class="page" id="page-psbt">
+<!-- 11. PSBT Workbench -->
+<section class="page" id="page-psbt" hidden>
   <h2>PSBT Workbench</h2>
   <p class="empty">Inspect and exchange transaction details and signatures without sharing private keys.</p>
   <form id="psbt-form" novalidate>
@@ -337,10 +1071,38 @@
   <section class="result" id="psbt-result" hidden aria-live="polite"></section>
 </section>
 
+<!-- 12. Saved Data -->
+<section class="page" id="page-saved-data" hidden>
+  <h2>Saved Data</h2>
+  <p class="empty" id="saved-data-status" role="status"></p>
+  <p class="hint" id="saved-data-empty-hint" hidden>Drafts appear here as they are created: enter non-secret draft data on any page and this page names what is kept.</p>
+  <ul id="saved-data-keys" class="saved-keys" hidden></ul>
+  <p class="hint">Drafts persist in this browser’s local storage, including public keys and pasted text. Secret fields are structurally excluded from storage: a password-style field is never saved, so its contents cannot appear here. Never paste private material elsewhere.</p>
+  <p class="hint">Changing the chain profile clears drafts. Clearing erases every draft and setting this app stored in this browser and resets every page in place.</p>
+  <p><button type="button" id="clear-saved">Clear saved drafts and settings</button></p>
+</section>
+
 </main>
-<footer>
-  <p class="hint">Offline workbench: everything computes locally in the wasm engine. Nothing is sent anywhere by this page.</p>
-  <p class="hint">Drafts persist in this browser’s local storage, including public keys and pasted text. Anvil excludes designated secret fields. Never paste private material elsewhere. Changing chain profile clears drafts.</p>
+<footer id="footer">
+  <p class="hint">Computations run locally. Explorer requests are sent only when you explicitly choose Fetch.</p>
 </footer>
+</div>
+<!-- The page's only inline JavaScript (D-1-2 glue): the wasm module
+     flips data-boot to "ready" at the end of its boot, but a broken
+     build or an aborted boot never runs, and the pending wait would
+     lie forever. After 30s still pending, the honest flip to
+     "failed" moves focus to the Retry control (on failure only; a
+     successful boot never steals focus), and the curtain's CSS does
+     the rest: the spinner and the wait line leave, the failure line
+     and Retry enter. The Retry button reloads (its own inline
+     handler: the failure path depends on no script state). -->
+<script>
+  setTimeout(() => {
+    if (document.body.dataset.boot === 'pending') {
+      document.body.dataset.boot = 'failed';
+      document.getElementById('boot-retry').focus();
+    }
+  }, 30000);
+</script>
 </body>
 </html>

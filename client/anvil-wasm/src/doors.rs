@@ -51,6 +51,15 @@ pub struct TxHexArgs {
     pub tx_hex: String,
 }
 
+/// The decode door's args: the hex plus the profile the output
+/// addresses are derived under (the address vocabulary is
+/// profile-relative; D-2-2).
+#[derive(serde::Deserialize)]
+pub struct TxDecodeArgs {
+    pub tx_hex: String,
+    pub profile: String,
+}
+
 #[derive(serde::Deserialize)]
 pub struct TxFeeArgs {
     pub tx_hex: String,
@@ -64,11 +73,14 @@ pub struct TxDiffArgs {
     pub tx_hex_b: String,
 }
 
-/// Decodes a raw transaction into the inspection report.
+/// Decodes a raw transaction into the inspection report. The profile
+/// is explicit: every address-form output renders its address under
+/// the selected chain profile.
 #[wasm_bindgen]
 pub fn tx_decode(arguments: JsValue) -> Result<JsValue, JsValue> {
-    let typed: TxHexArgs = args(&arguments)?;
-    let report = crate::tx::tx_decode_report(&crate::tx::tx_decode_typed(&typed.tx_hex)?);
+    let typed: TxDecodeArgs = args(&arguments)?;
+    let profile = profile_of(&typed.profile)?;
+    let report = crate::tx::tx_decode_report(&crate::tx::tx_decode_typed(&typed.tx_hex)?, profile);
     out(&report)
 }
 
@@ -92,9 +104,12 @@ pub fn tx_validity(arguments: JsValue) -> Result<JsValue, JsValue> {
 #[wasm_bindgen]
 pub fn tx_fee(arguments: JsValue) -> Result<JsValue, JsValue> {
     let typed: TxFeeArgs = args(&arguments)?;
-    let (estimate, vsize, rate) =
+    let (estimate, vsize, _rate) =
         crate::tx::tx_fee_typed(&typed.tx_hex, &typed.prevout_values_sats)?;
-    out(&crate::tx::tx_fee_report(&estimate, vsize, rate))
+    // The rate's exact/estimated label follows the transaction's own
+    // completeness (the engine's unsigned-inputs distinction).
+    let unsigned = crate::tx::unsigned_inputs_present(&typed.tx_hex);
+    out(&crate::tx::tx_fee_report(&estimate, vsize, unsigned))
 }
 
 /// Runs the standardness dust check on every output.
@@ -582,7 +597,12 @@ pub fn script_trace(arguments: JsValue) -> Result<JsValue, JsValue> {
     let t: ScriptTraceArgs = args(&arguments)?;
     let trace =
         crate::script::script_trace_typed(&t.script_hex, &t.initial_stack_hex).map_err(reject)?;
-    out(&crate::script::script_trace_report(&trace))
+    // The door's trace is standalone: script hex and an initial
+    // stack, no transaction. The report's next action says so.
+    out(&crate::script::script_trace_report(
+        &trace,
+        crate::script::TraceContext::Standalone,
+    ))
 }
 
 // --- sighash -----------------------------------------------------------------
@@ -681,13 +701,44 @@ pub fn key_wif_inspect(arguments: JsValue) -> Result<JsValue, JsValue> {
     out(&crate::key::key_wif_report(&view))
 }
 
-/// Inspects an extended key; public material only.
+/// Inspects an extended key; the key's honest scope (public material
+/// only; an xprv's key hex is masked).
 #[wasm_bindgen]
 pub fn key_xkey_inspect(arguments: JsValue) -> Result<JsValue, JsValue> {
     let t: XkeyInspectArgs = args(&arguments)?;
     let profile = profile_of(&t.profile_id)?;
-    let view = crate::key::key_xkey_inspect_typed(&t.xkey, profile).map_err(reject)?;
+    let view = crate::key::key_xkey_inspect_typed(&t.xkey, profile)
+        .map_err(|refusal| reject(refusal.into()))?;
     out(&crate::key::key_xkey_report(&view))
+}
+
+/// One relative-child derivation's args: the key (password-style
+/// collected when private), the path RELATIVE to it, the address kind
+/// the caller's wallet convention names, and the first page's window.
+#[derive(serde::Deserialize)]
+pub struct XkeyDeriveArgs {
+    pub xkey: String,
+    pub path: String,
+    pub profile_id: String,
+    pub kind: crate::key::XkeyAddressKind,
+    pub start_index: u32,
+    /// 1 to 20.
+    pub count: u32,
+}
+
+/// Derives the child at a relative path from an extended key: any
+/// path from an xprv, non-hardened only from an xpub (the hardened
+/// refusal names the security boundary). The child xprv is SECRET and
+/// comes back only in the report's masked naming; the report carries
+/// public material.
+#[wasm_bindgen]
+pub fn xkey_derive(arguments: JsValue) -> Result<JsValue, JsValue> {
+    let t: XkeyDeriveArgs = args(&arguments)?;
+    let profile = profile_of(&t.profile_id)?;
+    let derive =
+        crate::key::xkey_derive_typed(&t.xkey, &t.path, profile, t.kind, t.start_index, t.count)
+            .map_err(|refusal| reject(refusal.into()))?;
+    out(&crate::key::xkey_derive_report(&derive))
 }
 
 // --- sign --------------------------------------------------------------------
@@ -897,7 +948,10 @@ pub fn analysis_replay(arguments: JsValue) -> Result<JsValue, JsValue> {
     out(&crate::analysis::replay_report(&exposure))
 }
 
-// --- network-facing surfaces the browser cannot execute ---------------------
+// --- the P2P probe: network-facing surface the browser cannot execute ------
+// (the Broadcast page's RPC probe and broadcast are real browser
+// actions now: anvil-wasm/src/network.rs's async typed doors, the
+// explorer fetch's shape).
 
 #[derive(serde::Deserialize)]
 pub struct ProbeArgs {
@@ -907,14 +961,8 @@ pub struct ProbeArgs {
     pub timeout_secs: u64,
 }
 
-#[derive(serde::Deserialize)]
-pub struct BroadcastArgs {
-    pub node_label: String,
-    pub signed_tx_hex: String,
-    pub profile_id: String,
-}
-
-/// Shapes the probe request; the verdict names the browser's no-dial fact.
+/// Shapes the P2P probe request; the verdict names the browser's
+/// no-dial fact and points at the Broadcast page's RPC probe.
 #[wasm_bindgen]
 pub fn node_probe_request(arguments: JsValue) -> Result<JsValue, JsValue> {
     let t: ProbeArgs = args(&arguments)?;
@@ -924,14 +972,323 @@ pub fn node_probe_request(arguments: JsValue) -> Result<JsValue, JsValue> {
     out(&crate::network::node_probe_report(&request))
 }
 
-/// Shapes the broadcast display; the verdict names the engine's only
-/// broadcast path.
+// --- seed QR: load from a QR, render the QR, the payload forms ---------
+//
+// The QR doors wrap the seed/qr module's chain. A Seed QR payload IS
+// the seed: every return value is secret (never persisted, logged, or
+// transmitted), and the refusals come back as the typed sentences.
+
+#[derive(serde::Deserialize)]
+pub struct SeedQrRenderArgs {
+    /// The loaded mnemonic's words (the workbench's session).
+    pub words: Vec<String>,
+    /// The payload variant, `SeedQrVariant`'s snake_case name.
+    pub variant: String,
+}
+
+/// Renders the session's Seed QR matrix for one variant: the side
+/// length plus the row-major module flags the UI draws as an inline
+/// SVG. SECRET (the matrix encodes the seed).
 #[wasm_bindgen]
-pub fn rpc_broadcast_request(arguments: JsValue) -> Result<JsValue, JsValue> {
-    let t: BroadcastArgs = args(&arguments)?;
-    let request =
-        crate::network::rpc_broadcast_request_typed(&t.node_label, &t.signed_tx_hex, &t.profile_id)
-            .map_err(reject)?;
-    let report = crate::network::rpc_broadcast_report(&request).map_err(reject)?;
-    out(&report)
+pub fn seed_qr_render(arguments: JsValue) -> Result<JsValue, JsValue> {
+    let t: SeedQrRenderArgs = args(&arguments)?;
+    let variant = seed_qr_variant_of(&t.variant)?;
+    out(&crate::seed::qr::render_seed_qr_typed(&t.words, variant).map_err(|e| reject(e.into()))?)
+}
+
+fn seed_qr_variant_of(name: &str) -> Result<crate::seed::qr::SeedQrVariant, JsValue> {
+    name.parse::<crate::seed::qr::SeedQrVariant>()
+        .map_err(|_| reject(crate::error::WasmError::msg(format!(
+            "the Seed QR variant {name:?} is not one this tool renders (standard_words, numeric, compact_entropy, canonical_compact)"
+        ))))
+}
+
+#[derive(serde::Deserialize)]
+pub struct SeedQrImportPasteArgs {
+    /// The scanned or pasted QR payload, verbatim. SECRET.
+    pub payload: String,
+}
+
+/// Loads a seed from the QR payload's text (the paste leg): the same
+/// decode chain the image leg feeds, with the payload form named.
+/// SECRET (the words are the seed).
+#[wasm_bindgen]
+pub fn seed_qr_import_paste(arguments: JsValue) -> Result<JsValue, JsValue> {
+    let t: SeedQrImportPasteArgs = args(&arguments)?;
+    out(&crate::seed::qr::decode_seed_qr_typed(&t.payload).map_err(|e| reject(e.into()))?)
+}
+
+/// Loads a seed from an uploaded image: the image's luminance plane
+/// (the UI scales the image at the canvas and hands over one byte per
+/// pixel), the QR detector on top, then the same decode chain. The
+/// image is read in-session, never persisted. SECRET.
+#[wasm_bindgen]
+pub fn seed_qr_import_image(width: u32, height: u32, luma: &[u8]) -> Result<JsValue, JsValue> {
+    out(
+        &crate::seed::qr::decode_seed_qr_image_typed(width, height, luma)
+            .map_err(|e| reject(e.into()))?,
+    )
+}
+
+// --- seed: BIP 39 generation, check, and derivation ------------------------
+//
+// Every seed door is pure and offline like the rest; the SECRET fields
+// (mnemonic words, xprv strings) come back only as the return value and
+// are never persisted, logged, or transmitted (seed.rs's module doc
+// carries the entropy model and the secret-field list).
+
+#[derive(serde::Deserialize)]
+pub struct SeedProgressArgs {
+    /// The observation transcript, the canonical JSON list
+    /// `{"source":"coin","outcome":"heads"|"tails"}` or
+    /// `{"source":"dice","outcome":1..=6}` entries.
+    pub observations_json: String,
+}
+
+#[derive(serde::Deserialize)]
+pub struct SeedGenerateArgs {
+    /// 128 (12 words) or 256 (24 words).
+    pub strength: u32,
+    pub observations_json: String,
+}
+
+#[derive(serde::Deserialize)]
+pub struct SeedCheckArgs {
+    pub words: Vec<String>,
+}
+
+#[derive(serde::Deserialize)]
+pub struct SeedDeriveArgs {
+    pub words: Vec<String>,
+    pub passphrase: Option<String>,
+    /// The chain paths, e.g. `m/84'/0'/0'/0`.
+    pub paths: Vec<String>,
+    pub profile_id: String,
+}
+
+#[derive(serde::Deserialize)]
+pub struct SeedAddressesArgs {
+    pub words: Vec<String>,
+    pub passphrase: Option<String>,
+    pub path: String,
+    pub profile_id: String,
+    pub start_index: u32,
+    /// 1 to 20.
+    pub count: u32,
+}
+
+/// The reference observation counts for one mnemonic strength.
+#[wasm_bindgen]
+pub fn entropy_spec(strength: u32) -> Result<JsValue, JsValue> {
+    out(&crate::seed::entropy_spec_typed(strength).map_err(|e| reject(e.into()))?)
+}
+
+/// The transcript's nominal entropy in centipoints (bits x 100), the
+/// observations only, never summed with the OS contribution.
+#[wasm_bindgen]
+pub fn entropy_progress(arguments: JsValue) -> Result<JsValue, JsValue> {
+    let t: SeedProgressArgs = args(&arguments)?;
+    out(&crate::seed::entropy_progress_typed(&t.observations_json).map_err(|e| reject(e.into()))?)
+}
+
+/// Generates a mnemonic: the OS CSPRNG draw, XOR-masked with the
+/// domain-separated hash of the observations when they are non-empty.
+#[wasm_bindgen]
+pub fn generate_mnemonic(arguments: JsValue) -> Result<JsValue, JsValue> {
+    let t: SeedGenerateArgs = args(&arguments)?;
+    out(
+        &crate::seed::generate_mnemonic_typed(t.strength, &t.observations_json)
+            .map_err(|e| reject(e.into()))?,
+    )
+}
+
+/// The mnemonic's syntax-and-checksum facts; the verdict copy lives in
+/// the UI.
+#[wasm_bindgen]
+pub fn mnemonic_check(arguments: JsValue) -> Result<JsValue, JsValue> {
+    let t: SeedCheckArgs = args(&arguments)?;
+    out(&crate::seed::mnemonic_check_typed(t.words))
+}
+
+/// Derives each chain path's extended keys and first address. The
+/// `xprv` fields are SECRET.
+#[wasm_bindgen]
+pub fn derive_from_mnemonic(arguments: JsValue) -> Result<JsValue, JsValue> {
+    let t: SeedDeriveArgs = args(&arguments)?;
+    let profile = profile_of(&t.profile_id)?;
+    out(
+        &crate::seed::derive_from_mnemonic_typed(t.words, t.passphrase, t.paths, profile)
+            .map_err(|e| reject(e.into()))?,
+    )
+}
+
+/// One page of addresses along a chain path: public material only.
+#[wasm_bindgen]
+pub fn derive_addresses(arguments: JsValue) -> Result<JsValue, JsValue> {
+    let t: SeedAddressesArgs = args(&arguments)?;
+    let profile = profile_of(&t.profile_id)?;
+    out(&crate::seed::derive_addresses_typed(
+        t.words,
+        t.passphrase,
+        &t.path,
+        profile,
+        t.start_index,
+        t.count,
+    )
+    .map_err(|e| reject(e.into()))?)
+}
+
+// --- BIP-85: deterministic entropy from the master (the five apps) -------
+//
+// Every app's outputs are SECRET (seed/bip85.rs's module doc): the
+// entropy, the words, the WIF, the xprv, and the password render only
+// behind the D-1-6 controls and are never persisted, logged, or
+// transmitted.
+
+#[derive(serde::Deserialize)]
+pub struct Bip85MnemonicArgs {
+    /// The BIP 32 master root key (an xprv or tprv at depth 0).
+    pub master_xprv: String,
+    /// 12, 15, 18, 21 or 24 (the spec's words table).
+    pub words: u32,
+    /// The hardened index, below 2^31.
+    pub index: u32,
+}
+
+#[derive(serde::Deserialize)]
+pub struct Bip85HexArgs {
+    pub master_xprv: String,
+    /// 16 to 64 bytes (the spec's hex app).
+    pub num_bytes: u32,
+    pub index: u32,
+}
+
+#[derive(serde::Deserialize)]
+pub struct Bip85WifArgs {
+    pub master_xprv: String,
+    pub index: u32,
+}
+
+#[derive(serde::Deserialize)]
+pub struct Bip85XprvArgs {
+    pub master_xprv: String,
+    pub index: u32,
+}
+
+#[derive(serde::Deserialize)]
+pub struct Bip85Base64Args {
+    pub master_xprv: String,
+    /// 20 to 86 characters (the spec's base64 app).
+    pub pwd_len: u32,
+    pub index: u32,
+}
+
+/// The BIP-85 mnemonic app (39'): a BIP 39 phrase from the master.
+#[wasm_bindgen]
+pub fn bip85_mnemonic(arguments: JsValue) -> Result<JsValue, JsValue> {
+    let t: Bip85MnemonicArgs = args(&arguments)?;
+    out(
+        &crate::seed::bip85::bip85_mnemonic_typed(&t.master_xprv, t.words, t.index)
+            .map_err(|e| reject(e.into()))?,
+    )
+}
+
+/// The BIP-85 hex app (128169'): the digest truncated to num_bytes.
+#[wasm_bindgen]
+pub fn bip85_hex(arguments: JsValue) -> Result<JsValue, JsValue> {
+    let t: Bip85HexArgs = args(&arguments)?;
+    out(
+        &crate::seed::bip85::bip85_hex_typed(&t.master_xprv, t.num_bytes, t.index)
+            .map_err(|e| reject(e.into()))?,
+    )
+}
+
+/// The BIP-85 WIF app (2'): the compressed WIF per the master's network.
+#[wasm_bindgen]
+pub fn bip85_wif(arguments: JsValue) -> Result<JsValue, JsValue> {
+    let t: Bip85WifArgs = args(&arguments)?;
+    out(
+        &crate::seed::bip85::bip85_wif_typed(&t.master_xprv, t.index)
+            .map_err(|e| reject(e.into()))?,
+    )
+}
+
+/// The BIP-85 xprv app (32'): a master-form extended key (the chain
+/// code first, the key second, per the spec's reversal note).
+#[wasm_bindgen]
+pub fn bip85_xprv(arguments: JsValue) -> Result<JsValue, JsValue> {
+    let t: Bip85XprvArgs = args(&arguments)?;
+    out(
+        &crate::seed::bip85::bip85_xprv_typed(&t.master_xprv, t.index)
+            .map_err(|e| reject(e.into()))?,
+    )
+}
+
+/// The BIP-85 base64 password app (707764'): the digest's base64,
+/// sliced to pwd_len.
+#[wasm_bindgen]
+pub fn bip85_base64(arguments: JsValue) -> Result<JsValue, JsValue> {
+    let t: Bip85Base64Args = args(&arguments)?;
+    out(
+        &crate::seed::bip85::bip85_base64_typed(&t.master_xprv, t.pwd_len, t.index)
+            .map_err(|e| reject(e.into()))?,
+    )
+}
+
+// --- BIP 48 preset + account-level version serialization ------------------
+
+#[derive(serde::Deserialize)]
+pub struct Bip48PathArgs {
+    /// The BIP 44-style coin type (0' BTC, 1' the testnet coins).
+    pub coin: u32,
+    /// The account number.
+    pub account: u32,
+    /// The script level: 0 (P2SH-P2WSH), 1 or 2 (P2WSH).
+    pub script_version: u32,
+}
+
+#[derive(serde::Deserialize)]
+pub struct Bip48ParseArgs {
+    /// The path string, e.g. `m/48'/0'/0'/1'`.
+    pub path: String,
+}
+
+#[derive(serde::Deserialize)]
+pub struct AccountKeySerializeArgs {
+    /// The extended key to re-serialize (xprv/xpub/tprv/tpub form).
+    pub key: String,
+    /// The registered version name (yprv/ypub/zprv/zpub/uprv/upub/
+    /// vprv/vpub, or the multisig Yprv/Ypub/Zprv/Zpub/Uprv/Upub/
+    /// Vprv/Vpub).
+    pub version: String,
+    /// The path the key sits at (the path-vs-version check's input).
+    pub path: String,
+}
+
+/// Resolves the BIP 48 preset from its components.
+#[wasm_bindgen]
+pub fn bip48_path(arguments: JsValue) -> Result<JsValue, JsValue> {
+    let t: Bip48PathArgs = args(&arguments)?;
+    out(
+        &crate::seed::bip48_path_typed(t.coin, t.account, t.script_version)
+            .map_err(|e| reject(e.into()))?,
+    )
+}
+
+/// Parses a BIP 48 path string and resolves it.
+#[wasm_bindgen]
+pub fn bip48_path_parse(arguments: JsValue) -> Result<JsValue, JsValue> {
+    let t: Bip48ParseArgs = args(&arguments)?;
+    out(&crate::seed::bip48_path_parse_typed(&t.path).map_err(|e| reject(e.into()))?)
+}
+
+/// Re-serializes an extended key under a per-purpose account version
+/// (a private version's key output is SECRET).
+#[wasm_bindgen]
+pub fn account_key_serialize(arguments: JsValue) -> Result<JsValue, JsValue> {
+    let t: AccountKeySerializeArgs = args(&arguments)?;
+    out(
+        &crate::key::account_key_serialize_typed(&t.key, &t.version, &t.path)
+            .map_err(|e| reject(e.into()))?,
+    )
 }

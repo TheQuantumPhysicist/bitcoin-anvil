@@ -246,9 +246,14 @@ fn analyze(doc: &Document) {
             "analysis-prevouts",
             AMOUNT_HELP,
             move |doc| {
-                let (estimate, vsize, rate) = anvil_wasm::tx::tx_fee_typed(&tx, &values)?;
+                let (estimate, vsize, _rate) = anvil_wasm::tx::tx_fee_typed(&tx, &values)?;
                 next_state(doc, "analysis", "complete", "Edit transaction");
-                Ok(anvil_wasm::tx::tx_fee_report(&estimate, vsize, rate))
+                // The rate's exact/estimated label follows the
+                // transaction's own completeness (the engine's
+                // unsigned-inputs distinction, the build report's
+                // phrase; the round-14 finding).
+                let unsigned = anvil_wasm::tx::unsigned_inputs_present(&tx);
+                Ok(anvil_wasm::tx::tx_fee_report(&estimate, vsize, unsigned))
             },
         ),
         "Dust" => run(

@@ -32,6 +32,12 @@ pub enum CliError {
     /// hostile peer bytes are data, never logic, so they exit 3.
     #[error("{0}")]
     RpcTransport(#[source] anvil_rpc::TransportError),
+    /// The Electrum transport failed: connect, TLS, pin refusal, or the
+    /// budget ran out (the phase is named by the error's own Display);
+    /// exit code 4, same reasoning as `RpcTransport`. A malformed reply
+    /// is NOT this class: hostile peer bytes are data, so it exits 3.
+    #[error("{0}")]
+    ElectrumTransport(#[source] anvil_network::ElectrumError),
 }
 
 impl CliError {

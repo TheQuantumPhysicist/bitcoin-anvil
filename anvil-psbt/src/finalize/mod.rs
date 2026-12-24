@@ -306,8 +306,17 @@ fn final_surface_complete(input: &psbt::Input, t: InputType) -> Result<(), Vec<B
 /// and would emit a consensus-invalid spend. Anything else (a P2PKH-
 /// shaped redeem, a custom script) is refused the same way.
 fn recognized_multisig_shape(script: &ScriptBuf) -> Result<(), Vec<BlockageReason>> {
-    if classify(script) != ScriptClass::Multisig {
-        return Err(vec![BlockageReason::UnsupportedScriptShape]);
+    match classify(script) {
+        ScriptClass::Multisig { m: _, n: _ } => {}
+        ScriptClass::P2pkh
+        | ScriptClass::P2sh
+        | ScriptClass::P2wpkh
+        | ScriptClass::P2wsh
+        | ScriptClass::P2tr
+        | ScriptClass::P2pk
+        | ScriptClass::OpReturn
+        | ScriptClass::BareData
+        | ScriptClass::NonStandard => return Err(vec![BlockageReason::UnsupportedScriptShape]),
     }
     for item in anvil_script::disassemble(script) {
         let data = match item.payload {

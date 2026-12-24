@@ -5,7 +5,7 @@
 //!   own `psbt` test module (`src/psbt/mod.rs`, `bip_vectors`), so both
 //!   sources cross-check each other. BIP 174 is CC-BY-SSA... the BIPs
 //!   repository licenses these vectors CC0-equivalently (BSD-2 template);
-//!   see docs/PROTOCOL_REFERENCES.md.
+//!   see DESIGN.md Protocol references.
 //! - The BIP 143 P2WPKH example transaction (BIP 143 "Native P2WPKH"
 //!   section, cross-embedded in rust-bitcoin's sighash tests).
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# The regtest integration harness driver (docs/TEST_PLAN.md, section 8).
+# The regtest integration harness driver (README.md Test, section 8).
 #
 # Proves what the offline library tests cannot: real XBT-family chain
 # behavior against a real Bitcoin Core node in a podman container.

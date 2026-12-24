@@ -16,11 +16,42 @@ anvil-keys = { workspace = true }
 anvil-psbt = { workspace = true }
 anvil-script = { workspace = true }
 anvil-sign = { workspace = true }
+bip39 = { workspace = true }
+qrcodegen = { workspace = true }
+rqrr = { workspace = true }
+zeroize = { workspace = true }
 bitcoin = { workspace = true }
+# The sanctioned RNG seam (RULES): the seed module draws its OS entropy
+# through randomness::rngs::SysRng, never a direct generator.
+randomness = { workspace = true }
 serde = { workspace = true }
+# The observations transcript arrives as boundary JSON (the door arg is
+# a string); serde_json parses it into the typed Observation list.
+serde_json = { workspace = true }
 strum = { workspace = true }
 wasm-bindgen = { workspace = true }
+wasm-bindgen-futures = { workspace = true }
 serde-wasm-bindgen = { workspace = true }
+# The browser fetch surface, hosted here only (the explorer module is
+# the one place the wasm layer performs a user-initiated request).
+# web-sys 0.3 has no "fetch" feature: Window::fetch_with_request is
+# gated on "Request" plus "Window", Response::text on "Response".
+web-sys = { workspace = true, features = [
+  "Headers",
+  "Request",
+  "RequestInit",
+  "Response",
+  "Window",
+  "console",
+] }
+
+# Feature-activation only (never imported): turns on getrandom's
+# wasm_js backend for this build graph, which is what makes
+# `randomness::rngs::SysRng` draw from the browser's Web Crypto on
+# wasm32-unknown-unknown. Wasm-target-only so native test graphs stay
+# free of the wasm backend.
+[target.'cfg(target_family = "wasm")'.dependencies]
+getrandom = { workspace = true }
 
 [dev-dependencies]
 anvil-chain = { workspace = true }
@@ -28,3 +59,6 @@ serde_json = { workspace = true }
 bitcoin = { workspace = true }
 rstest = { workspace = true }
 randomness = { workspace = true }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(samlinter)'] }

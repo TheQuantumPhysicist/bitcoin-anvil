@@ -305,6 +305,28 @@ pub fn sign_message_typed(
     Ok(sign_message(message, &secret, key.compressed))
 }
 
+/// The WIF encoding of a carried derived leaf key (compressed): the
+/// Sign page's derived-key (session) mode converts the xprv its
+/// session carry holds through this seam, so the ONE signing path
+/// below it (the WIF parse in `parse_key`) stays the only signing
+/// path. The returned WIF is SECRET material: the UI hands it
+/// straight to the signing doors and never persists it or renders it
+/// unmasked (D-1-6, D-2-9).
+pub fn derived_key_wif_typed(xprv: &str, profile: ChainProfile) -> Result<String, WasmError> {
+    let info = anvil_keys::bip32::inspect(xprv, profile).map_err(|error| {
+        WasmError::msg(format!("the carried derived key did not parse: {error}"))
+    })?;
+    let secret = match info.key {
+        anvil_keys::bip32::XKey::Private(secret) => secret,
+        anvil_keys::bip32::XKey::Public(_) => {
+            return Err(WasmError::msg(
+                "the carried key is an extended PUBLIC key: a watch-only key cannot sign",
+            ));
+        }
+    };
+    Ok(anvil_keys::wif::encode(&secret, true, profile))
+}
+
 /// Derives a child xprv along an explicit BIP 32 path.
 pub fn key_derive_xprv_typed(xprv: &str, path: &str) -> Result<DeriveView, WasmError> {
     let derivation = path
@@ -361,7 +383,7 @@ pub fn message_signature_report(message: &str, signature_base64: &str) -> Inspec
             conclusion: "The message is signed in Bitcoin Core's signmessage format.".into(),
             reason: "The digest is the engine's message hash over the legacy prefix; the nonce is deterministic.".into(),
             evidence: vec![format!("Core-format signature: {} Base64 characters.", signature_base64.len())],
-            next_action: "Share the message and signature; verify them with `anvil verify message` first.".into(),
+            next_action: "Share the message and signature; verify them on the Verify page first.".into(),
         },
     }
 }

@@ -29,7 +29,7 @@ pub const OP_RETURN_PUSH_MAX: usize = 255;
 /// the motivating workflow's 84-byte minimally pushed form. The content is
 /// arbitrary; the 81-byte length is what the chain-restriction effect keys
 /// on, and that effect must be verified against the pinned reference node
-/// before any replay-protection claim (docs/CHAIN_PROFILES.md).
+/// before any replay-protection claim (DESIGN.md Chain profiles).
 pub const REPLAY_MARK_DEFAULT_PAYLOAD: [u8; 81] = {
     let mut payload = [0u8; 81];
     let tag = b"bitcoin-anvil replay-mark v1";

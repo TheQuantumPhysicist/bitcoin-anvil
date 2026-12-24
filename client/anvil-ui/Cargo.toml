@@ -18,7 +18,9 @@ bench = false
 anvil-chain = { workspace = true }
 bitcoin = { workspace = true }
 anvil-wasm = { path = "../anvil-wasm" }
+strum = { workspace = true }
 wasm-bindgen = { workspace = true }
+wasm-bindgen-futures = { workspace = true }
 console_error_panic_hook = { workspace = true }
 
 web-sys = { workspace = true, features = [
@@ -26,6 +28,7 @@ web-sys = { workspace = true, features = [
     "EventInit",
     "EventTarget",
     "Window",
+    "Location",
     "Document",
     "Element",
     "HtmlElement",
@@ -34,9 +37,24 @@ web-sys = { workspace = true, features = [
     "HtmlSelectElement",
     "HtmlTextAreaElement",
     "HtmlButtonElement",
+    "KeyboardEvent",
     "NodeList",
     "Storage",
+    # The Seed QR import's image leg: the canvas downscale and the
+    # SVG figure (the QR renders as an inline SVG, no canvas there).
+    "Blob",
+    "CanvasRenderingContext2d",
+    "File",
+    "FileList",
+    "HtmlCanvasElement",
+    "ImageData",
+    "ImageBitmap",
+    "SvgElement",
+    "SvgPathElement",
 ] }
 
 [dev-dependencies]
 rstest = { workspace = true }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(samlinter)'] }

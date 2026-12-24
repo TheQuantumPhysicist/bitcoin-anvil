@@ -188,7 +188,7 @@ function truncate(s, n) {
 // A verdict DOCUMENTED-DEVIATION is only legal with an entry here naming the
 // parity-matrix row (or README section) that documents the difference.
 
-const PARITY = "docs/PARITY_MATRIX.md";
+const PARITY = "TRACKS.md (Feature parity status)";
 const FIXTURES_README = "demo/fixtures/README.md";
 const CLI_README = "anvil-cli/README.md";
 
@@ -206,7 +206,7 @@ const DEVIATIONS = {
         why: "Coinbin REJECTS an 80-byte payload (adddata requires data.length < 160 hex chars); Anvil WARNS (NonstandardOpReturnPayload) and builds the output. Anvil accepting what Coinbin rejects is the documented security posture: standardness is a warning, never silent.",
     },
     "opreturn-build/opreturn-81byte-rejected": {
-        pointer: `${PARITY} section 2 row "OP_RETURN output"; ${FIXTURES_README} wart; docs/CHAIN_PROFILES.md (the 81-byte default replay-mark payload)`,
+        pointer: `${PARITY} section 2 row "OP_RETURN output"; ${FIXTURES_README} wart; DESIGN.md Chain profiles (the 81-byte default replay-mark payload)`,
         why: "The 81-byte replay-mark payload Anvil's motivating workflow uses: Coinbin rejects it, Anvil warns and builds it. Same documented deviation as the 80-byte case.",
     },
     "tx-build-sign/sign-p2pkh": {
@@ -272,7 +272,7 @@ const MORE = {
         "Size decomposition: total/stripped/vsize/weight per decode",
     ],
     "opreturn-build": [
-        "replay-mark convenience path: `tx replay-mark` / `psbt edit replay-mark` (the motivating anti-replay workflow, docs/CHAIN_PROFILES.md) - Coinbin has no replay story",
+        "replay-mark convenience path: `tx replay-mark` / `psbt edit replay-mark` (the motivating anti-replay workflow, DESIGN.md Chain profiles) - Coinbin has no replay story",
         "replay-check: structural replay-exposure verdict over two transactions",
         "Unrecoverable-value warning for nonzero OP_RETURN values + standardness warning at 80 bytes, on both the tx and psbt layers",
     ],

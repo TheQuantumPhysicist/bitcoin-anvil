@@ -45,7 +45,7 @@ subscriber-crates = ["tracing-subscriber"]
 # - File names that must not exist in the project (rule `banned_file`): the workspace root
 #   or any package directory holding one is a finding.
 # - Plain file names only; a directory as an entry is a config error.
-# - A toolchain pin in-tree would fight the workspace-level version policy (docs/BUILD.md).
+# - A toolchain pin in-tree would fight the workspace-level version policy (README.md Build).
 banned-files = ["rust-toolchain", "rust-toolchain.toml"]
 
 # - Whether the rule `nextest_slow_timeout` runs: a `slow-timeout` key in
@@ -65,3 +65,9 @@ ban-hand-rolled-match = true
 # - Whether the rule `boolean_state_pairs` runs: a struct of only `is_*`/`has_*` bool
 #   fields permits every bit combination; the legal states belong in one enum.
 ban-boolean-state-pairs = true
+
+# - An array naming every variant of an enum declared in the workspace is a finding:
+#   the hand list drifts when a variant joins the enum; iterate strum's Enum::iter()
+#   if the list must track the enum, or exempt the site if every variant needs
+#   its own specification.
+ban-all-variants-array = true

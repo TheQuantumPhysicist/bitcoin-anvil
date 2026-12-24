@@ -70,7 +70,7 @@ fn decode_human_renders_exact_values() {
             .contains("txid: 3335ffae0df20c5407e8de12b49405c8e912371f00fe4132bfaf95ad49c40243")
     );
     assert!(output.stdout.contains("value 112340000 sat"));
-    assert!(output.stdout.contains("type: P2pkh"));
+    assert!(output.stdout.contains("type: P2PKH"));
     assert!(output.stdout.contains("rbf yes"));
     // Money never appears in BTC-fraction form.
     assert!(!output.stdout.contains("0.11"));
@@ -465,7 +465,8 @@ fn profile_names_parse_case_insensitively() {
         | crate::cli::Command::Sighash(_)
         | crate::cli::Command::Sign(_)
         | crate::cli::Command::Node(_)
-        | crate::cli::Command::Rpc(_) => panic!("wrong command"),
+        | crate::cli::Command::Rpc(_)
+        | crate::cli::Command::Network(_) => panic!("wrong command"),
     }
 }
 

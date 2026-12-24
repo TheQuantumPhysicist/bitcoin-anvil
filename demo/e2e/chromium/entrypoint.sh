@@ -54,4 +54,6 @@ exec /driver/anvil-e2e-driver \
   --cdp-url "http://127.0.0.1:${CDP_PORT}" \
   --spa-url "${SPA_URL:-http://127.0.0.1:8080/}" \
   --artifacts-dir "${ARTIFACTS_DIR:-/artifacts}" \
-  --fixture-tx "${FIXTURE_TX:-/fixtures/signed-mainnet.json}"
+  --fixture-tx "${FIXTURE_TX:-/fixtures/signed-mainnet.json}" \
+  --fixture-qr "${FIXTURE_QR:-/fixtures-qr/seed-qr-words-12.png}" \
+  --fixture-qr-control "${FIXTURE_QR_CONTROL:-/fixtures-qr/no-qr-control.png}"
