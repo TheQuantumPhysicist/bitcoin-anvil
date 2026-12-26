@@ -346,9 +346,4 @@ fn invalidate_all(doc: &Document) {
     // change takes), never in the per-edit reset_artifacts -- a typed
     // rate must survive its own keystrokes' invalidations (D-2-2).
     crate::pages::rewind_rate_draft_pref(doc);
-    // The Sign page's session carry (the derived-key handoff) survives
-    // page edits by its own skip in reset_page: the profile change
-    // clears it explicitly, on this same one path (the carried key's
-    // provenance was derived under the OLD profile).
-    crate::pages::sign_clear_session_carry(doc);
 }

@@ -71,6 +71,22 @@ fn words_vec(phrase: &str) -> Vec<String> {
     phrase.split_whitespace().map(str::to_owned).collect()
 }
 
+#[rstest]
+#[case(b"ur:abcdefghijklm")]
+#[case(b"Ur:abcdefghijklm")]
+#[case(b"a b c d e f g h i j k l ")]
+fn compact_export_refuses_text_syntax(#[case] entropy: &[u8]) {
+    let words = super::decode_bytes(entropy)
+        .unwrap()
+        .unwrap()
+        .mnemonic_words;
+    assert_eq!(
+        render_seed_qr_typed(&words, SeedQrVariant::CompactEntropy).err(),
+        Some(SeedQrRefusal::AmbiguousCompact)
+    );
+    assert!(render_seed_qr_typed(&words, SeedQrVariant::StandardWords).is_ok());
+}
+
 fn mnemonic_of(phrase: &str) -> Mnemonic {
     Mnemonic::parse_in_normalized(Language::English, phrase).unwrap()
 }
@@ -132,13 +148,28 @@ fn golden_compact_entropy_24() {
 }
 
 #[test]
-fn entropy_only_fallthrough_from_short_ascii() {
-    // A 16-CHARACTER ASCII string is not a phrase (one token) and is
-    // not all digits, so the dispatch falls through to the byte
-    // branch, which claims it as entropy-only bytes - the reference
-    // signer's exact fallthrough.
-    let decoded = decode_seed_qr_typed("abcdefabcdefabcd").unwrap();
-    assert_eq!(decoded.source, SeedQrSource::CompactEntropy);
+fn paste_budget_precedes_bytewords() {
+    let oversized = format!("ur:seed/{}", "ae".repeat(super::MAX_PASTE_BYTES));
+    assert_eq!(
+        super::decode_seed_qr_typed(&oversized).err(),
+        Some(SeedQrRefusal::PasteTooLong)
+    );
+    assert!(super::decode_seed_qr_typed(&format!("{}0003", "0000".repeat(11))).is_ok());
+}
+
+#[test]
+fn paste_never_falls_through_to_bytes() {
+    for text in [
+        "abcdefghijklmnop",
+        "abcdefabcdefabcd",
+        "1234567890123456",
+        "abcdefghijklmnopq",
+    ] {
+        let SeedQrRefusal::Unrecognized { detail } = decode_seed_qr_typed(text).unwrap_err() else {
+            panic!("expected unsupported paste syntax")
+        };
+        assert!(detail.contains("BIP 39 words, 4-digit word indexes or ur:seed/"));
+    }
 }
 
 #[rstest]
@@ -259,19 +290,34 @@ fn abbreviated_all_short_words_pin() {
 }
 
 #[test]
-fn unknown_word_named() {
-    // A count-valid phrase with one unknown word refuses with the
-    // word named (no fallthrough past the words branch's shape).
+fn only_unique_abbreviations_complete() {
+    assert_eq!(
+        decode_seed_qr_typed(&format!("{}about", "a ".repeat(11))).unwrap_err(),
+        SeedQrRefusal::WordsUnreadable {
+            detail: "the abbreviation is ambiguous; give the full word".to_owned(),
+        }
+    );
+    for (token, source) in [
+        ("aban", SeedQrSource::Abbreviated),
+        ("abandon", SeedQrSource::Words),
+    ] {
+        let phrase = format!("{}about", format!("{token} ").repeat(11));
+        assert_eq!(decode_seed_qr_typed(&phrase).unwrap().source, source);
+    }
+}
+
+#[test]
+fn unknown_word_redacted() {
     let refusal = decode_seed_qr_typed(
-        "shove equip gas caution tired flame gate engine educate floor humor zorp",
+        "zorp equip gas caution tired flame gate engine educate floor humor zoo",
     )
     .unwrap_err();
     let SeedQrRefusal::WordsUnreadable { detail } = refusal else {
-        panic!("the words refusal carries the word");
+        panic!("expected a word refusal");
     };
-    assert!(
-        detail.contains("zorp"),
-        "the refusal names the word: {detail}"
+    assert_eq!(
+        detail,
+        "a word at position 0 is not in the BIP 39 English word list"
     );
 }
 
@@ -301,11 +347,8 @@ fn numeric_index_above_wordlist_refused() {
     // A 4-digit group above the word list's 2048 entries.
     let refusal =
         decode_seed_qr_typed("999902020768124106400009195602431595117715840445").unwrap_err();
-    let SeedQrRefusal::NumericIndex { position, index } = refusal else {
-        panic!("the numeric refusal names the index");
-    };
-    assert_eq!(position, 1);
-    assert_eq!(index, 9999);
+    assert_eq!(refusal, SeedQrRefusal::NumericIndex { position: 0 });
+    assert!(!refusal.to_string().contains("9999"));
 }
 
 #[test]
@@ -321,13 +364,19 @@ fn ur_multi_part_refused_with_honest_sentence() {
 }
 
 #[test]
-fn ur_other_type_named() {
-    // A UR of another type is named as such, not fed to the seed map.
-    let refusal = decode_seed_qr_typed("ur:bytes/iehsjyhspmwfwfia").unwrap_err();
-    let SeedQrRefusal::UrType { provided } = refusal else {
-        panic!("the UR type refusal names the type");
-    };
-    assert_eq!(provided, "bytes");
+fn ur_refusals_redact_secrets() {
+    for text in ["ur:xprvSyntheticSecret/body", "ur:xprvSyntheticSecret"] {
+        assert_eq!(
+            decode_seed_qr_typed(text).unwrap_err().to_string(),
+            "this is a UR of an unexpected form, not a seed QR (expected ur:seed/...)"
+        );
+    }
+    assert!(
+        !decode_seed_qr_typed("ur:seed/ZZZZZZZZZZ")
+            .unwrap_err()
+            .to_string()
+            .contains("ZZ")
+    );
 }
 
 #[test]
@@ -380,6 +429,85 @@ fn ur_body_not_a_seed_map_refused() {
 // --- the CBOR walk (hand-built maps, definite and indefinite) ---------
 
 #[test]
+fn cbor_extreme_lengths_refused() {
+    assert_eq!(
+        decode_seed_qr_typed("ur:seed/oyadhtzmzmzmzmcwwkcnlo").unwrap_err(),
+        SeedQrRefusal::UrCbor {
+            detail: "the byte string runs past the payload's end".into()
+        }
+    );
+    for (key, header) in [(1, 0x5b), (3, 0x7b), (5, 0x5b)] {
+        let mut map = vec![0xa1, key, header];
+        map.extend(u64::MAX.to_be_bytes());
+        let SeedQrRefusal::UrCbor { detail } = super::qr_cbor::seed_entropy(&map).unwrap_err()
+        else {
+            panic!("expected CBOR refusal")
+        };
+        assert!(detail.contains("runs past the payload's end"));
+    }
+}
+
+#[test]
+fn cbor_limits_extensions_and_entropy() {
+    let mut map = vec![0xa2, 1, 0x41, 0, 5];
+    map.extend([0xc0; 20]);
+    map.push(0);
+    assert_eq!(
+        super::qr_cbor::seed_entropy(&map).unwrap_err(),
+        SeedQrRefusal::UrCbor {
+            detail: "CBOR nesting exceeds 8 levels".into()
+        }
+    );
+    for key in [1, 5] {
+        let mut map = vec![0xa1, key, 0x58, 129];
+        map.extend([0; 129]);
+        assert_eq!(
+            super::qr_cbor::seed_entropy(&map).unwrap_err(),
+            SeedQrRefusal::UrCbor {
+                detail: "a byte string exceeds 128 bytes".into()
+            }
+        );
+    }
+}
+
+#[rstest]
+#[trace]
+fn cbor_depth_is_per_branch(#[from(random_seed)] seed: u64) {
+    let mut rng = randomness::test_rng(seed);
+    for depth in 0..=9 {
+        let mut map = vec![0xa2, 1, 0x41, 0, 5, 0x82];
+        for _ in 0..2 {
+            for _ in 0..depth {
+                map.push(if random_range(&mut rng, 0..=1u8) == 0 {
+                    0xc0
+                } else {
+                    0x81
+                });
+            }
+            map.push(0);
+        }
+        assert_eq!(super::qr_cbor::seed_entropy(&map).is_ok(), depth < 8);
+    }
+}
+
+#[test]
+fn cbor_duplicate_keys_are_ambiguous() {
+    for map in [
+        &[0xa2, 1, 0x41, 0, 1, 0x41, 1][..],
+        &[0xbf, 5, 0, 0x18, 5, 1, 0xff],
+        &[0xa2, 1, 0x41, 0, 5, 0xa2, 1, 0, 0x18, 1, 1],
+        &[0xa2, 1, 0x41, 0, 5, 0x81, 0xa2, 0x61, 65, 0, 0x61, 65, 1],
+    ] {
+        assert_eq!(
+            super::qr_cbor::seed_entropy(map).unwrap_err(),
+            SeedQrRefusal::UrCbor {
+                detail: "a repeated key makes the seed map ambiguous".into()
+            }
+        );
+    }
+}
+
+#[test]
 fn cbor_definite_map_with_unknown_key_skipped() {
     // map(2): 1 -> bytes("AB"), 9 -> "abc" (an unknown key, skipped).
     let entropy = super::qr_cbor::seed_entropy(&Zeroizing::new(vec![
@@ -387,6 +515,42 @@ fn cbor_definite_map_with_unknown_key_skipped() {
     ]))
     .unwrap();
     assert_eq!(&*entropy, b"AB");
+}
+
+#[test]
+fn cbor_validates_two_byte_simple_extensions() {
+    for value in 0..=u8::MAX {
+        let mut map = Zeroizing::new(vec![0xa2, 1, 0x50]);
+        map.extend([0; 16]);
+        map.extend([5, 0xf8, value]);
+        let result = super::qr_cbor::seed_entropy(&map);
+        if value < 32 {
+            assert_eq!(
+                result.unwrap_err(),
+                SeedQrRefusal::UrCbor {
+                    detail: "a two-byte simple value must be at least 32".into(),
+                }
+            );
+        } else {
+            assert_eq!(result.unwrap().as_slice(), &[0; 16]);
+        }
+    }
+}
+
+#[test]
+fn cbor_validates_text_but_not_entropy_as_utf8() {
+    let malformed = Zeroizing::new(vec![0xa2, 1, 0x41, 0xff, 3, 0x61, 0xff]);
+    assert_eq!(
+        super::qr_cbor::seed_entropy(&malformed).unwrap_err(),
+        SeedQrRefusal::UrCbor {
+            detail: "a text string contains invalid UTF-8".into(),
+        }
+    );
+    let valid = Zeroizing::new(vec![0xa2, 1, 0x41, 0xff, 3, 0x62, 0xc3, 0xa9]);
+    assert_eq!(
+        super::qr_cbor::seed_entropy(&valid).unwrap().as_slice(),
+        &[0xff]
+    );
 }
 
 #[test]
@@ -400,6 +564,31 @@ fn cbor_protocol_fields_read_and_dropped() {
     ]))
     .unwrap();
     assert_eq!(&*entropy, b"AB");
+}
+
+#[test]
+fn cbor_requires_one_complete_map() {
+    let mut map = vec![0xbf, 1, 0x50];
+    map.extend([0; 16]);
+    assert_eq!(
+        super::qr_cbor::seed_entropy(&map).unwrap_err(),
+        SeedQrRefusal::UrCbor {
+            detail: "the indefinite seed map is missing its break byte".to_owned(),
+        }
+    );
+    map[0] = 0xa1;
+    assert_eq!(
+        super::qr_cbor::seed_entropy(&map).unwrap().as_slice(),
+        &[0; 16]
+    );
+    map.extend([0xa1, 1, 0x50]);
+    map.extend([1; 16]);
+    assert_eq!(
+        super::qr_cbor::seed_entropy(&map).unwrap_err(),
+        SeedQrRefusal::UrCbor {
+            detail: "trailing material after the seed map".to_owned(),
+        }
+    );
 }
 
 #[test]
@@ -501,6 +690,21 @@ fn rasterize(matrix: &super::SeedQrMatrix, scale: usize, quiet: usize) -> (u32, 
 }
 
 #[test]
+fn malformed_ur_never_becomes_compact_entropy() {
+    let refusal = decode_seed_qr_typed("ur:seed/abcdefgh").unwrap_err();
+    for scheme in ["UR", "Ur", "uR", "ur"] {
+        let text = format!("{scheme}:SEED/ABCDEFGH");
+        assert_eq!(decode_seed_qr_typed(&text).unwrap_err(), refusal);
+        let matrix = matrix_of(&SeedQrPayload::Text(Zeroizing::new(text)));
+        let (width, height, luma) = rasterize(&matrix, 8, 4);
+        assert_eq!(
+            decode_seed_qr_image_typed(width, height, &luma).unwrap_err(),
+            refusal
+        );
+    }
+}
+
+#[test]
 fn image_import_roundtrip() {
     // Render the 4-letter words QR for the 12-word fixture, rasterize
     // it (scale 8, quiet zone 4 - the same shape the e2e's fixture
@@ -510,19 +714,23 @@ fn image_import_roundtrip() {
     let (width, height, luma) = rasterize(&matrix, 8, 4);
     let decoded = decode_seed_qr_image_typed(width, height, &luma).unwrap();
     assert_eq!(decoded.source, SeedQrSource::Abbreviated);
+    assert_eq!(
+        decode_seed_qr_image_typed(width, height * 2, &luma.repeat(2)).unwrap_err(),
+        SeedQrRefusal::MultipleQrCodes
+    );
     assert_eq!(decoded.mnemonic_words.join(" "), phrase);
 }
 
-#[test]
-fn image_import_canonical_bytes_roundtrip() {
-    // The binary canonical compact payload rides the image leg too:
-    // the matrix renders from the bytes, the pixels decode raw.
+#[rstest]
+#[case(SeedQrVariant::CompactEntropy, SeedQrSource::CompactEntropy)]
+#[case(SeedQrVariant::CompactCanonical, SeedQrSource::CompactCanonical)]
+fn image_import_compact_roundtrip(#[case] variant: SeedQrVariant, #[case] source: SeedQrSource) {
     let phrase = GOLDEN[0].1;
     let words = words_vec(phrase);
-    let payload = payload_for(&mnemonic_of(phrase), SeedQrVariant::CompactCanonical);
+    let payload = payload_for(&mnemonic_of(phrase), variant);
     let (width, height, luma) = rasterize(&matrix_of(&payload), 8, 4);
     let decoded = decode_seed_qr_image_typed(width, height, &luma).unwrap();
-    assert_eq!(decoded.source, SeedQrSource::CompactCanonical);
+    assert_eq!(decoded.source, source);
     assert_eq!(decoded.mnemonic_words, words);
 }
 
@@ -535,9 +743,18 @@ fn image_without_qr_refused() {
 
 #[test]
 fn image_plane_shape_refused() {
-    // The plane's byte count must be exactly width * height.
-    let refusal = decode_seed_qr_image_typed(10, 10, &[255u8; 99]).unwrap_err();
-    assert!(matches!(refusal, SeedQrRefusal::ImageShape { .. }));
+    for (width, height, plane) in [
+        (10, 10, &[255u8; 99][..]),
+        (u32::MAX, 0, &[]),
+        (u32::MAX, u32::MAX, &[]),
+    ] {
+        let SeedQrRefusal::ImageShape { detail } =
+            decode_seed_qr_image_typed(width, height, plane).unwrap_err()
+        else {
+            panic!("expected image shape refusal")
+        };
+        assert!(!detail.is_empty());
+    }
 }
 
 // --- the render door and the hygiene surfaces ---------------------------
@@ -656,7 +873,10 @@ fn downscale_keeps_the_aspect_at_the_cap(
         (3000, 4000, 1200, 1600),
         (1601, 1601, 1600, 1600),
         (4032, 1908, 1600, 757),
-        (1908, 4032, 757, 1600)
+        (1908, 4032, 757, 1600),
+        // The rounded-down corner: a sliver keeps one pixel, never zero.
+        (6664, 1, 1600, 1),
+        (1, 6664, 1, 1600)
     )]
     vector: (u32, u32, u32, u32),
 ) {

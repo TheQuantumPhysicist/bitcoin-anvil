@@ -8,14 +8,11 @@
 //! seed.
 
 use crate::dom::{element, listen};
-use crate::pages::{ClassifiedRefusal, run_classified, text_of, u64_of};
+use crate::pages::{ClassifiedRefusal, run_classified, text_of};
 use anvil_wasm::error::WasmError;
 use anvil_wasm::report::{Badge, BadgeKind, InspectionReport, Row, Verdict};
-use anvil_wasm::seed::bip85::Bip85App;
+use anvil_wasm::seed::bip85::{Bip85App, InvalidParameter, resolve_parameters};
 use web_sys::{Document, HtmlButtonElement, HtmlElement, HtmlInputElement};
-
-/// The largest hardened / non-hardened index BIP 32 allows.
-const INDEX_MAX: u64 = 2_147_483_647;
 
 pub fn wire(doc: &Document) {
     // The app's change re-renders the parameters (and kills any child
@@ -86,28 +83,41 @@ pub fn sync(doc: &Document) {
     element::<HtmlButtonElement>(doc, "seed-bip85-derive").set_disabled(!super::session_live(doc));
 }
 
-/// The child path line: the engine's preview composer over the raw
-/// parameter fields (the door re-parses the same numbers and refuses
-/// a bad index with its own sentence).
+fn parameters(doc: &Document) -> Result<(Bip85App, u32), ClassifiedRefusal> {
+    resolve_parameters(
+        &text_of(doc, "seed-bip85-app"),
+        &text_of(doc, "seed-bip85-index"),
+        &text_of(doc, "seed-bip85-words"),
+        &text_of(doc, "seed-bip85-bytes"),
+        &text_of(doc, "seed-bip85-password-length"),
+    )
+    .map_err(|invalid| {
+        let (field, corrective) = match invalid {
+            InvalidParameter::Index => (
+                "seed-bip85-index",
+                "Enter a valid index from 0 to 2147483647.",
+            ),
+            InvalidParameter::Application => ("seed-bip85-app", "Choose a BIP 85 application."),
+            InvalidParameter::Words => ("seed-bip85-words", "Choose a valid mnemonic word count."),
+            InvalidParameter::Bytes => ("seed-bip85-bytes", "Enter a byte count from 16 to 64."),
+            InvalidParameter::PasswordLength => (
+                "seed-bip85-password-length",
+                "Enter a password length from 20 to 86.",
+            ),
+        };
+        ClassifiedRefusal {
+            field,
+            corrective,
+            error: WasmError::msg("Invalid BIP 85 parameter."),
+        }
+    })
+}
+
 fn resolved_path(doc: &Document) -> String {
-    let index: u32 = text_of(doc, "seed-bip85-index").parse().unwrap_or(0);
-    let words: u32 = text_of(doc, "seed-bip85-words").parse().unwrap_or(0);
-    let num_bytes: u32 = text_of(doc, "seed-bip85-bytes").parse().unwrap_or(0);
-    let pwd_len: u32 = text_of(doc, "seed-bip85-password-length")
-        .parse()
-        .unwrap_or(0);
-    let app = match text_of(doc, "seed-bip85-app").as_str() {
-        "mnemonic" => Bip85App::Mnemonic { words },
-        "hex" => Bip85App::Hex { num_bytes },
-        "wif" => Bip85App::Wif,
-        "xprv" => Bip85App::Xprv,
-        "base64" => Bip85App::Base64 { pwd_len },
-        // The selector's values are the shipped five (closed by the
-        // markup); an unknown value leaves the preview blank rather
-        // than a bogus path.
-        _ => return String::new(),
-    };
-    anvil_wasm::seed::bip85::bip85_preview_path(app, index)
+    match parameters(doc) {
+        Ok((app, index)) => anvil_wasm::seed::bip85::bip85_preview_path(app, index),
+        Err(refusal) => refusal.corrective.to_owned(),
+    }
 }
 
 /// Renders the tab for the session's facts: the controls or nothing
@@ -122,7 +132,7 @@ pub fn refresh(doc: &Document, live: bool) {
 
 /// The child slot's clear: the output goes empty and masked, the
 /// reveal's label rests (a fresh or replaced child renders masked).
-fn clear_output(doc: &Document) {
+pub fn clear_output(doc: &Document) {
     element::<HtmlElement>(doc, "seed-bip85-out-block").set_hidden(true);
     let field = element::<HtmlInputElement>(doc, "seed-bip85-output");
     field.set_type("password");
@@ -148,17 +158,10 @@ fn derive_child(doc: &Document) {
 /// application parameters under the new passphrase (the slot holds
 /// one, the newest). A failure renders loudly; a success re-renders
 /// the slot without popping the derive's report again.
-pub fn re_derive(doc: &Document) {
-    match derive_child_value(doc) {
-        Ok((value, label, path)) => render_child(doc, &value, &label, &path),
-        Err(refusal) => crate::pages::fail(
-            doc,
-            "seed-gen",
-            refusal.field,
-            refusal.corrective,
-            &refusal.error,
-        ),
-    }
+pub fn re_derive(doc: &Document) -> Result<(), ClassifiedRefusal> {
+    let (value, label, path) = derive_child_value(doc)?;
+    render_child(doc, &value, &label, &path);
+    Ok(())
 }
 
 /// The slot's render: the masked output, the label, the reveal's
@@ -176,106 +179,56 @@ fn render_child(doc: &Document, value: &str, label: &str, path: &str) {
 /// The child derivation over the fields' parameters: the value, its
 /// label, and the engine's own path spelling.
 fn derive_child_value(doc: &Document) -> Result<(String, String, String), ClassifiedRefusal> {
-    let index = u64_of(doc, "seed-bip85-index", "Child index", 0..=INDEX_MAX).map_err(|error| {
-        ClassifiedRefusal {
-            error,
-            field: "seed-bip85-index",
-            corrective: "Enter the child index as a whole number, then derive again.",
-        }
-    })?;
-    let index = u32::try_from(index).expect("the bounds hold the index below 2^31");
+    let (app, index) = parameters(doc)?;
     let session = super::session_view_at(doc, &["m"])?;
     let master = &session
         .chain_paths
         .first()
         .expect("the master path derives")
         .xprv;
-    let app = text_of(doc, "seed-bip85-app");
-    let (value, label, path) =
-        match app.as_str() {
-            "mnemonic" => {
-                let words = u64_of(doc, "seed-bip85-words", "Word count", 12..=24).map_err(
-                    |error| ClassifiedRefusal {
-                        error,
-                        field: "seed-bip85-words",
-                        corrective: "Choose the child mnemonic's word count, then derive again.",
-                    },
-                )?;
-                let words = u32::try_from(words).expect("the bounds hold the word count");
-                let child = anvil_wasm::seed::bip85::bip85_mnemonic_typed(master, words, index)
-                    .map_err(super::seed_refusal)?;
-                (
-                    child.words.join(" "),
-                    format!("Derived mnemonic ({} words)", child.words.len()),
-                    child.path,
-                )
-            }
-            "hex" => {
-                let bytes = u64_of(doc, "seed-bip85-bytes", "Byte count", 16..=64).map_err(
-                    |error| ClassifiedRefusal {
-                        error,
-                        field: "seed-bip85-bytes",
-                        corrective: "Enter the hex length in bytes (16 to 64), then derive again.",
-                    },
-                )?;
-                let bytes = u32::try_from(bytes).expect("the bounds hold the byte count");
-                let child = anvil_wasm::seed::bip85::bip85_hex_typed(master, bytes, index)
-                    .map_err(super::seed_refusal)?;
-                (
-                    child.hex,
-                    format!("Derived hex ({bytes} bytes)"),
-                    child.path,
-                )
-            }
-            "wif" => {
-                let child = anvil_wasm::seed::bip85::bip85_wif_typed(master, index)
-                    .map_err(super::seed_refusal)?;
-                (child.wif, "Derived WIF private key".to_owned(), child.path)
-            }
-            "xprv" => {
-                let child = anvil_wasm::seed::bip85::bip85_xprv_typed(master, index)
-                    .map_err(super::seed_refusal)?;
-                (
-                    child.xprv,
-                    "Derived extended private key (xprv)".to_owned(),
-                    child.path,
-                )
-            }
-            "base64" => {
-                let length = u64_of(
-                    doc,
-                    "seed-bip85-password-length",
-                    "Password length",
-                    20..=86,
-                )
-                .map_err(|error| ClassifiedRefusal {
-                    error,
-                    field: "seed-bip85-password-length",
-                    corrective:
-                        "Enter the password length in characters (20 to 86), then derive again.",
-                })?;
-                let length = u32::try_from(length).expect("the bounds hold the length");
-                let child = anvil_wasm::seed::bip85::bip85_base64_typed(master, length, index)
-                    .map_err(super::seed_refusal)?;
-                (
-                    child.password,
-                    format!("Derived base64 password ({length} characters)"),
-                    child.path,
-                )
-            }
-            // The selector's values are the shipped five (closed by
-            // the markup); an unknown value refuses rather than
-            // deriving nothing.
-            other => {
-                return Err(ClassifiedRefusal {
-                    error: WasmError::msg(format!(
-                        "The application {other:?} is not one of the five BIP 85 applications."
-                    )),
-                    field: "seed-bip85-app",
-                    corrective: "Choose one of the five applications, then derive again.",
-                });
-            }
-        };
+    let (value, label, path) = match app {
+        Bip85App::Mnemonic { words } => {
+            let child = anvil_wasm::seed::bip85::bip85_mnemonic_typed(master, words, index)
+                .map_err(super::seed_refusal)?;
+            (
+                child.words.join(" "),
+                format!("Derived mnemonic ({} words)", child.words.len()),
+                child.path,
+            )
+        }
+        Bip85App::Hex { num_bytes: bytes } => {
+            let child = anvil_wasm::seed::bip85::bip85_hex_typed(master, bytes, index)
+                .map_err(super::seed_refusal)?;
+            (
+                child.hex,
+                format!("Derived hex ({bytes} bytes)"),
+                child.path,
+            )
+        }
+        Bip85App::Wif => {
+            let child = anvil_wasm::seed::bip85::bip85_wif_typed(master, index)
+                .map_err(super::seed_refusal)?;
+            (child.wif, "Derived WIF private key".to_owned(), child.path)
+        }
+        Bip85App::Xprv => {
+            let child = anvil_wasm::seed::bip85::bip85_xprv_typed(master, index)
+                .map_err(super::seed_refusal)?;
+            (
+                child.xprv,
+                "Derived extended private key (xprv)".to_owned(),
+                child.path,
+            )
+        }
+        Bip85App::Base64 { pwd_len: length } => {
+            let child = anvil_wasm::seed::bip85::bip85_base64_typed(master, length, index)
+                .map_err(super::seed_refusal)?;
+            (
+                child.password,
+                format!("Derived base64 password ({length} characters)"),
+                child.path,
+            )
+        }
+    };
     // The engine's own path is the authoritative spelling; the
     // render takes it (it agrees with the composed preview).
     Ok((value, label, path))

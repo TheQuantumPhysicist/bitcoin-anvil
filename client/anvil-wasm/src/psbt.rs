@@ -358,7 +358,7 @@ pub fn readiness(report: &anvil_psbt::FinalizabilityReport) -> Readiness {
                     .map(blockage_sentence)
                     .collect::<Vec<_>>()
                     .join(", ");
-                blocked.push(format!("Input {} ({kind}): {details}. Supply the missing UTXO or script data, resolve conflicting signatures, or use a compatible signer for unsupported spends.",input.index));
+                blocked.push(format!("Input #{} ({kind}): {details}. Supply the missing UTXO or script data, resolve conflicting signatures, or use a compatible signer for unsupported spends.",input.index));
             }
         }
     }
@@ -446,14 +446,14 @@ pub fn psbt_inspect_report(
                 input.index
             ));
         }
-        evidence.push(EvidenceGroup::new(format!("Input {}", input.index), rows));
+        evidence.push(EvidenceGroup::new(format!("Input #{}", input.index), rows));
     }
     for (index, output) in report.outputs.iter().enumerate() {
         let mut rows = vec![Row::sats("Value", output.value_sat)];
         if let Some(address) = &output.address {
             rows.push(Row::address("Address", address.clone()));
         }
-        evidence.push(EvidenceGroup::new(format!("Output {index}"), rows));
+        evidence.push(EvidenceGroup::new(format!("Output #{index}"), rows));
     }
     let (badge, conclusion, reason) = if psbt.readiness == Readiness::Finalize {
         (
@@ -522,9 +522,9 @@ pub fn psbt_finalizability_report(report: &anvil_psbt::FinalizabilityReport) -> 
     for input in &report.inputs {
         match &input.status {
             FinalizableStatus::Ready => {
-                facts.push(format!("Input {} is ready to finalize.", input.index));
+                facts.push(format!("Input #{} is ready to finalize.", input.index));
                 rows.push(Row::text(
-                    format!("Input {}", input.index),
+                    format!("Input #{}", input.index),
                     "ready to finalize",
                 ));
             }
@@ -532,11 +532,11 @@ pub fn psbt_finalizability_report(report: &anvil_psbt::FinalizabilityReport) -> 
                 blocked = true;
                 for reason in reasons {
                     rows.push(Row::text(
-                        format!("Input {}", input.index),
+                        format!("Input #{}", input.index),
                         blockage_sentence(reason),
                     ));
                     facts.push(format!(
-                        "input {}: {}",
+                        "input #{}: {}",
                         input.index,
                         blockage_sentence(reason)
                     ));

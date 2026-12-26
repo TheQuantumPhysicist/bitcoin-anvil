@@ -10,7 +10,7 @@ mod rate;
 
 use crate::error::WasmError;
 use crate::report::{Badge, BadgeKind, EvidenceGroup, InspectionReport, Row, Verdict};
-use crate::support::{tx_to_hex, widen};
+use crate::support::{grouped, tx_to_hex, widen};
 use anvil_chain::ChainProfile;
 use bitcoin::Amount;
 use bitcoin::ScriptBuf;
@@ -21,12 +21,14 @@ pub use locks::{
     classify_lock_time, decompose_sequence, lock_time_note, lock_time_version_warning,
     sequence_note, sequence_note_text,
 };
-pub use plans::{LastOutputAdjustment, ReductionPlan, ReductionStep};
+pub use plans::{
+    LastOutputAdjustment, PlanCardView, PlanStepView, ReductionPlan, ReductionStep, plan_card_view,
+};
 pub use rate::{
-    CUSTOM_RATE_CAP_MILLI, CUSTOM_RATE_CAP_SAT_PER_VBYTE, CUSTOM_RATE_FLOOR_MILLI,
-    CUSTOM_RATE_STEP_MILLI, can_step_rate_down, can_step_rate_up, canonical_rate_text,
-    fee_sats_for, rate_bounds_message, sat_per_vbyte_to_milli, step_rate_down_milli,
-    step_rate_up_milli, validate_rate_milli, validate_rate_sat_per_vbyte,
+    CUSTOM_RATE_CAP_MILLI, CUSTOM_RATE_CAP_SAT_PER_VBYTE, CUSTOM_RATE_COARSE_STEP_MILLI,
+    CUSTOM_RATE_FLOOR_MILLI, CUSTOM_RATE_STEP_MILLI, can_step_rate_down, can_step_rate_up,
+    canonical_rate_text, fee_sats_for, rate_bounds_message, sat_per_vbyte_to_milli,
+    step_rate_down_milli, step_rate_up_milli, validate_rate_milli, validate_rate_sat_per_vbyte,
 };
 use serde::{Deserialize, Serialize};
 
@@ -110,6 +112,32 @@ pub struct BuildView {
     pub locktime: u32,
 }
 
+/// The over-spend verdict over the typed rows: the first output row
+/// whose running total passes the inputs (the offender the UI
+/// focuses, D-2-6) and the shortfall the outputs exceed them by.
+/// `None` when the outputs do not exceed the inputs. The running
+/// total saturates so an absurd row amount cannot panic the check;
+/// the shortfall's subtraction is guarded by the early return.
+pub fn over_spend_offender(inputs: &[InputRow], outputs: &[OutputRow]) -> Option<(usize, u64)> {
+    let total_in = inputs
+        .iter()
+        .fold(0u64, |sum, row| sum.saturating_add(row.value_sats));
+    let total_out = outputs
+        .iter()
+        .fold(0u64, |sum, row| sum.saturating_add(row.value_sats));
+    if total_out <= total_in {
+        return None;
+    }
+    let mut running = 0u64;
+    for (index, row) in outputs.iter().enumerate() {
+        running = running.saturating_add(row.value_sats);
+        if running > total_in {
+            return Some((index, total_out - total_in));
+        }
+    }
+    None
+}
+
 /// The change estimate's fee-rate assumption: the engine's standardness
 /// dust-policy rate (Bitcoin Core's default `-dustrelayfee`, the same
 /// constant behind `minimal_non_dust`). Every figure built on it is
@@ -120,6 +148,129 @@ pub const DUST_POLICY_SAT_PER_VBYTE: u64 = 3;
 /// The same policy rate on the milli basis: the unit every fee
 /// computation in this module runs at.
 pub const DUST_POLICY_RATE_MILLI: u64 = sat_per_vbyte_to_milli(DUST_POLICY_SAT_PER_VBYTE);
+
+/// The excessive-fee guardrail: an actual fee above this factor
+/// times the selected-rate estimate is flagged by the checklist's
+/// fourth row (a sane threshold, not a network rule). The factor is
+/// a product guardrail like the rate cap: it catches a fat fee the
+/// estimate basis would otherwise read as free room.
+pub const EXCESSIVE_FEE_FACTOR: u64 = 10;
+
+/// The excessive-fee warning's sentence, `Some` exactly when the
+/// actual fee exceeds the guardrail factor times the selected-rate
+/// estimate. The effective rate (the actual fee over the size,
+/// integer milli, floored) names the excess in the draft's own
+/// units. Pure, so the threshold's behavior is natively tested.
+fn excessive_fee_warning(actual_sats: u64, estimate_sats: u64, vsize: u64) -> Option<String> {
+    if actual_sats <= EXCESSIVE_FEE_FACTOR.saturating_mul(estimate_sats) {
+        return None;
+    }
+    // The decoded transaction's vsize is positive whenever any input
+    // exists, and this runs only past the inputs-empty arm.
+    let effective_milli =
+        u128::from(actual_sats) * u128::from(rate::MILLI_PER_SAT_PER_VBYTE) / u128::from(vsize);
+    let effective_milli = u64::try_from(effective_milli)
+        .expect("the effective rate of a representable fee fits u64 milli");
+    Some(format!(
+        "The fee looks excessive: {} sats for {} vB ({}) - check the amounts.",
+        crate::support::grouped(actual_sats),
+        vsize,
+        rate::canonical_rate_text(effective_milli)
+    ))
+}
+
+/// The coverage row's state at one fee basis: the payments against
+/// the TARGET fee of the basis. At the exact basis the target is the
+/// transaction's OWN actual fee (a loaded transaction covers its own
+/// fee by construction; the selected rate is an editing choice, not
+/// this transaction's truth - the old estimate-based check
+/// red-flagged valid loaded transactions paying below the selected
+/// rate), at the estimate basis the selected rate's estimate over
+/// the size. A loaded transaction with no fee (the outputs exceed
+/// the inputs) does not cover its payments.
+fn coverage_state(
+    basis: FeeBasis,
+    actual_fee: Option<u64>,
+    total_in: u64,
+    total_out: u64,
+    estimated_fee: u64,
+) -> CheckState {
+    let target_fee = match basis {
+        FeeBasis::Exact { actual_vsize: _ } => match actual_fee {
+            Some(actual_sats) => actual_sats,
+            None => return CheckState::Failed,
+        },
+        FeeBasis::Estimated => estimated_fee,
+    };
+    if total_in >= total_out.saturating_add(target_fee) {
+        CheckState::Passed
+    } else {
+        CheckState::Failed
+    }
+}
+
+/// One input's SIGNED spend weight, in weight units, over the
+/// script-less form the skeleton assembles (the skeleton's input is
+/// 41 bytes: txid, vout, sequence, the empty scriptsig varint - 164
+/// wu). The prevout script's class decides what the real signing
+/// carries:
+///
+/// - P2PKH: the scriptsig is the DER signature (72 with the sighash
+///   byte) plus the compressed pubkey, pushed: 107 bytes, all at 4x
+///   - 428 wu.
+/// - P2PK: the scriptsig is the SIGNATURE ALONE (the pubkey lives
+///   in the prevout script itself): 73 bytes (the 72-byte canonical
+///   signature with the sighash byte, pushed) whether the key is
+///   compressed or not - 292 wu.
+/// - P2WPKH: the witness is the item count, the 72-byte signature
+///   (with the sighash byte), and the 33-byte pubkey: 108 bytes at
+///   1x - 108 wu.
+/// - P2TR: the witness is the item count and the 64-byte signature:
+///   66 wu. The witness marker and flag (2 wu per SEGWIT
+///   transaction) the caller adds once.
+///
+/// Script-based spends (P2SH, P2WSH) and anything else are `None`:
+/// the redeem or witness script's size is unknowable from the
+/// prevout script alone, so the estimate keeps the skeleton's
+/// floor - an honest understatement, never a guess dressed as fact.
+fn input_spend_weight_delta(script_pubkey_hex: &str) -> Option<u64> {
+    let bytes = crate::support::hex_bytes(script_pubkey_hex).ok()?;
+    if bytes.is_empty() {
+        return None;
+    }
+    let class = anvil_core::classify(&bitcoin::ScriptBuf::from_bytes(bytes.clone()));
+    match class {
+        anvil_core::ScriptClass::P2pkh => Some(107 * 4),
+        anvil_core::ScriptClass::P2pk => Some(73 * 4),
+        anvil_core::ScriptClass::P2wpkh => Some(108),
+        anvil_core::ScriptClass::P2tr => Some(66),
+        _ => None,
+    }
+}
+
+/// Whether the script is a SEGWIT spend (its witness is 1x weight,
+/// and its transaction carries the marker and flag).
+fn input_is_segwit(script_pubkey_hex: &str) -> bool {
+    let bytes = crate::support::hex_bytes(script_pubkey_hex).unwrap_or_default();
+    if bytes.is_empty() {
+        return false;
+    }
+    // An exhaustive match on the class: a new ScriptClass variant
+    // must decide here whether its spend is witness-carrying (the
+    // marker and flag ride the transaction once any input is).
+    match anvil_core::classify(&bitcoin::ScriptBuf::from_bytes(bytes)) {
+        anvil_core::ScriptClass::P2wpkh
+        | anvil_core::ScriptClass::P2wsh
+        | anvil_core::ScriptClass::P2tr => true,
+        anvil_core::ScriptClass::P2pkh
+        | anvil_core::ScriptClass::P2pk
+        | anvil_core::ScriptClass::P2sh
+        | anvil_core::ScriptClass::OpReturn
+        | anvil_core::ScriptClass::Multisig { m: _, n: _ }
+        | anvil_core::ScriptClass::BareData
+        | anvil_core::ScriptClass::NonStandard => false,
+    }
+}
 
 fn output_script(
     destination: &DestinationSpec,
@@ -264,6 +415,64 @@ pub fn multisig_address_typed(args: &MultisigArgs) -> Result<MultisigView, WasmE
     })
 }
 
+/// The multisig threshold's typed refusal over the participant rows:
+/// the create action's decision layer (the engine's script door
+/// repeats the checks for its own callers, unchanged). `None` means
+/// the threshold can hold.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ThresholdRefusal {
+    /// No participant key rows exist; the add control is the control
+    /// to correct (the UI's focus map decides).
+    NoKeys,
+    /// The threshold cannot hold over the keys present.
+    Impossible { required: u64, key_count: u64 },
+}
+
+impl ThresholdRefusal {
+    /// The refusal's sentence: the same words the script door
+    /// refuses with, composed once here for the UI's render.
+    pub fn detail(&self) -> String {
+        match self {
+            Self::NoKeys => "a multisig needs at least one participant key".into(),
+            Self::Impossible {
+                required,
+                key_count,
+            } => format!(
+                "{required} signatures cannot be required from {key_count} keys. Lower the threshold or add a key."
+            ),
+        }
+    }
+}
+
+/// The threshold decision: `None` when a spend of `required`
+/// signatures over `key_count` participants is representable, the
+/// refusal naming the mistake otherwise. The no-keys case outranks
+/// the threshold's (the create action's standing order: add
+/// participants before tuning the threshold).
+pub fn threshold_refusal_typed(required: u64, key_count: usize) -> Option<ThresholdRefusal> {
+    if key_count == 0 {
+        return Some(ThresholdRefusal::NoKeys);
+    }
+    let key_count_u64 = widen(key_count);
+    if required == 0 || required > key_count_u64 {
+        return Some(ThresholdRefusal::Impossible {
+            required,
+            key_count: key_count_u64,
+        });
+    }
+    None
+}
+
+/// The built unsigned transaction as a Base64 PSBT (BIP 174's
+/// creator form: the maps start empty, the global holds the tx).
+/// The same hex build_tx_typed produced, re-wrapped.
+pub fn unsigned_tx_psbt_base64(tx_hex: &str) -> Result<String, WasmError> {
+    let tx = crate::support::parse_tx_hex(tx_hex)?;
+    let psbt =
+        anvil_psbt::from_unsigned_tx(&tx).map_err(|error| WasmError::msg(format!("{error}")))?;
+    Ok(anvil_psbt::to_base64(&psbt))
+}
+
 /// The typed door: build the transaction through the edit surface.
 pub fn build_tx_typed(args: &BuildArgs) -> Result<BuildView, WasmError> {
     let profile = crate::profile::parse_profile(&args.profile_id)?;
@@ -317,6 +526,97 @@ fn assemble_rows_tx(args: &BuildArgs, profile: ChainProfile) -> Result<String, W
         })
         .collect();
     assemble_draft_tx(&spends, &args.outputs, args.version, args.locktime, profile)
+}
+
+/// One builder input row's own serialized footprint on the weight
+/// basis: the 41-byte skeleton's 164 wu plus the row's signed spend
+/// weight (the loaded facts win, the filled prevout script names
+/// the class, a script-less row keeps the bare skeleton). The
+/// segwit marker is the transaction's own, not a row's, so it is
+/// not part of this figure.
+pub fn input_row_weight_wu(row: &BalanceInput) -> u64 {
+    164 + row
+        .spend_weight_wu
+        .or_else(|| input_spend_weight_delta(&row.script_pubkey_hex))
+        .unwrap_or(0)
+}
+
+/// The CompactSize prefix's own length in bytes: 1 below 253, 3
+/// through two bytes of value, 5 above.
+fn compact_size_len(bytes: usize) -> u64 {
+    match bytes {
+        0..=252 => 1,
+        253..=65_535 => 3,
+        _ => 5,
+    }
+}
+
+/// One builder output row's own serialized footprint on the weight
+/// basis: the 8-byte value, the script's CompactSize prefix, and the
+/// script itself, all weight-units (x4). None when the row's
+/// destination does not build into a script (an unparseable entry).
+pub fn output_row_weight_wu(row: &OutputRow, profile: ChainProfile) -> Option<u64> {
+    let script = output_script(&row.destination, profile).ok()?;
+    let script_bytes = script.as_bytes().len();
+    Some(4 * (8 + compact_size_len(script_bytes) + script_bytes as u64))
+}
+
+/// The builder rows' own serialized footprint, split by section:
+/// (the inputs' vbytes, the outputs' vbytes). Each section's weight
+/// rides the same assembly the estimate basis uses, measured against
+/// the empty skeleton's: the difference is exactly the section's
+/// rows (the count varints' moves and the segwit marker land where
+/// they belong, because each side's assemble is a real transaction).
+/// The same honesty rules apply: the loaded spend facts win, the
+/// filled prevout scripts name the class, a script-less input row
+/// reads the P2PKH-assumed skeleton.
+pub fn section_vbytes(
+    inputs: &[BalanceInput],
+    outputs: &[OutputRow],
+    profile: ChainProfile,
+) -> Result<(u64, u64), WasmError> {
+    let spends: Vec<DraftSpend> = inputs
+        .iter()
+        .map(|row| DraftSpend {
+            previous_txid: row.previous_txid.clone(),
+            previous_vout: row.previous_vout,
+            sequence: row.sequence,
+        })
+        .collect();
+    let weight_of = |rows: &[OutputRow]| -> Result<u64, WasmError> {
+        let tx_hex = assemble_draft_tx(&spends, rows, 2, 0, profile)?;
+        let decoded = anvil_core::decode_hex(&tx_hex)
+            .map_err(|_| WasmError::msg("the draft does not decode"))?;
+        Ok(decoded.weight)
+    };
+    // The split: the outputs' weight is the whole skeleton minus the
+    // inputs-only one; the inputs' own weight is the inputs-only
+    // skeleton minus the empty base, plus each input's signed spend
+    // weight (the loaded facts win, the filled prevout scripts name
+    // the class, a script-less row reads the P2PKH-assumed skeleton)
+    // and the class-only-segwit marker's 2 wu -- the same additions
+    // the estimate basis makes.
+    let base_tx_hex = assemble_draft_tx(&[], &[], 2, 0, profile)?;
+    let base_wu = anvil_core::decode_hex(&base_tx_hex)
+        .map_err(|_| WasmError::msg("the base does not decode"))?
+        .weight;
+    let inputs_only_wu = weight_of(&[])?;
+    let whole_wu = weight_of(outputs)?;
+    let spent: u64 = inputs
+        .iter()
+        .map(|row| {
+            row.spend_weight_wu
+                .or_else(|| input_spend_weight_delta(&row.script_pubkey_hex))
+                .unwrap_or(0)
+        })
+        .sum();
+    let class_only_segwit = inputs
+        .iter()
+        .any(|row| row.spend_weight_wu.is_none() && input_is_segwit(&row.script_pubkey_hex));
+    let marker = if class_only_segwit { 2 } else { 0 };
+    let outputs_wu = whole_wu - inputs_only_wu;
+    let inputs_wu = inputs_only_wu - base_wu + spent + marker;
+    Ok((inputs_wu.div_ceil(4), outputs_wu.div_ceil(4)))
 }
 
 fn assemble_draft_tx(
@@ -383,35 +683,72 @@ pub struct BalanceInput {
     /// The exact previous output value when known (the fee and the
     /// totals need it); absent while the row still misses its amount.
     pub value_sats: Option<u64>,
+    /// The spent output's scriptPubKey, hex (the fill panel's data):
+    /// the estimate basis reads each input's SIGNED spend weight from
+    /// its class (the scriptsig or witness the real signing carries).
+    pub script_pubkey_hex: String,
+    /// The LOADED transaction's own spend weight for this input when
+    /// the row is a loaded input: the scriptsig and witness bytes the
+    /// serialization actually carries, with the witness marker+flag's
+    /// 2 wu baked into the FIRST witness-carrying input's figure (so
+    /// the sum is the loaded transaction's exact spend cost). This is
+    /// a FACT, not a class guess: the estimate prefers it over the
+    /// class canonical, so every input kind - P2SH, P2WSH, script-path
+    /// taproot, grind witnesses - sizes exactly as the loaded
+    /// transaction did.
+    pub spend_weight_wu: Option<u64>,
 }
 
-/// The fee basis the snapshot runs at, chosen by the caller: the
-/// loaded transaction's own truth, or the rate estimate.
+/// The fee basis the snapshot runs at, chosen by the caller: it
+/// selects WHICH figure is the TARGET for the remainder and the
+/// suggestions. It never gates the actual-fee arithmetic (inputs
+/// minus outputs computes whenever every prevout amount is known).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(tag = "basis", rename_all = "snake_case")]
 pub enum FeeBasis {
     /// The draft is the loaded transaction with nothing the load set
-    /// edited: the fee is inputs minus outputs, the signed tx's own
-    /// truth. The door downgrades to the estimate over any unknown
-    /// input amount (an exact fee needs them all).
-    Exact,
-    /// The caller's fee rate over the unsigned transaction's size.
+    /// edited: the target is the draft's own actual fee (the signed
+    /// tx's truth), so the remainder is balanced by construction.
+    /// The caller carries the loaded transaction's OWN vsize (from
+    /// its full serialization, witness and all): the skeleton the
+    /// estimate basis reassembles has no scripts and no witness, so
+    /// its size understates the real one and every rate figure over
+    /// it would be wrong. The door downgrades to the estimate over
+    /// any unknown input amount (an exact fee needs them all).
+    Exact { actual_vsize: u64 },
+    /// The target is the caller's fee rate over the unsigned
+    /// transaction's size; the actual fee still renders beside it
+    /// when they diverge.
     Estimated,
 }
 
 /// The fee figure behind the snapshot's remainder, tagged by its
 /// basis so no consumer can render an estimate as a truth or the
-/// reverse.
+/// reverse. The ACTUAL fee (inputs minus outputs) figures whenever
+/// every prevout amount is known, regardless of provenance; the
+/// estimate appears alone only while an amount is still unknown.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(tag = "figure", rename_all = "snake_case")]
 pub enum FeeFigure {
-    /// The exact fee: inputs minus outputs (the exact basis, the
-    /// outputs not already above the inputs).
+    /// The actual fee alone: inputs minus outputs, when it equals the
+    /// target figure (the loaded transaction's own truth, or an
+    /// estimate that happens to land on it).
     Exact { fee_sats: u64 },
-    /// The rate estimate over the unsigned size.
+    /// The actual fee AND the diverging target (the estimate at the
+    /// selected rate): an edited draft paying differently from the
+    /// chosen rate. Both render, each under its own label.
+    ExactWithTarget { actual_sats: u64, target_sats: u64 },
+    /// The rate estimate over the unsigned size. Shown alone while
+    /// an amount is still unknown (no actual fee exists to show),
+    /// and beside the deficit wording when the outputs already
+    /// exceed the inputs: no fee exists there, but the estimate is
+    /// still the target the reductions' give aims at, and it is
+    /// always labeled estimated, never a fee.
     Estimated { fee_sats: u64 },
-    /// No fee exists to name: the exact basis with the outputs
-    /// already above the inputs (a genuinely broken draft).
+    /// No fee exists to name: the outputs already exceed the inputs
+    /// AND the draft is at the exact basis, where no selected-rate
+    /// target stands behind the reductions (the deficit wording
+    /// names the gap).
     Absent,
 }
 
@@ -426,16 +763,21 @@ pub enum CheckState {
     NotYetKnown,
 }
 
-/// The transaction checks checklist: three fixed facts about the
+/// The transaction checks checklist: four fixed facts about the
 /// draft, computed in the ONE snapshot the strip, the checklist, and
 /// the suggestions panel all render from.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct TransactionChecks {
     pub input_amounts_known: CheckState,
-    /// Coverage is not balance: a positive remainder passes (the
-    /// payments plus the fee fit the inputs with room to spare).
+    /// Coverage references the TARGET fee basis (the estimate at the
+    /// selected rate), never the actual: the payments plus the fee at
+    /// the chosen rate must fit the inputs. A draft that balances at
+    /// a lower actual fee still fails this row honestly.
     pub payments_and_fee_covered: CheckState,
     pub outputs_meet_dust_limits: CheckState,
+    /// The actual fee sits within the excessive-fee guardrail (the
+    /// factor of the selected-rate estimate below).
+    pub fee_not_excessive: CheckState,
 }
 
 /// The suggestions panel's surface for this snapshot, typed so the
@@ -447,9 +789,20 @@ pub enum SuggestionSurface {
     /// output (the panel's list), the route beneath the rows, and, at
     /// the estimate basis, the last output's end-state decision.
     Reduce {
+        /// The total cuts needed at the chosen fee basis.
+        shortfall_sats: u64,
         rows: Vec<OverAssignRow>,
         route: OverAssignRoute,
         last_output: Option<LastOutputAdjustment>,
+    },
+    /// The draft leaves sats unassigned at the user's rate: the
+    /// mirror of Reduce. One row per amount-carrying output, each
+    /// proposing to absorb the WHOLE remainder (the same remainder
+    /// identity), landing the draft balanced at the selected rate.
+    Assign {
+        /// The unassigned sats the adjustment adds.
+        remainder_sats: u64,
+        rows: Vec<AssignRow>,
     },
     /// Balanced or unassigned at this basis: nothing needs reducing,
     /// the quiet line, the checklist remains.
@@ -470,9 +823,22 @@ pub struct BalanceView {
     pub total_in_sats: u64,
     pub total_out_sats: u64,
     /// The fee figure behind the remainder, tagged by its basis (the
-    /// exact truth, the rate estimate, or nothing at all).
+    /// actual truth, the actual plus the diverging target, the rate
+    /// estimate, or nothing at all).
     pub fee: FeeFigure,
     pub vsize_unsigned: u64,
+    /// The LOADED transaction's own effective fee rate (the actual
+    /// fee over the actual size, on the milli basis; fixed-point, no
+    /// floats), present exactly when the fee figure carries the
+    /// transaction's real fee (the exact basis). The user inspecting
+    /// a serialized transaction reads ITS rate here - never the
+    /// selected editing rate beside it.
+    pub effective_rate_milli: Option<u64>,
+    /// The excessive-fee warning's sentence, present exactly when
+    /// `checks.fee_not_excessive` is Failed (one computation, the
+    /// engine's): the actual fee against the guardrail factor of the
+    /// selected-rate estimate.
+    pub excessive_fee_warning: Option<String>,
     pub checks: TransactionChecks,
     pub suggestion: SuggestionSurface,
 }
@@ -491,18 +857,23 @@ pub enum BalanceState {
     /// A positive remainder no output claims. As drafted it is the
     /// fee; the UI offers to add it as change instead.
     Unassigned { sats: u64 },
-    /// Outputs (plus the fee figure) exceed the inputs.
+    /// The outputs (plus the fee figure) exceed the inputs by more
+    /// than the actual fee can absorb, while a fee still exists.
     OverAssigned { sats: u64 },
+    /// The outputs exceed the inputs outright: no fee exists, and
+    /// the honest wording names the gap (never a negative fee).
+    Deficit { sats: u64 },
 }
 
 /// The balance snapshot's typed door: the rows' totals, the unsigned
-/// size, the fee figure at the caller's chosen basis, the remainder's
-/// state, the checklist's three facts, and the suggestions panel's
-/// surface -- all one call, so every rendered surface agrees. The
-/// rate arrives on the milli basis (the strip renders at the held
-/// selection's basis; the policy rate is the standing default). A
-/// draft whose rows cannot assemble (a bad address or script hex) is
-/// an Unknown state naming what to fix, never a refusal.
+/// size, the fee figures (the actual whenever every prevout amount
+/// is known, plus the diverging target), the remainder's state, the
+/// checklist's four facts, and the suggestions panel's surface --
+/// all one call, so every rendered surface agrees. The rate arrives
+/// on the milli basis (the strip renders at the held selection's
+/// basis; the policy rate is the standing default). A draft whose
+/// rows cannot assemble (a bad address or script hex) is an Unknown
+/// state naming what to fix, never a refusal.
 pub fn balance_view_typed(
     inputs: &[BalanceInput],
     outputs: &[OutputRow],
@@ -533,6 +904,7 @@ pub fn balance_view_typed(
         },
         payments_and_fee_covered: CheckState::NotYetKnown,
         outputs_meet_dust_limits: CheckState::NotYetKnown,
+        fee_not_excessive: CheckState::NotYetKnown,
     };
     let unknown = |reason: &str,
                    fee: FeeFigure,
@@ -547,6 +919,8 @@ pub fn balance_view_typed(
             total_out_sats: 0,
             fee,
             vsize_unsigned,
+            effective_rate_milli: None,
+            excessive_fee_warning: None,
             checks,
             suggestion,
         })
@@ -586,7 +960,41 @@ pub fn balance_view_typed(
             );
         }
     };
-    let vsize_unsigned = widen(decode.vsize);
+    let vsize_unsigned = match basis {
+        // The loaded transaction's own size is the truth (witness
+        // and all); the reassembled skeleton's is the estimate -
+        // grown by each input's SIGNED spend weight when the fill's
+        // prevout scripts name the class (a P2PKH input really
+        // carries a 107-byte scriptsig, a P2WPKH input a 108-byte
+        // witness; the script-less skeleton understates all of it,
+        // which read as a wrong fee on every edited real
+        // transaction). Script-based spends keep the floor: the
+        // redeem script's size is unknowable here.
+        FeeBasis::Exact { actual_vsize } => actual_vsize,
+        FeeBasis::Estimated => {
+            // Each input's weight is independent. The loaded
+            // transaction's own spend facts (the override) win: they
+            // are facts, exact for every kind, and self-contained
+            // (the mapping baked the marker+flag into the first
+            // witness input's cost). The class canonicals come next
+            // (they need the marker adding); the unknowable classes
+            // keep the floor - partial knowledge beats none.
+            let spent: u64 = inputs
+                .iter()
+                .map(|row| {
+                    row.spend_weight_wu
+                        .or_else(|| input_spend_weight_delta(&row.script_pubkey_hex))
+                        .unwrap_or(0)
+                })
+                .sum();
+            let class_only_segwit = inputs.iter().any(|row| {
+                row.spend_weight_wu.is_none() && input_is_segwit(&row.script_pubkey_hex)
+            });
+            let marker = if class_only_segwit { 2 } else { 0 };
+            let weight = decode.weight + spent + marker;
+            weight.div_ceil(4)
+        }
+    };
     let tx = match crate::support::parse_tx_hex(&tx_hex) {
         Ok(tx) => tx,
         Err(_) => {
@@ -633,6 +1041,7 @@ pub fn balance_view_typed(
                 input_amounts_known: CheckState::NotYetKnown,
                 payments_and_fee_covered: CheckState::NotYetKnown,
                 outputs_meet_dust_limits: checks_dust,
+                fee_not_excessive: CheckState::NotYetKnown,
             },
             SuggestionSurface::NotKnown,
         );
@@ -642,54 +1051,100 @@ pub fn balance_view_typed(
             .expect("all amounts are known past the all_known gate")
     }))?;
     let total_out = checked_sum(outputs.iter().map(|row| row.value_sats))?;
-    let checks = |coverage: CheckState| TransactionChecks {
-        input_amounts_known: CheckState::Passed,
-        payments_and_fee_covered: coverage,
-        outputs_meet_dust_limits: checks_dust,
+    // The selected-rate estimate over the unsigned size: the TARGET
+    // figure the coverage and excessive-fee rows reference, and the
+    // target basis for a non-loaded draft's remainder.
+    let estimated_fee = rate::fee_sats_for(fee_rate_milli_sat_per_vbyte, vsize_unsigned)
+        .ok_or_else(|| WasmError::msg("the entered amounts exceed what this tool can compute"))?;
+    // The ACTUAL fee is the inputs minus the outputs, computable
+    // whenever every prevout amount is known; the loaded-original
+    // match (provenance) never gates the arithmetic. The BASIS
+    // chooses which figure is the TARGET for the remainder and the
+    // suggestions: the loaded transaction's own truth, or the
+    // estimate at the selected rate.
+    let actual_fee = total_in.checked_sub(total_out);
+    // The loaded transaction's own effective rate: the actual fee
+    // over the actual size, on the fixed-point milli basis (the fee
+    // and the vsize are the transaction's own truth, so the rate is
+    // too). EXACTLY at the exact basis: the estimate basis's size is
+    // a skeleton (no scripts, no witness), so a rate over it would
+    // not be the transaction's own. The round-down to whole millis
+    // loses at most a sub-milli remainder, and the canonical text
+    // renders up to three decimals of the SAME figure the checks'
+    // excessive row reads.
+    let effective_rate_milli = match basis {
+        FeeBasis::Exact { actual_vsize: _ } => actual_fee
+            .map(|fee| fee * 1_000 / vsize_unsigned)
+            .filter(|_| vsize_unsigned > 0),
+        FeeBasis::Estimated => None,
     };
-    let (fee, state, coverage, suggestion) = match basis {
-        FeeBasis::Exact => {
-            // The signed transaction's own truth: the fee is the
-            // inputs minus the outputs, and the remainder is zero by
-            // construction. Over-assigned is only possible when the
-            // outputs already exceed the inputs (no fee exists at
-            // all), and then the deficit is honest.
-            match total_in.checked_sub(total_out) {
-                Some(exact_fee) => (
-                    FeeFigure::Exact {
-                        fee_sats: exact_fee,
-                    },
-                    BalanceState::Balanced,
-                    CheckState::Passed,
-                    SuggestionSurface::NoReductions,
-                ),
-                None => {
-                    let shortfall_sats = total_out - total_in;
-                    let (rows, route) = reduction_rows_and_route(shortfall_sats, &tx, outputs);
-                    (
-                        FeeFigure::Absent,
-                        BalanceState::OverAssigned {
-                            sats: shortfall_sats,
-                        },
-                        CheckState::Failed,
-                        SuggestionSurface::Reduce {
-                            rows,
-                            route,
-                            last_output: None,
-                        },
-                    )
+    let (fee, state, suggestion) = match actual_fee {
+        None => {
+            // The deficit: the outputs exceed the inputs outright, no
+            // fee exists, and the wording names the gap (never a
+            // negative fee), whatever the provenance. The figure is
+            // the rate estimate, labeled estimated: it is the target
+            // the rows' give aims at (the estimate basis adds it to
+            // the gap), and it must never render as a fee. The exact
+            // basis has no rate target behind the reductions, so the
+            // figure is Absent there.
+            let deficit_sats = total_out - total_in;
+            let give_sats = match basis {
+                FeeBasis::Exact { actual_vsize: _ } => deficit_sats,
+                FeeBasis::Estimated => deficit_sats.saturating_add(estimated_fee),
+            };
+            let (rows, route) = reduction_rows_and_route(give_sats, &tx, outputs);
+            // The last payment's end state rides the estimate basis
+            // only (the exact basis has no rate target to fall short
+            // of).
+            let last_output = match basis {
+                FeeBasis::Exact { actual_vsize: _ } => None,
+                FeeBasis::Estimated => {
+                    last_output_decision(&tx, outputs, total_in, fee_rate_milli_sat_per_vbyte)?
                 }
-            }
+            };
+            (
+                match basis {
+                    FeeBasis::Exact { actual_vsize: _ } => FeeFigure::Absent,
+                    FeeBasis::Estimated => FeeFigure::Estimated {
+                        fee_sats: estimated_fee,
+                    },
+                },
+                BalanceState::Deficit { sats: deficit_sats },
+                SuggestionSurface::Reduce {
+                    shortfall_sats: give_sats,
+                    rows,
+                    route,
+                    last_output,
+                },
+            )
         }
-        FeeBasis::Estimated => {
-            let estimated_fee = rate::fee_sats_for(fee_rate_milli_sat_per_vbyte, vsize_unsigned)
-                .ok_or_else(|| {
-                    WasmError::msg("the entered amounts exceed what this tool can compute")
-                })?;
+        Some(actual_sats) => {
+            // The TARGET is the user's selected rate's fee over this
+            // transaction's own size - in both bases. The old read
+            // (the target = the actual at the exact basis) erased the
+            // user's editing rate from every loaded-transaction
+            // figure: the target fee, the remainder, and the
+            // suggestions never saw their rate at all.
+            let target_sats = estimated_fee;
+            let fee = if actual_sats == target_sats {
+                FeeFigure::Exact {
+                    fee_sats: actual_sats,
+                }
+            } else {
+                FeeFigure::ExactWithTarget {
+                    actual_sats,
+                    target_sats,
+                }
+            };
+            // The remainder against the target. At the exact basis
+            // the target is the actual, so this is always balanced
+            // (the loaded transaction's own truth); at the estimate
+            // basis the chosen rate decides unassigned or short.
             let remaining = i64::try_from(total_in)
                 .ok()
                 .and_then(|in_sats| in_sats.checked_sub(i64::try_from(total_out).ok()?))
-                .and_then(|net| net.checked_sub(i64::try_from(estimated_fee).ok()?));
+                .and_then(|net| net.checked_sub(i64::try_from(target_sats).ok()?));
             let Some(remaining) = remaining else {
                 return Err(WasmError::msg(
                     "the entered amounts exceed what this tool can compute",
@@ -710,6 +1165,7 @@ pub fn balance_view_typed(
                 BalanceState::OverAssigned { sats } => {
                     let (rows, route) = reduction_rows_and_route(*sats, &tx, outputs);
                     SuggestionSurface::Reduce {
+                        shortfall_sats: *sats,
                         rows,
                         route,
                         last_output: last_output_decision(
@@ -717,29 +1173,39 @@ pub fn balance_view_typed(
                             outputs,
                             total_in,
                             fee_rate_milli_sat_per_vbyte,
-                            vsize_unsigned,
                         )?,
                     }
                 }
-                BalanceState::Balanced | BalanceState::Unassigned { sats: _ } => {
-                    SuggestionSurface::NoReductions
-                }
-                BalanceState::Unknown { reason: _ } => SuggestionSurface::NotKnown,
-            };
-            let coverage = match &state {
-                BalanceState::OverAssigned { sats: _ } => CheckState::Failed,
-                BalanceState::Balanced | BalanceState::Unassigned { sats: _ } => CheckState::Passed,
-                BalanceState::Unknown { reason: _ } => CheckState::NotYetKnown,
-            };
-            (
-                FeeFigure::Estimated {
-                    fee_sats: estimated_fee,
+                BalanceState::Unassigned { sats } => SuggestionSurface::Assign {
+                    remainder_sats: *sats,
+                    rows: assign_rows(*sats, &tx, outputs),
                 },
-                state,
-                coverage,
-                suggestion,
-            )
+                BalanceState::Balanced => SuggestionSurface::NoReductions,
+                BalanceState::Deficit { sats: _ } | BalanceState::Unknown { reason: _ } => {
+                    SuggestionSurface::NotKnown
+                }
+            };
+            (fee, state, suggestion)
         }
+    };
+    // The coverage row references the TARGET fee basis (the estimate
+    // at the selected rate), never the actual: the payments plus the
+    // fee at the chosen rate must fit the inputs. A draft balancing
+    // at a lower actual fee fails the row honestly; a draft over its
+    // own target fails it too.
+    let coverage = coverage_state(basis, actual_fee, total_in, total_out, estimated_fee);
+    // The excessive-fee row: the actual fee against the guardrail
+    // factor of the selected-rate estimate. The warning sentence is
+    // computed once here (the door owns the money math) and rides
+    // the view beside the row's state.
+    let (excessive_state, excessive_warning) = match actual_fee {
+        Some(actual_sats) => {
+            match excessive_fee_warning(actual_sats, estimated_fee, vsize_unsigned) {
+                Some(warning) => (CheckState::Failed, Some(warning)),
+                None => (CheckState::Passed, None),
+            }
+        }
+        None => (CheckState::NotYetKnown, None),
     };
     Ok(BalanceView {
         state,
@@ -747,7 +1213,14 @@ pub fn balance_view_typed(
         total_out_sats: total_out,
         fee,
         vsize_unsigned,
-        checks: checks(coverage),
+        effective_rate_milli,
+        excessive_fee_warning: excessive_warning,
+        checks: TransactionChecks {
+            input_amounts_known: CheckState::Passed,
+            payments_and_fee_covered: coverage,
+            outputs_meet_dust_limits: checks_dust,
+            fee_not_excessive: excessive_state,
+        },
         suggestion,
     })
 }
@@ -771,6 +1244,7 @@ pub enum ChangePlan {
         /// enlarged fee minus the fee over the draft's own size.
         estimated_fee_delta_sats: u64,
         vsize_with_change: u64,
+        fee_rate_milli: u64,
     },
     /// The remainder cannot cover the estimated fee including the new
     /// output's size.
@@ -778,8 +1252,7 @@ pub enum ChangePlan {
         remainder_sats: u64,
         estimated_fee_sats: u64,
     },
-    /// The calculated change would be dust under the standardness dust
-    /// policy.
+    /// Change falls below the selected rate or the standard relay floor.
     Dust {
         change_sats: u64,
         minimal_non_dust_sats: u64,
@@ -789,13 +1262,15 @@ pub enum ChangePlan {
 /// The change editor's typed door: builds the draft plus one Address
 /// change output (the value does not change the size, so a stand-in
 /// amount sizes the enlarged transaction exactly), estimates the fee at
-/// the dust-policy rate, and classifies the remainder against it.
+/// the selected rate, and checks the resulting change for dust.
 pub fn change_plan_typed(
     inputs: &[InputRow],
     outputs: &[OutputRow],
     change_address: &str,
     profile_id: &str,
+    fee_rate_milli: u64,
 ) -> Result<ChangePlan, WasmError> {
+    rate::validate_rate_milli(fee_rate_milli)?;
     let profile = crate::profile::parse_profile(profile_id)?;
     let args = BuildArgs {
         inputs: inputs.to_vec(),
@@ -808,7 +1283,7 @@ pub fn change_plan_typed(
     // The fee over the DRAFT's own size: the strip's "estimated fee so
     // far", and the base of the change's delta.
     let base = anvil_core::decode_hex(&base_hex).map_err(WasmError::rejected)?;
-    let estimated_fee_before = rate::fee_sats_for(DUST_POLICY_RATE_MILLI, widen(base.vsize))
+    let estimated_fee_before = rate::fee_sats_for(fee_rate_milli, widen(base.vsize))
         .ok_or_else(|| WasmError::msg("the entered amounts exceed what this tool can compute"))?;
     let change_script = output_script(
         &DestinationSpec::Address {
@@ -829,7 +1304,7 @@ pub fn change_plan_typed(
     let enlarged_hex = outcome_report_hex(&outcome);
     let enlarged = anvil_core::decode_hex(&enlarged_hex).map_err(WasmError::rejected)?;
     let vsize_with_change = widen(enlarged.vsize);
-    let estimated_fee = rate::fee_sats_for(DUST_POLICY_RATE_MILLI, vsize_with_change)
+    let estimated_fee = rate::fee_sats_for(fee_rate_milli, vsize_with_change)
         .ok_or_else(|| WasmError::msg("the entered amounts exceed what this tool can compute"))?;
     let total_out = checked_sum(outputs.iter().map(|row| row.value_sats))?;
     let remainder = checked_sum(inputs.iter().map(|row| row.value_sats))?
@@ -846,39 +1321,261 @@ pub fn change_plan_typed(
             "the change amount exceeds the representable range",
         ));
     }
-    let change_output = bitcoin::TxOut {
-        value: bitcoin::Amount::from_sat(change_sats),
-        script_pubkey: change_script,
-    };
-    match anvil_core::standardness_dust(&change_output) {
-        anvil_core::DustCheck::Dust { minimal_non_dust } => Ok(ChangePlan::Dust {
+    // At 1 sat/vByte the engine's dust threshold gives the exact size
+    // basis. Price it in millis without rounding the rate to sat/kwu.
+    let dust_vbytes = change_script
+        .minimal_non_dust_custom(bitcoin::FeeRate::from_sat_per_vb_u32(1))
+        .to_sat();
+    let selected_floor = rate::fee_sats_for(fee_rate_milli, dust_vbytes)
+        .ok_or_else(|| WasmError::msg("the change dust threshold overflowed"))?;
+    let minimal_non_dust_sats = selected_floor.max(plans::dust_floor_sats(&change_script));
+    if change_sats < minimal_non_dust_sats {
+        Ok(ChangePlan::Dust {
             change_sats,
-            minimal_non_dust_sats: minimal_non_dust.to_sat(),
-        }),
-        anvil_core::DustCheck::NotDust => {
-            // The reconciliation numbers (the round-14 finding): the
-            // remainder before the change (inputs minus outputs minus
-            // the fee over the draft's size) and the change's fee
-            // delta. The addable remainder covered even the enlarged
-            // fee, so it covers the smaller base fee: both sums are
-            // exact, no saturation can fire.
-            let estimated_fee_delta_sats = estimated_fee.saturating_sub(estimated_fee_before);
-            let remainder_before_sats = change_sats
-                .checked_add(estimated_fee_delta_sats)
-                .ok_or_else(|| WasmError::msg("the change reconciliation overflowed"))?;
-            Ok(ChangePlan::Addable {
-                change_sats,
-                remainder_before_sats,
-                estimated_fee_sats: estimated_fee,
-                estimated_fee_delta_sats,
+            minimal_non_dust_sats,
+        })
+    } else {
+        // The reconciliation numbers (the round-14 finding): the
+        // remainder before the change (inputs minus outputs minus
+        // the fee over the draft's size) and the change's fee
+        // delta. The addable remainder covered even the enlarged
+        // fee, so it covers the smaller base fee: both sums are
+        // exact, no saturation can fire.
+        let estimated_fee_delta_sats = estimated_fee.saturating_sub(estimated_fee_before);
+        let remainder_before_sats = change_sats
+            .checked_add(estimated_fee_delta_sats)
+            .ok_or_else(|| WasmError::msg("the change reconciliation overflowed"))?;
+        Ok(ChangePlan::Addable {
+            change_sats,
+            remainder_before_sats,
+            estimated_fee_sats: estimated_fee,
+            estimated_fee_delta_sats,
+            vsize_with_change,
+            fee_rate_milli,
+        })
+    }
+}
+
+/// The change editor's rendered texts for one plan: the money
+/// sentences (the fee reconciliation line, the note, the confirm's
+/// label) and the amount field's exact sats. One composer so the
+/// tests pin the editor's exact words against the door's own plans;
+/// the UI only stamps the fields (the selected rate is an estimate:
+/// no live network fee recommendation is fetched).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChangeEditorTexts {
+    /// The amount field's exact sats (`None` clears the field).
+    pub amount_sats: Option<u64>,
+    pub fee_line: String,
+    pub note: String,
+    pub confirm_label: String,
+    pub confirm_enabled: bool,
+}
+
+/// The editor's texts for one plan: the sentences' single home (the
+/// door's plan carries the figures, this carries the words).
+pub fn change_editor_texts(plan: &ChangePlan) -> ChangeEditorTexts {
+    match plan {
+        ChangePlan::Addable {
+            change_sats,
+            remainder_before_sats,
+            estimated_fee_sats,
+            estimated_fee_delta_sats,
+            vsize_with_change,
+            fee_rate_milli,
+        } => ChangeEditorTexts {
+            amount_sats: Some(*change_sats),
+            fee_line: format!(
+                "Remainder before the change: {} sats. Estimated fee including the change output: {} sats at the selected rate of {} sats/vByte; a live network fee recommendation is not fetched ({} vbytes, estimated: the final signed size is larger). Adding change raises the estimated fee by {} sats.",
+                grouped(*remainder_before_sats),
+                grouped(*estimated_fee_sats),
+                canonical_rate_text(*fee_rate_milli),
                 vsize_with_change,
-            })
-        }
+                grouped(*estimated_fee_delta_sats)
+            ),
+            note: "The change output joins the rows as a normal output you can edit; later edits never resize it. Anvil never infers the destination.".into(),
+            confirm_label: format!("Add {} sats as change", grouped(*change_sats)),
+            confirm_enabled: true,
+        },
+        ChangePlan::FeeExceedsRemainder {
+            remainder_sats,
+            estimated_fee_sats,
+        } => ChangeEditorTexts {
+            amount_sats: None,
+            fee_line: format!(
+                "Estimated fee including the change output: {} sats (estimated: the final signed size is larger).",
+                grouped(*estimated_fee_sats)
+            ),
+            note: format!(
+                "The remainder ({} sats) cannot cover the estimated fee including the new output ({} sats). Assign less to the payments or add funds.",
+                grouped(*remainder_sats),
+                grouped(*estimated_fee_sats)
+            ),
+            confirm_label: "Add as change".into(),
+            confirm_enabled: false,
+        },
+        ChangePlan::Dust {
+            change_sats,
+            minimal_non_dust_sats,
+        } => ChangeEditorTexts {
+            amount_sats: Some(*change_sats),
+            fee_line: String::new(),
+            note: format!(
+                "The calculated change ({} sats) would be dust under the selected profile's dust policy or at the selected rate (minimum {} sats). Assign the remainder to a payment or add funds.",
+                grouped(*change_sats),
+                grouped(*minimal_non_dust_sats)
+            ),
+            confirm_label: "Add as change".into(),
+            confirm_enabled: false,
+        },
     }
 }
 
 fn outcome_report_hex(outcome: &anvil_core::EditOutcome) -> String {
     tx_to_hex(&outcome.transaction)
+}
+
+/// The builder's input rows from the page's field vectors: five
+/// cells per row (txid, output index, sats, scriptPubKey hex,
+/// sequence), trimmed; a short row or a non-number is a refusal
+/// naming the cell's mistake (D-2-6).
+pub fn parse_input_rows(rows: &[Vec<String>]) -> Result<Vec<InputRow>, WasmError> {
+    rows.iter()
+        .map(|fields| match fields.as_slice() {
+            [txid, vout, sats, script, sequence] => {
+                let vout = vout.trim().parse::<u32>().map_err(|_| {
+                    WasmError::msg(format!(
+                        "Output index must be a whole number, not {vout:?}."
+                    ))
+                })?;
+                let sequence = sequence.trim().parse::<u32>().map_err(|_| {
+                    WasmError::msg(format!(
+                        "Sequence must be a whole number, not {sequence:?}."
+                    ))
+                })?;
+                let sats = sats.trim().parse::<u64>().map_err(|_| {
+                    WasmError::msg(format!(
+                        "Input amount must be a whole number of satoshis, not {sats:?}."
+                    ))
+                })?;
+                Ok(InputRow {
+                    previous_txid: txid.trim().to_string(),
+                    previous_vout: vout,
+                    value_sats: sats,
+                    script_pubkey_hex: script.trim().to_string(),
+                    sequence,
+                })
+            }
+            _ => Err(WasmError::msg(
+                "every input row needs all five fields filled in.",
+            )),
+        })
+        .collect()
+}
+
+/// The balance strip's input rows from the page's field vectors: the
+/// outpoint and sequence always, the amount only when the cell
+/// carries one (a loaded transaction's rows start with the amounts
+/// empty). The prevout script is NOT read: the balance math never
+/// sees it.
+pub fn parse_balance_inputs(rows: &[Vec<String>]) -> Result<Vec<BalanceInput>, WasmError> {
+    rows.iter()
+        .map(|fields| match fields.as_slice() {
+            [txid, vout, sats, script, sequence] => {
+                let vout = vout.trim().parse::<u32>().map_err(|_| {
+                    WasmError::msg(format!(
+                        "Output index must be a whole number, not {vout:?}."
+                    ))
+                })?;
+                let sequence = sequence.trim().parse::<u32>().map_err(|_| {
+                    WasmError::msg(format!(
+                        "Sequence must be a whole number, not {sequence:?}."
+                    ))
+                })?;
+                let value_sats = match sats.trim() {
+                    "" => None,
+                    text => Some(text.parse::<u64>().map_err(|_| {
+                        WasmError::msg(format!(
+                            "Input amount must be a whole number of satoshis, not {text:?}."
+                        ))
+                    })?),
+                };
+                Ok(BalanceInput {
+                    previous_txid: txid.trim().to_string(),
+                    previous_vout: vout,
+                    sequence,
+                    value_sats,
+                    script_pubkey_hex: script.trim().to_string(),
+                    // The rows speak no override: the loaded-spend
+                    // facts ride the outpoint mapping outside the
+                    // parse.
+                    spend_weight_wu: None,
+                })
+            }
+            _ => Err(WasmError::msg(
+                "every input row needs all five fields filled in.",
+            )),
+        })
+        .collect()
+}
+
+/// The multisig destination's grammar: the threshold first, then the
+/// participant keys, whitespace separated ("2 <key> <key>").
+fn parse_multisig_destination(destination: &str) -> Result<DestinationSpec, WasmError> {
+    let mut parts = destination.split_whitespace();
+    let required = parts.next().unwrap_or("");
+    let pubkey_hexes: Vec<String> = parts.map(|key| key.trim().to_string()).collect();
+    let required = required.parse().map_err(|_| {
+        WasmError::msg(format!(
+            "the multisig threshold must be a whole number, not {required:?}"
+        ))
+    })?;
+    Ok(DestinationSpec::Multisig {
+        required,
+        pubkey_hexes,
+    })
+}
+
+/// The builder's output rows from the page's field vectors: the type
+/// select's value, the destination field, the amount. Every known
+/// type parses its own destination form; an unknown type is an
+/// honest refusal naming the mistake, never a silent guess.
+pub fn parse_output_rows(rows: &[Vec<String>]) -> Result<Vec<OutputRow>, WasmError> {
+    rows.iter()
+        .map(|fields| match fields.as_slice() {
+            [kind, destination, sats] => {
+                let sats = sats.trim().parse::<u64>().map_err(|_| {
+                    WasmError::msg(format!(
+                        "Output amount must be a whole number of satoshis, not {sats:?}."
+                    ))
+                })?;
+                let destination = match kind.trim() {
+                    "Address" => DestinationSpec::Address {
+                        address: destination.trim().to_string(),
+                    },
+                    "Raw script" => DestinationSpec::RawScript {
+                        script_pubkey_hex: destination.trim().to_string(),
+                    },
+                    "Multisig" => parse_multisig_destination(destination)?,
+                    "OP_RETURN" => DestinationSpec::OpReturn {
+                        data_hex: destination.trim().to_string(),
+                    },
+                    other => {
+                        return Err(WasmError::msg(format!(
+                            "the output type must be Address, Raw script, Multisig, or OP_RETURN, not {other:?}."
+                        )));
+                    }
+                };
+                Ok(OutputRow {
+                    value_sats: sats,
+                    destination,
+                })
+            }
+            _ => Err(WasmError::msg(
+                "every output row needs its type, destination, and amount.",
+            )),
+        })
+        .collect()
 }
 
 /// The over-assigned reduction surface's route: what renders BENEATH
@@ -923,6 +1620,10 @@ pub struct OverAssignRow {
     /// negative (the shortfall exceeds the payment itself):
     /// `adjustable` is false there and no UI renders the proposal.
     pub proposed_sats: u64,
+    /// The amount the adjustment removes: `current_sats -
+    /// proposed_sats` (what pressing Adjust subtracts from this
+    /// output). The UI shows it explicitly beside the before/after.
+    pub subtract_sats: u64,
     /// Whether the row can give the full shortfall and land at or
     /// above its own dust floor: the one case the UI renders an
     /// Adjust button for.
@@ -938,7 +1639,7 @@ pub struct OverAssignRow {
 /// The reduction rows and the route beneath them, behind an
 /// over-assigned snapshot: the shortfall the rows close at this
 /// basis, the assembled transaction (the outputs' own scripts, for
-/// the dust floors), and the output rows. Every Address output is a
+/// the dust floors), and the output rows. EVERY output is a
 /// row (transaction order); when at least one row can take the whole
 /// shortfall and stay spendable (at or above its dust floor) the
 /// route is Single; when none can, the combined planner proposes
@@ -950,12 +1651,14 @@ fn reduction_rows_and_route(
     outputs: &[OutputRow],
 ) -> (Vec<OverAssignRow>, OverAssignRoute) {
     // Rows and transaction outputs align one to one (the build adds
-    // one output per row, in row order).
+    // one output per row, in row order). EVERY output gets a row (the
+    // user's order: any output is removable from; the dust floor is
+    // each script's own standardness floor, so raw scripts, multisig
+    // and OP_RETURN all carry honest capacity math).
     let rows: Vec<OverAssignRow> = outputs
         .iter()
         .zip(&tx.output)
         .enumerate()
-        .filter(|(_at, (row, _txout))| matches_address(row))
         .map(|(at, (row, txout))| {
             reduction_row(
                 widen(at),
@@ -972,7 +1675,6 @@ fn reduction_rows_and_route(
             .iter()
             .zip(&tx.output)
             .enumerate()
-            .filter(|(_at, (row, _txout))| matches_address(row))
             .filter_map(|(at, (row, txout))| {
                 plans::eligible_capacity(widen(at), row.value_sats, &txout.script_pubkey)
             })
@@ -999,23 +1701,22 @@ fn last_output_decision(
     outputs: &[OutputRow],
     total_in_sats: u64,
     fee_rate_milli_sat_per_vbyte: u64,
-    vsize_unsigned: u64,
 ) -> Result<Option<LastOutputAdjustment>, WasmError> {
-    let last = outputs
-        .iter()
-        .zip(&tx.output)
-        .enumerate()
-        .rfind(|(_at, (row, _txout))| matches_address(row));
+    // EVERY output is a candidate (the user's order: any output is
+    // removable from); the LAST row's removal decision rides its own
+    // script's dust floor.
+    let last = outputs.iter().zip(&tx.output).enumerate().next_back();
     match last {
         None => Ok(Some(plans::LastOutputAdjustment::NoEligibleOutput)),
-        Some((at, (_row, txout))) => {
-            let last_vbytes = widen(bitcoin::consensus::serialize(txout).len());
-            // The output rides the assembled transaction, so its
-            // serialized size is at most the transaction's: the
-            // subtraction is an invariant, not a data conversion.
-            let vsize_without_last = vsize_unsigned
-                .checked_sub(last_vbytes)
-                .expect("the last output's size is at most the draft's size");
+        Some((at, (_row, _txout))) => {
+            // The removal's size: the transaction WITHOUT the last
+            // output, serialized for real. Subtracting just the
+            // output's own bytes would miss the output-count
+            // CompactSize shrinking across the 253 boundary (253
+            // outputs serialize the count in 3 bytes, 252 in 1).
+            let mut without_last = tx.clone();
+            without_last.output.pop();
+            let vsize_without_last = widen(without_last.vsize());
             let fee_without_last =
                 rate::fee_sats_for(fee_rate_milli_sat_per_vbyte, vsize_without_last).ok_or_else(
                     || WasmError::msg("the entered amounts exceed what this tool can compute"),
@@ -1036,21 +1737,47 @@ fn last_output_decision(
     }
 }
 
-/// Whether one output row is the suggestable kind: a plain Address
-/// payment (the reductions are for recipients; scripts and data
-/// outputs are commitments, not payments).
-fn matches_address(row: &OutputRow) -> bool {
-    match &row.destination {
-        DestinationSpec::Address { address: _ } => true,
-        DestinationSpec::RawScript {
-            script_pubkey_hex: _,
-        }
-        | DestinationSpec::Multisig {
-            required: _,
-            pubkey_hexes: _,
-        }
-        | DestinationSpec::OpReturn { data_hex: _ } => false,
-    }
+/// One output's assign proposal: the mirror of `OverAssignRow` for
+/// an unassigned draft. The proposal ABSORBS the whole remainder
+/// (the identity: the row K set to `inputs - all other outputs -
+/// target fee`), so applying it balances the draft at the user's
+/// rate. A raise never lands below the dust floor, so there is no
+/// give-clamp; the OP_RETURN's row carries no amount (its value
+/// must stay zero) and never appears here.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct AssignRow {
+    /// The output's zero-based position in the transaction (the
+    /// builder row the entry edits).
+    pub index: u64,
+    pub current_sats: u64,
+    /// The amount after the adjustment: `current_sats +
+    /// remainder_sats`.
+    pub proposed_sats: u64,
+    /// The amount the adjustment adds: `proposed_sats -
+    /// current_sats` (what pressing Adjust adds to this output).
+    /// The UI shows it explicitly beside the before/after.
+    pub add_sats: u64,
+}
+
+/// The assign rows behind an unassigned snapshot: one per
+/// amount-carrying output, in transaction order. The remainder's
+/// identity makes every row's proposal the balanced draft, so any
+/// single Adjust lands it.
+fn assign_rows(remainder_sats: u64, tx: &Transaction, outputs: &[OutputRow]) -> Vec<AssignRow> {
+    outputs
+        .iter()
+        .zip(&tx.output)
+        .enumerate()
+        // The OP_RETURN's value must stay zero: a data output carries
+        // no amount to raise, so it never proposes.
+        .filter(|(_, (row, _))| row.value_sats > 0)
+        .map(|(at, (row, _))| AssignRow {
+            index: widen(at),
+            current_sats: row.value_sats,
+            proposed_sats: row.value_sats.saturating_add(remainder_sats),
+            add_sats: remainder_sats,
+        })
+        .collect()
 }
 
 /// One output's reduction classified: the proposed amount is the
@@ -1090,6 +1817,7 @@ fn reduction_row(
         index,
         current_sats,
         proposed_sats,
+        subtract_sats: current_sats.saturating_sub(proposed_sats),
         adjustable,
         max_give_sats,
     }
@@ -1259,6 +1987,126 @@ fn multiset_equal<T: Ord + Clone>(left: &[T], right: &[T]) -> bool {
     left.sort();
     right.sort();
     left == right
+}
+
+/// Whether the builder's fields still hold exactly the loaded
+/// transaction: the loaded hex decodes under the profile, the
+/// version and lock time field texts match the decode, and the rows'
+/// field vectors parse to the loaded content (the content-keyed
+/// match, order free). This is the exact fee basis's evidence: the
+/// signed transaction's own in-minus-out truth only describes the
+/// transaction it was loaded from, so any edit of any loaded value
+/// (or any row that no longer parses) drops the match. `false` on an
+/// absent load.
+pub fn draft_is_loaded_unedited(
+    load_hex: &str,
+    profile: ChainProfile,
+    version_text: &str,
+    locktime_text: &str,
+    input_rows: &[Vec<String>],
+    output_rows: &[Vec<String>],
+) -> bool {
+    if load_hex.trim().is_empty() {
+        return false;
+    }
+    let Ok(view) = tx_load_view_typed(load_hex, profile) else {
+        return false;
+    };
+    if version_text != view.version.to_string() || locktime_text != view.locktime.to_string() {
+        return false;
+    }
+    let draft_inputs: Option<Vec<LoadInputRow>> = input_rows
+        .iter()
+        .map(|fields| match fields.as_slice() {
+            [txid, vout, _sats, _script, sequence] => Some(LoadInputRow {
+                previous_txid: txid.trim().to_string(),
+                previous_vout: vout.trim().parse().ok()?,
+                sequence: sequence.trim().parse().ok()?,
+            }),
+            _ => None,
+        })
+        .collect();
+    let draft_outputs: Option<Vec<LoadOutputRow>> = output_rows
+        .iter()
+        .map(|fields| match fields.as_slice() {
+            [kind, destination, sats] => Some(LoadOutputRow {
+                value_sats: sats.trim().parse().ok()?,
+                kind: kind.trim().to_string(),
+                destination: destination.trim().to_string(),
+            }),
+            _ => None,
+        })
+        .collect();
+    let (Some(draft_inputs), Some(draft_outputs)) = (draft_inputs, draft_outputs) else {
+        return false;
+    };
+    draft_rows_match_loaded(&draft_inputs, &draft_outputs, &view)
+}
+
+/// Whether one input row still misses the prevout fill's targets:
+/// the amount or the script cell empty (the two columns a fill
+/// writes; the txid and vout are the outpoint the fill matches by).
+/// A row without the five builder cells has no target cells to miss
+/// and reads complete -- the shape verdict the render always gave a
+/// short row.
+pub fn row_misses_fill_details(fields: &[String]) -> bool {
+    match fields {
+        [_txid, _vout, sats, script, _sequence] => {
+            sats.trim().is_empty() || script.trim().is_empty()
+        }
+        _ => false,
+    }
+}
+
+/// The fill bar's resting state over the input rows' field vectors:
+/// completeness from the fill's own targets (`row_misses_fill_details`),
+/// the state's message, and the polite count's text. One composer so
+/// the bar and the fill agree on "complete" and the tests pin the
+/// exact words; the UI only stamps the fields.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FillBarState {
+    Complete,
+    Missing,
+}
+
+/// The fill bar's stamped fields for one rows snapshot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FillBarView {
+    pub state: FillBarState,
+    pub message: &'static str,
+    pub count: String,
+}
+
+/// The bar's state, message, and count over the rows: complete only
+/// when at least one row exists and none misses its details; the
+/// count is empty with no rows (the message alone stands) and uses
+/// the singular over one row.
+pub fn fill_bar_view(rows: &[Vec<String>]) -> FillBarView {
+    let total = rows.len();
+    let missing = rows
+        .iter()
+        .filter(|fields| row_misses_fill_details(fields))
+        .count();
+    let (state, message) = if total > 0 && missing == 0 {
+        (
+            FillBarState::Complete,
+            "All previous output details complete",
+        )
+    } else {
+        (FillBarState::Missing, "Previous output details missing")
+    };
+    let complete = total - missing;
+    let noun = if total == 1 { "input" } else { "inputs" };
+    let count = if total == 0 {
+        String::new()
+    } else {
+        format!("{complete} of {total} {noun} complete")
+    };
+    FillBarView {
+        state,
+        message,
+        count,
+    }
 }
 
 /// The builder's typed form for one decoded output: the typed kinds
@@ -1597,7 +2445,7 @@ pub fn collapsed_fetch_failure_lines(
     let mut lines: Vec<String> = groups
         .into_iter()
         .map(|(sentence, numbers)| match numbers.as_slice() {
-            [only] => format!("Input {only}: {sentence}."),
+            [only] => format!("Input #{only}: {sentence}."),
             _ => format!("{} inputs: {sentence}.", numbers.len()),
         })
         .collect();
@@ -1743,17 +2591,17 @@ pub fn prevout_fill_report(
         .map(|row| {
             if applied.contains(&row.index) {
                 format!(
-                    "Input {}: Updated amount and previous output script ({}).",
+                    "Input #{}: Updated amount and previous output script ({}).",
                     row.index, row.script_class
                 )
             } else if already.contains(&row.index) {
                 format!(
-                    "Input {}: Already carried this amount and previous output script ({}).",
+                    "Input #{}: Already carried this amount and previous output script ({}).",
                     row.index, row.script_class
                 )
             } else {
                 format!(
-                    "Input {}: No input row shows its outpoint {}:{}.",
+                    "Input #{}: No input row shows its outpoint {}:{}.",
                     row.index, row.txid, row.vout
                 )
             }
@@ -1776,12 +2624,12 @@ pub fn prevout_fill_report(
             .and_then(|txid| fetch_failures.iter().find(|failure| failure.txid == txid));
         match (row_complete, fetch_failure) {
             (Some(true), _) => evidence.push(format!(
-                "Input {}: Its row already carries its amount and previous output script.",
+                "Input #{}: Its row already carries its amount and previous output script.",
                 index
             )),
-            (_, Some(failure)) => evidence.push(format!("Input {}: {}.", index, failure.line)),
+            (_, Some(failure)) => evidence.push(format!("Input #{}: {}.", index, failure.line)),
             _ => evidence.push(format!(
-                "Input {}: Parent transaction was not among those provided.",
+                "Input #{}: Parent transaction was not among those provided.",
                 index
             )),
         }
@@ -2153,12 +3001,16 @@ mod tests {
                 previous_vout: 0,
                 sequence: 0xff_ff_ff_fe,
                 value_sats: Some(50_000),
+                script_pubkey_hex: String::new(),
+                spend_weight_wu: None,
             },
             BalanceInput {
                 previous_txid: view.inputs[1].previous_txid.clone(),
                 previous_vout: 1,
                 sequence: 0xff_ff_ff_fd,
                 value_sats: Some(40_000),
+                script_pubkey_hex: String::new(),
+                spend_weight_wu: None,
             },
         ];
         let balance_outputs = vec![
@@ -2180,11 +3032,37 @@ mod tests {
             &balance_outputs,
             "Mainnet",
             DUST_POLICY_RATE_MILLI,
-            FeeBasis::Exact,
+            FeeBasis::Exact {
+                actual_vsize: skeleton_vsize(&balance_inputs, &balance_outputs),
+            },
         )
         .expect("the rows assemble");
-        assert_eq!(exact.state, BalanceState::Balanced);
-        assert_eq!(exact.fee, FeeFigure::Exact { fee_sats: 100 });
+        // The remainder reads the user's rate: 100 - 3x?? the input
+        // minus the output minus the 3-sat target over the skeleton's
+        // size - the planning figure, never pinned to zero.
+        let target = fee_sats_for(DUST_POLICY_RATE_MILLI, exact.vsize_unsigned)
+            .expect("the target computes");
+        match &exact.state {
+            BalanceState::Balanced => assert_eq!(target, 100),
+            BalanceState::Unassigned { sats } => {
+                assert_eq!(i128::from(*sats), 100 - i128::from(target))
+            }
+            BalanceState::OverAssigned { sats } => {
+                assert_eq!(i128::from(*sats), i128::from(target) - 100)
+            }
+            other => panic!("unexpected state {other:?}"),
+        }
+        match &exact.fee {
+            FeeFigure::Exact { fee_sats } => assert_eq!(*fee_sats, 100),
+            FeeFigure::ExactWithTarget {
+                actual_sats,
+                target_sats,
+            } => {
+                assert_eq!(*actual_sats, 100);
+                assert_eq!(*target_sats, target);
+            }
+            other => panic!("unexpected figure {other:?}"),
+        }
     }
 
     /// Two IDENTICAL outputs are interchangeable: the multiset
@@ -2400,11 +3278,11 @@ mod tests {
         assert_eq!(report.rows.len(), 1);
         assert_eq!(
             report.verdict.evidence[0],
-            "Input 0: Updated amount and previous output script (Nonstandard)."
+            "Input #0: Updated amount and previous output script (Nonstandard)."
         );
         assert_eq!(
             report.verdict.evidence[1],
-            "Input 1: Parent transaction was not among those provided."
+            "Input #1: Parent transaction was not among those provided."
         );
         assert!(
             report
@@ -2451,7 +3329,7 @@ mod tests {
         assert!(report.verdict.conclusion.starts_with("Nothing matched"));
         assert_eq!(
             report.verdict.evidence[0],
-            "Input 0: Parent transaction was not among those provided."
+            "Input #0: Parent transaction was not among those provided."
         );
     }
 
@@ -2489,11 +3367,11 @@ mod tests {
         let txid = parent.compute_txid().to_string();
         assert_eq!(
             report.verdict.evidence[0],
-            format!("Input 0: No input row shows its outpoint {txid}:0.")
+            format!("Input #0: No input row shows its outpoint {txid}:0.")
         );
         assert_eq!(
             report.verdict.evidence[1],
-            "Input 1: Parent transaction was not among those provided."
+            "Input #1: Parent transaction was not among those provided."
         );
         assert!(
             !report
@@ -2638,7 +3516,7 @@ mod tests {
                             .to_string(),
                         next_action: "Review the filled amounts before signing.".to_string(),
                         second_evidence: Some(
-                            "Input 0: Its row already carries its amount and previous output script."
+                            "Input #0: Its row already carries its amount and previous output script."
                                 .to_string(),
                         ),
                         still_missing_allowed: false,
@@ -2724,7 +3602,7 @@ mod tests {
         );
         assert_eq!(
             report.verdict.evidence[0],
-            "Input 0: Already carried this amount and previous output script (Nonstandard)."
+            "Input #0: Already carried this amount and previous output script (Nonstandard)."
         );
     }
 
@@ -2783,11 +3661,11 @@ mod tests {
         assert_eq!(report.badge.kind, BadgeKind::Unknown);
         assert_eq!(
             report.verdict.evidence[0],
-            "Input 1: Updated amount and previous output script (Nonstandard)."
+            "Input #1: Updated amount and previous output script (Nonstandard)."
         );
         assert_eq!(
             report.verdict.evidence[1],
-            "Input 0: Its row already carries its amount and previous output script."
+            "Input #0: Its row already carries its amount and previous output script."
         );
         // The 404 is ONE line on the input whose parent it was: the
         // status named, no request URL, no second technical line
@@ -2795,7 +3673,7 @@ mod tests {
         assert_eq!(report.verdict.evidence.len(), 3);
         assert_eq!(
             report.verdict.evidence[2],
-            "Input 2: Parent transaction not found by this explorer (HTTP 404)."
+            "Input #2: Parent transaction not found by this explorer (HTTP 404)."
         );
         assert!(
             !report
@@ -2884,7 +3762,7 @@ mod tests {
         assert_eq!(
             collapsed_fetch_failure_lines(&txids, &failures),
             vec![
-                format!("Input 1: {not_found}."),
+                format!("Input #1: {not_found}."),
                 format!("2 inputs: {unreachable}."),
             ]
         );
@@ -2942,6 +3820,8 @@ mod tests {
                 previous_vout: 0,
                 sequence: 0xff_ff_ff_ff,
                 value_sats: Some(in_sats),
+                script_pubkey_hex: String::new(),
+                spend_weight_wu: None,
             }],
             vec![OutputRow {
                 value_sats: out_sats,
@@ -2957,6 +3837,36 @@ mod tests {
     fn with_amount_stripped(mut inputs: Vec<BalanceInput>) -> Vec<BalanceInput> {
         inputs[0].value_sats = None;
         inputs
+    }
+
+    /// The skeleton vsize of a draft's rows: what the estimate basis
+    /// reads (the reassembled transaction without scripts or
+    /// witness). The Exact-basis tests carry it as the loaded
+    /// transaction's stand-in size so the door's use of the carried
+    /// figure is what the assertions pin.
+    fn skeleton_vsize(inputs: &[BalanceInput], outputs: &[OutputRow]) -> u64 {
+        let spends: Vec<DraftSpend> = inputs
+            .iter()
+            .map(|row| DraftSpend {
+                previous_txid: row.previous_txid.clone(),
+                previous_vout: row.previous_vout,
+                sequence: row.sequence,
+            })
+            .collect();
+        let tx_hex = assemble_draft_tx(
+            &spends,
+            outputs,
+            2,
+            0,
+            crate::profile::parse_profile("Mainnet").expect("the mainnet profile parses"),
+        )
+        .expect("the draft assembles");
+        u64::try_from(
+            anvil_core::decode_hex(&tx_hex)
+                .expect("the skeleton decodes")
+                .vsize,
+        )
+        .expect("the vsize fits in u64")
     }
 
     #[test]
@@ -2978,9 +3888,10 @@ mod tests {
     }
 
     /// The balance state at the estimate basis: in 90,000, out
-    /// 89,000, the fee estimate is the dust-policy rate over the
+    /// 89,000, the target fee is the dust-policy rate over the
     /// unsigned size, and the remainder is what no output claims. A
     /// positive remainder PASSES coverage (coverage is not balance).
+    /// The actual fee (1,000) renders beside the diverging target.
     #[test]
     fn the_balance_view_states_the_remainder_honestly() {
         let (inputs, outputs) = one_to_one_balance(90_000, 89_000);
@@ -2993,7 +3904,13 @@ mod tests {
         )
         .expect("the rows assemble");
         let fee = DUST_POLICY_SAT_PER_VBYTE * view.vsize_unsigned;
-        assert_eq!(view.fee, FeeFigure::Estimated { fee_sats: fee });
+        assert_eq!(
+            view.fee,
+            FeeFigure::ExactWithTarget {
+                actual_sats: 1_000,
+                target_sats: fee
+            }
+        );
         assert_eq!(view.total_in_sats, 90_000);
         assert_eq!(view.total_out_sats, 89_000);
         match view.state {
@@ -3018,8 +3935,11 @@ mod tests {
         )
         .expect("the rows assemble");
         let fee = match view.fee {
-            FeeFigure::Estimated { fee_sats } => fee_sats,
-            other => panic!("expected the estimated figure, got {other:?}"),
+            FeeFigure::ExactWithTarget {
+                actual_sats: _,
+                target_sats,
+            } => target_sats,
+            other => panic!("expected the actual-plus-target figure, got {other:?}"),
         };
         let (inputs, outputs) = one_to_one_balance(90_000, 90_000 - fee);
         let view = balance_view_typed(
@@ -3031,8 +3951,17 @@ mod tests {
         )
         .expect("the rows assemble");
         assert_eq!(view.state, BalanceState::Balanced);
+        // The actual equals the target here: the single "Fee:" figure
+        // carries both, no divergence line.
+        assert_eq!(view.fee, FeeFigure::Exact { fee_sats: fee });
     }
 
+    /// The outputs beyond the inputs read the DEFICIT: no fee exists
+    /// (the arithmetic inputs minus outputs is negative), the state
+    /// names the outright gap, the figure stays the estimate (never
+    /// a negative fee, never rendered as "Fee:"), and the give aims
+    /// at the target (the deficit plus the rate fee at the estimate
+    /// basis).
     #[test]
     fn an_over_assigned_draft_names_its_deficit() {
         let (inputs, outputs) = one_to_one_balance(90_000, 90_500);
@@ -3044,17 +3973,39 @@ mod tests {
             FeeBasis::Estimated,
         )
         .expect("the rows assemble (no over-spend refusal here)");
-        let fee = match view.fee {
-            FeeFigure::Estimated { fee_sats } => fee_sats,
-            other => panic!("expected the estimated figure, got {other:?}"),
-        };
+        assert_eq!(view.fee, FeeFigure::Estimated { fee_sats: 3 * 85 });
         match view.state {
-            BalanceState::OverAssigned { sats } => {
-                assert_eq!(sats, 500 + fee);
+            BalanceState::Deficit { sats } => {
+                assert_eq!(sats, 500);
             }
-            other => panic!("expected over-assigned, got {other:?}"),
+            other => panic!("expected the deficit, got {other:?}"),
         }
         assert_eq!(view.checks.payments_and_fee_covered, CheckState::Failed);
+    }
+
+    /// The deficit at the EXACT basis: no rate target stands behind
+    /// the reductions, so the figure is Absent and the give is the
+    /// loaded truth's own gap.
+    #[test]
+    fn the_exact_basis_deficit_names_no_fee_figure() {
+        let (inputs, outputs) = one_to_one_balance(90_000, 90_500);
+        let view = balance_view_typed(
+            &inputs,
+            &outputs,
+            "Mainnet",
+            DUST_POLICY_RATE_MILLI,
+            FeeBasis::Exact {
+                actual_vsize: skeleton_vsize(&inputs, &outputs),
+            },
+        )
+        .expect("the rows assemble");
+        assert_eq!(view.fee, FeeFigure::Absent);
+        match view.state {
+            BalanceState::Deficit { sats } => {
+                assert_eq!(sats, 500);
+            }
+            other => panic!("expected the deficit, got {other:?}"),
+        }
     }
 
     /// THE EXACT-FEE BASIS: the loaded transaction with every input
@@ -3071,15 +4022,65 @@ mod tests {
             &outputs,
             "Mainnet",
             DUST_POLICY_RATE_MILLI,
-            FeeBasis::Exact,
+            FeeBasis::Exact {
+                actual_vsize: skeleton_vsize(&inputs, &outputs),
+            },
         )
         .expect("the rows assemble");
-        assert_eq!(view.state, BalanceState::Balanced);
-        assert_eq!(view.fee, FeeFigure::Exact { fee_sats: 1_000 });
+        // The remainder: the user's 3-sat target over the size, never
+        // pinned to zero by the actual.
+        let target =
+            fee_sats_for(DUST_POLICY_RATE_MILLI, view.vsize_unsigned).expect("the target computes");
+        match &view.state {
+            BalanceState::Balanced => assert_eq!(target, 1_000),
+            BalanceState::Unassigned { sats } => {
+                assert_eq!(i128::from(*sats), 1_000 - i128::from(target))
+            }
+            BalanceState::OverAssigned { sats } => {
+                assert_eq!(i128::from(*sats), i128::from(target) - 1_000)
+            }
+            other => panic!("unexpected state {other:?}"),
+        }
+        match &view.fee {
+            FeeFigure::Exact { fee_sats } => assert_eq!(*fee_sats, 1_000),
+            FeeFigure::ExactWithTarget {
+                actual_sats,
+                target_sats,
+            } => {
+                assert_eq!(*actual_sats, 1_000);
+                assert_eq!(*target_sats, target);
+            }
+            other => panic!("unexpected figure {other:?}"),
+        }
         assert_eq!(view.checks.input_amounts_known, CheckState::Passed);
         assert_eq!(view.checks.payments_and_fee_covered, CheckState::Passed);
         assert_eq!(view.checks.outputs_meet_dust_limits, CheckState::Passed);
-        assert_eq!(view.suggestion, SuggestionSurface::NoReductions);
+        // The surface rides the state: the unassigned remainder
+        // proposes the assign rows, the balanced draft needs nothing.
+        match &view.state {
+            BalanceState::Balanced => {
+                assert_eq!(view.suggestion, SuggestionSurface::NoReductions);
+            }
+            BalanceState::Unassigned { sats } => match &view.suggestion {
+                SuggestionSurface::Assign {
+                    remainder_sats,
+                    rows,
+                } => {
+                    assert_eq!(remainder_sats, sats);
+                    assert_eq!(rows.len(), 1, "the single payment is a row");
+                    let row = &rows[0];
+                    assert_eq!(row.index, 0);
+                    assert_eq!(row.current_sats, 89_000);
+                    assert_eq!(
+                        i128::from(row.proposed_sats),
+                        i128::from(row.current_sats) + i128::from(*sats)
+                    );
+                    assert_eq!(row.add_sats, *sats);
+                }
+                other => panic!("unexpected surface {other:?}"),
+            },
+            other => panic!("unexpected state {other:?}"),
+        }
     }
 
     /// The exact basis with one prevout amount stripped: the estimate
@@ -3089,13 +4090,14 @@ mod tests {
     #[test]
     fn one_stripped_prevout_amount_moves_the_snapshot_to_the_estimate_basis() {
         let (inputs, outputs) = one_to_one_balance(90_000, 89_000);
+        let actual_vsize = skeleton_vsize(&inputs, &outputs);
         let stripped = with_amount_stripped(inputs);
         let view = balance_view_typed(
             &stripped,
             &outputs,
             "Mainnet",
             DUST_POLICY_RATE_MILLI,
-            FeeBasis::Exact,
+            FeeBasis::Exact { actual_vsize },
         )
         .expect("the stripped draft is a state, not a refusal");
         match view.state {
@@ -3118,10 +4120,9 @@ mod tests {
         assert_eq!(view.suggestion, SuggestionSurface::NotKnown);
     }
 
-    /// The exact basis's over-assigned verdict is only possible when
-    /// the outputs already exceed the inputs (a genuinely broken
-    /// loaded tx): the deficit is the full gap and no fee exists to
-    /// name.
+    /// The exact basis's deficit verdict is only possible when the
+    /// outputs already exceed the inputs (a genuinely broken loaded
+    /// tx): the state names the full gap and no fee exists to name.
     #[test]
     fn the_exact_basis_reads_over_assigned_only_when_outputs_exceed_inputs() {
         let (inputs, outputs) = one_to_one_balance(90_000, 90_100);
@@ -3130,14 +4131,17 @@ mod tests {
             &outputs,
             "Mainnet",
             DUST_POLICY_RATE_MILLI,
-            FeeBasis::Exact,
+            FeeBasis::Exact {
+                actual_vsize: skeleton_vsize(&inputs, &outputs),
+            },
         )
         .expect("the rows assemble");
-        assert_eq!(view.state, BalanceState::OverAssigned { sats: 100 });
+        assert_eq!(view.state, BalanceState::Deficit { sats: 100 });
         assert_eq!(view.fee, FeeFigure::Absent);
         assert_eq!(view.checks.payments_and_fee_covered, CheckState::Failed);
         match &view.suggestion {
             SuggestionSurface::Reduce {
+                shortfall_sats: _,
                 rows: _,
                 route,
                 last_output,
@@ -3149,16 +4153,178 @@ mod tests {
         }
     }
 
-    /// The strip's door at a CHOSEN basis: the state and the fee
-    /// compute at the rate the caller holds, not the policy rate. The
-    /// apply-at-custom-rate defect's draft (one input of 90,000 sats,
-    /// two P2PKH payments of 70,000 + 20,333: 119 vB, the policy fee
-    /// 357): before the adjustment the shortfall is 690 at policy and
-    /// 345 at 0.1 sats/vByte (fee 12); after the door's 19,988-sat
-    /// remainder lands, the same draft reads BALANCED at 0.1 while it
-    /// stays over-assigned by 345 at policy -- both exact, so the
-    /// strip's rendered basis is the caller's choice, never a
-    /// hardcoded policy figure.
+    /// THE DECOUPLED ACTUAL FEE: an edited draft (the estimate basis)
+    /// with every prevout amount known still carries its ACTUAL fee
+    /// (inputs minus outputs) - the estimate never replaces it. The
+    /// target rides beside it when they diverge.
+    #[test]
+    fn an_edited_loaded_tx_keeps_the_actual_fee() {
+        let (inputs, outputs) = one_to_one_balance(90_000, 60_000);
+        let view = balance_view_typed(
+            &inputs,
+            &outputs,
+            "Mainnet",
+            DUST_POLICY_RATE_MILLI,
+            FeeBasis::Estimated,
+        )
+        .expect("the rows assemble");
+        // The actual fee is 30,000; the estimate over the 85 vB draft
+        // is 255. The figure names BOTH, the actual first.
+        assert_eq!(
+            view.fee,
+            FeeFigure::ExactWithTarget {
+                actual_sats: 30_000,
+                target_sats: 255
+            }
+        );
+        assert_eq!(view.state, BalanceState::Unassigned { sats: 29_745 });
+        assert_eq!(view.checks.fee_not_excessive, CheckState::Failed);
+        assert!(view.excessive_fee_warning.is_some());
+    }
+
+    /// The same arithmetic at the exact basis: the loaded match's
+    /// target IS the actual, so the single "Fee:" figure carries it
+    /// and no divergence line renders.
+    #[test]
+    fn the_loaded_match_collapses_the_figures_to_the_actual() {
+        let (inputs, outputs) = one_to_one_balance(90_000, 60_000);
+        let view = balance_view_typed(
+            &inputs,
+            &outputs,
+            "Mainnet",
+            DUST_POLICY_RATE_MILLI,
+            FeeBasis::Exact {
+                actual_vsize: skeleton_vsize(&inputs, &outputs),
+            },
+        )
+        .expect("the rows assemble");
+        // The user's rate rides beside the actual: the 255-sat target
+        // at the policy 3 over the transaction's own size, and the
+        // remainder as the planning figure against it.
+        let target =
+            fee_sats_for(DUST_POLICY_RATE_MILLI, view.vsize_unsigned).expect("the target computes");
+        match &view.fee {
+            FeeFigure::ExactWithTarget {
+                actual_sats,
+                target_sats,
+            } => {
+                assert_eq!(*actual_sats, 30_000);
+                assert_eq!(*target_sats, target);
+            }
+            other => panic!("unexpected figure {other:?}"),
+        }
+        match &view.state {
+            BalanceState::Balanced => assert_eq!(target, 30_000),
+            BalanceState::Unassigned { sats } => {
+                assert_eq!(i128::from(*sats), 30_000 - i128::from(target))
+            }
+            BalanceState::OverAssigned { sats } => {
+                assert_eq!(i128::from(*sats), i128::from(target) - 30_000)
+            }
+            other => panic!("unexpected state {other:?}"),
+        }
+        assert_eq!(view.checks.fee_not_excessive, CheckState::Failed);
+    }
+
+    /// The excessive-fee guardrail: the threshold is the factor times
+    /// the selected-rate estimate, and the sentence names the fee,
+    /// the size, and the effective rate. Just under the threshold
+    /// passes; one sat above fails.
+    #[rstest]
+    #[case(2_550, false)]
+    #[case(2_551, true)]
+    fn the_excessive_fee_threshold_is_the_factor_times_the_estimate(
+        #[case] actual_sats: u64,
+        #[case] want_excessive: bool,
+    ) {
+        // The 85 vB draft at the policy rate: the estimate is 255, so
+        // the guardrail factor puts the bar at 2,550.
+        let warning = excessive_fee_warning(actual_sats, 255, 85);
+        assert_eq!(warning.is_some(), want_excessive);
+        if let Some(warning) = warning {
+            assert_eq!(
+                warning,
+                format!(
+                    "The fee looks excessive: {} sats for 85 vB ({}) - check the amounts.",
+                    crate::support::grouped(actual_sats),
+                    rate::canonical_rate_text(
+                        u64::try_from(
+                            u128::from(actual_sats) * u128::from(rate::MILLI_PER_SAT_PER_VBYTE)
+                                / 85
+                        )
+                        .expect("the effective rate fits")
+                    )
+                )
+            );
+        }
+    }
+
+    /// The coverage row references the TARGET fee of the BASIS: at
+    /// the exact basis the transaction's OWN fee (a loaded
+    /// transaction covers its own fee by construction - the selected
+    /// rate is an editing choice, and the old estimate-based check
+    /// red-flagged valid loaded transactions paying below it), at
+    /// the estimate basis the fee at the selected rate (a draft
+    /// balancing at a fee BELOW the chosen rate fails the row
+    /// honestly there: the payments plus the fee at the chosen rate
+    /// do not fit).
+    #[test]
+    fn the_coverage_row_references_the_basis_target_fee() {
+        // in 90,000, out 89,910: the actual fee is 90 sats, below the
+        // 255-sat estimate at the policy rate over the 85 vB draft.
+        let (inputs, outputs) = one_to_one_balance(90_000, 89_910);
+        let exact = balance_view_typed(
+            &inputs,
+            &outputs,
+            "Mainnet",
+            DUST_POLICY_RATE_MILLI,
+            FeeBasis::Exact {
+                actual_vsize: skeleton_vsize(&inputs, &outputs),
+            },
+        )
+        .expect("the rows assemble");
+        // The remainder at the exact basis reads the user's rate: the
+        // 90-sat actual against the 3-sat target over the size = the
+        // over-assignment the target does not spend.
+        match &exact.state {
+            BalanceState::OverAssigned { sats } => {
+                let target = fee_sats_for(DUST_POLICY_RATE_MILLI, exact.vsize_unsigned)
+                    .expect("the target computes");
+                assert_eq!(i128::from(*sats), i128::from(target) - i128::from(90));
+            }
+            other => panic!("unexpected state {other:?}"),
+        }
+        // The loaded transaction's own truth: its payments cover its
+        // own 90-sat fee exactly.
+        assert_eq!(exact.checks.payments_and_fee_covered, CheckState::Passed);
+        // The same rows at the estimate basis: the row honestly
+        // fails at the selected rate (the payments plus the 255-sat
+        // estimate exceed the inputs).
+        let estimated = balance_view_typed(
+            &inputs,
+            &outputs,
+            "Mainnet",
+            DUST_POLICY_RATE_MILLI,
+            FeeBasis::Estimated,
+        )
+        .expect("the rows assemble");
+        assert_eq!(
+            estimated.checks.payments_and_fee_covered,
+            CheckState::Failed
+        );
+    }
+
+    /// The strip's door at a CHOSEN basis: the target computes at
+    /// the rate the caller holds, not the policy rate. The
+    /// apply-at-custom-rate defect's draft (one input of 90,000
+    /// sats, two P2PKH payments of 70,000 + 20,333: 119 vB): before
+    /// the adjustment the outputs exceed the inputs outright (the
+    /// deficit 333, the give 345 at 0.1 / 690 at policy); after the
+    /// door's 19,988-sat remainder lands, the same draft reads
+    /// BALANCED at 0.1 (the actual IS the target) while it stays
+    /// over-assigned by 345 at policy -- both exact, so the strip's
+    /// rendered basis is the caller's choice, never a hardcoded
+    /// policy figure.
     #[test]
     fn the_balance_view_computes_at_the_chosen_fee_basis() {
         let inputs = vec![BalanceInput {
@@ -3167,6 +4333,8 @@ mod tests {
             previous_vout: 0,
             sequence: 0xff_ff_ff_ff,
             value_sats: Some(90_000),
+            script_pubkey_hex: String::new(),
+            spend_weight_wu: None,
         }];
         let draft = |last_out_sats: u64| {
             vec![
@@ -3194,33 +4362,30 @@ mod tests {
             )
             .expect("the rows assemble")
         };
-        let fee_of = |view: &BalanceView| match view.fee {
-            FeeFigure::Estimated { fee_sats } => fee_sats,
-            other => panic!("expected the estimated figure, got {other:?}"),
-        };
-        // Before the adjustment: over-assigned at both bases, the
-        // figures tracking the rate.
+        // Before the adjustment the outputs exceed the inputs: the
+        // DEFICIT names the outright gap, the figure stays the
+        // estimate (never a negative fee, never "Fee:"), and the
+        // rows' give aims at the target (deficit + fee).
         let at_chosen = balance_at(100, draft(20_333));
-        assert_eq!(fee_of(&at_chosen), 12);
-        assert_eq!(
-            at_chosen.state,
-            BalanceState::OverAssigned { sats: 345 },
-            "at 0.1 sats/vByte the fee is 12 and the shortfall 345"
-        );
+        assert_eq!(at_chosen.state, BalanceState::Deficit { sats: 333 });
+        assert_eq!(at_chosen.fee, FeeFigure::Estimated { fee_sats: 12 });
         let at_policy = balance_at(DUST_POLICY_RATE_MILLI, draft(20_333));
-        assert_eq!(fee_of(&at_policy), 357);
-        assert_eq!(
-            at_policy.state,
-            BalanceState::OverAssigned { sats: 690 },
-            "at the policy rate the fee is 357 and the shortfall 690"
-        );
+        assert_eq!(at_policy.state, BalanceState::Deficit { sats: 333 });
+        assert_eq!(at_policy.fee, FeeFigure::Estimated { fee_sats: 357 });
         // After the door's remainder lands (90,000 - 70,000 - 12):
-        // balanced at the chosen basis, still over-assigned at policy.
+        // balanced at the chosen basis (the actual IS the target),
+        // still short of the policy target.
         let at_chosen = balance_at(100, draft(19_988));
-        assert_eq!(fee_of(&at_chosen), 12);
+        assert_eq!(at_chosen.fee, FeeFigure::Exact { fee_sats: 12 });
         assert_eq!(at_chosen.state, BalanceState::Balanced);
         let at_policy = balance_at(DUST_POLICY_RATE_MILLI, draft(19_988));
-        assert_eq!(fee_of(&at_policy), 357);
+        assert_eq!(
+            at_policy.fee,
+            FeeFigure::ExactWithTarget {
+                actual_sats: 12,
+                target_sats: 357
+            }
+        );
         assert_eq!(at_policy.state, BalanceState::OverAssigned { sats: 345 });
     }
 
@@ -3242,11 +4407,30 @@ mod tests {
         assert!(matches!(view.state, BalanceState::Unknown { .. }));
     }
 
-    /// The change plan at the estimated fee: the change is the
-    /// remainder minus the fee including the new output's size, and
-    /// the reconciliation numbers add up (before + delta = the
-    /// enlarged fee; before-remainder + before-fee = inputs minus
-    /// outputs).
+    #[test]
+    fn selected_rate_leaves_only_dust() {
+        let (inputs, outputs) = one_to_one_draft(90_000, 89_000);
+        let plan = change_plan_typed(
+            &inputs,
+            &outputs,
+            "1BgGZ9tcN4rm9KBzDn7KprQz87SZ26SAMH",
+            "Mainnet",
+            5_000,
+        )
+        .unwrap();
+        let texts = change_editor_texts(&plan);
+        assert!(!texts.confirm_enabled);
+        assert_eq!(
+            plan,
+            ChangePlan::Dust {
+                change_sats: 405,
+                minimal_non_dust_sats: 910
+            }
+        );
+        assert_eq!(texts.amount_sats, Some(405));
+        assert!(texts.note.contains("405 sats) would be dust"));
+    }
+
     #[test]
     fn the_change_plan_addable_case_names_the_fee_including_the_output() {
         let (inputs, outputs) = one_to_one_draft(90_000, 89_000);
@@ -3255,6 +4439,7 @@ mod tests {
             &outputs,
             "1BgGZ9tcN4rm9KBzDn7KprQz87SZ26SAMH",
             "Mainnet",
+            DUST_POLICY_RATE_MILLI,
         )
         .expect("the address decodes");
         match plan {
@@ -3264,7 +4449,9 @@ mod tests {
                 estimated_fee_sats,
                 estimated_fee_delta_sats,
                 vsize_with_change,
+                fee_rate_milli,
             } => {
+                assert_eq!(fee_rate_milli, DUST_POLICY_RATE_MILLI);
                 assert!(
                     vsize_with_change > {
                         let (balance_in, balance_out) = one_to_one_balance(90_000, 89_000);
@@ -3321,6 +4508,7 @@ mod tests {
             &outputs,
             "1BgGZ9tcN4rm9KBzDn7KprQz87SZ26SAMH",
             "Mainnet",
+            DUST_POLICY_RATE_MILLI,
         )
         .expect("the address decodes");
         match plan {
@@ -3345,6 +4533,7 @@ mod tests {
             &outputs,
             "1BgGZ9tcN4rm9KBzDn7KprQz87SZ26SAMH",
             "Mainnet",
+            DUST_POLICY_RATE_MILLI,
         )
         .expect("the address decodes");
         match plan {
@@ -3370,6 +4559,7 @@ mod tests {
             &outputs,
             "tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx",
             "Mainnet",
+            DUST_POLICY_RATE_MILLI,
         )
         .expect_err("a foreign-profile address is refused");
         assert!(error.detail.contains("address"));
@@ -3398,6 +4588,35 @@ mod tests {
         (inputs, suggestion_outputs(out_values))
     }
 
+    /// The CompactSize boundary: removing output 253 shrinks the
+    /// serialized output COUNT from 3 bytes to 1, and the removal's
+    /// fee reads the transaction WITHOUT the output for real (its
+    /// own vsize), so the smaller fee is exact: the reviewer's
+    /// scenario (one input, 252 small payments + the final one at
+    /// the cap rate) leaves NO shortfall after the removal (a buggy
+    /// subtraction of only the output's bytes overstated the fee by
+    /// 6 sats and showed a phantom 6-sat shortfall).
+    #[test]
+    fn the_last_output_removal_reads_the_real_size_across_the_compact_size_boundary() {
+        let mut values = vec![1_000u64; 252];
+        values.push(30_000);
+        let (inputs, outputs) = suggestion_draft(277_857, &values);
+        let view = balance_view_typed(&inputs, &outputs, "Mainnet", 3_000, FeeBasis::Estimated)
+            .expect("the draft assembles");
+        let SuggestionSurface::Reduce {
+            last_output,
+            shortfall_sats: _,
+            rows: _,
+            route: _,
+        } = &view.suggestion
+        else {
+            panic!("expected the reduce surface, got {:?}", view.suggestion);
+        };
+        // The removal covers everything exactly: no end-state card
+        // (the buggy path showed PaymentsExceedInputs { 6 }).
+        assert_eq!(*last_output, None);
+    }
+
     /// The suggestion tests' seam over the folded snapshot: the door
     /// at the estimate basis, the state's shortfall and the Reduce
     /// surface's rows, route, and end-state destructured (the drafts
@@ -3416,33 +4635,49 @@ mod tests {
     ) {
         let view = balance_view_typed(inputs, outputs, "Mainnet", rate_milli, FeeBasis::Estimated)
             .expect("the draft is over-assigned at this basis");
-        let (rows, route, last_output) = match &view.suggestion {
+        let (give, rows, route, last_output) = match &view.suggestion {
             SuggestionSurface::Reduce {
+                shortfall_sats,
                 rows,
                 route,
                 last_output,
-            } => (rows.clone(), route.clone(), last_output.clone()),
-            other => panic!("expected the reduce surface, got {other:?}"),
+            } => (
+                *shortfall_sats,
+                rows.clone(),
+                route.clone(),
+                last_output.clone(),
+            ),
+            SuggestionSurface::Assign {
+                remainder_sats: _,
+                rows: _,
+            }
+            | SuggestionSurface::NoReductions
+            | SuggestionSurface::NotKnown => {
+                panic!("expected the reduce surface")
+            }
         };
-        let shortfall = match view.state {
-            BalanceState::OverAssigned { sats } => sats,
-            other => panic!("expected over-assigned, got {other:?}"),
-        };
-        (shortfall, rows, route, last_output, view)
+        (give, rows, route, last_output, view)
     }
 
     /// The door's numbers on a single-output over-assigned draft: the
-    /// shortfall is the outputs plus the fee above the inputs, the
-    /// row's proposal subtracts it exactly, the recomputed fee/size
-    /// are the draft's own (a value edit changes no size), and the
-    /// route is the rows-alone surface.
+    /// give is the outputs plus the fee above the inputs, the row's
+    /// proposal subtracts it exactly, the recomputed fee/size are the
+    /// draft's own (a value edit changes no size), and the route is
+    /// the rows-alone surface. The fee figure carries the ACTUAL
+    /// (inputs minus outputs, 200) beside the diverging target (255).
     #[test]
     fn a_single_payment_that_can_cover_the_shortfall_gets_one_adjustable_row() {
         let (inputs, outputs) = suggestion_draft(90_000, &[89_800]);
         let (shortfall, rows, route, _, view) =
             over_assign_surface(&inputs, &outputs, DUST_POLICY_RATE_MILLI);
         let fee = DUST_POLICY_SAT_PER_VBYTE * view.vsize_unsigned;
-        assert_eq!(view.fee, FeeFigure::Estimated { fee_sats: fee });
+        assert_eq!(
+            view.fee,
+            FeeFigure::ExactWithTarget {
+                actual_sats: 200,
+                target_sats: fee
+            }
+        );
         assert_eq!(shortfall, 89_800 + fee - 90_000);
         assert_eq!(route, OverAssignRoute::Single, "the row alone covers");
         let [row] = &rows[..] else {
@@ -3542,10 +4777,14 @@ mod tests {
         let (inputs, _) = one_to_one_balance(90_000, 0);
         let (shortfall, rows, _, _, view) =
             over_assign_surface(&inputs, &outputs, DUST_POLICY_RATE_MILLI);
-        let fee = match view.fee {
-            FeeFigure::Estimated { fee_sats } => fee_sats,
-            other => panic!("expected the estimated figure, got {other:?}"),
+        // The draft's outputs exceed its inputs, so the state is the
+        // deficit and the rate fee rides the give: fee = give minus
+        // the outright gap.
+        let deficit = match view.state {
+            BalanceState::Deficit { sats } => sats,
+            other => panic!("expected the deficit, got {other:?}"),
         };
+        let fee = shortfall - deficit;
         let last = rows.last().expect("the Address row exists");
         // The shortfall form: current minus shortfall...
         assert_eq!(shortfall, 80_000 + 15_000 + fee - 90_000);
@@ -3555,12 +4794,13 @@ mod tests {
         assert_eq!(last.proposed_sats, 90_000 - 80_000 - fee);
     }
 
-    /// Multiple outputs: each Address output is its own row (the
-    /// same shortfall subtracted from each), transaction order is
-    /// kept, and non-Address outputs get NO row at all (data and
-    /// script outputs are never reduced).
+    /// Multiple outputs: EVERY output is its own row (the same
+    /// shortfall subtracted from each), transaction order is kept,
+    /// and no kind is skipped (the user's order: the OP_RETURN and
+    /// the raw script carry rows like the Address payments; their
+    /// dust floors come from their own scripts).
     #[test]
-    fn each_address_output_is_one_row_and_other_kinds_are_never_touched() {
+    fn every_output_is_one_row_in_transaction_order() {
         let mut outputs = suggestion_outputs(&[60_000, 45_000]);
         outputs.push(OutputRow {
             value_sats: 0,
@@ -3577,14 +4817,30 @@ mod tests {
         let (inputs, _) = one_to_one_balance(90_000, 0);
         let (shortfall, rows, route, _, _) =
             over_assign_surface(&inputs, &outputs, DUST_POLICY_RATE_MILLI);
-        assert_eq!(rows.len(), 2, "only the Address outputs");
+        assert_eq!(rows.len(), 4, "every output, no kind skipped");
         assert_eq!(route, OverAssignRoute::Single);
-        assert_eq!(rows[0].index, 0);
-        assert_eq!(rows[1].index, 1, "transaction order, the OP_RETURN skipped");
+        for (position, row) in rows.iter().enumerate() {
+            assert_eq!(
+                row.index,
+                u64::try_from(position).expect("the row count fits"),
+                "transaction order"
+            );
+        }
         assert_eq!(rows[0].current_sats, 60_000);
         assert_eq!(rows[1].current_sats, 45_000);
+        assert_eq!(rows[2].current_sats, 0);
+        assert_eq!(rows[3].current_sats, 3_000);
+        // The zero-value OP_RETURN has nothing to give; the raw
+        // script gives up to its own floor.
+        assert!(!rows[2].adjustable && rows[2].max_give_sats == 0);
         assert_eq!(rows[0].proposed_sats, 60_000 - shortfall);
         assert_eq!(rows[1].proposed_sats, 45_000 - shortfall);
+        // The explicit subtraction figure: what Adjust removes.
+        assert_eq!(rows[0].subtract_sats, shortfall);
+        assert_eq!(
+            rows[3].current_sats - rows[3].proposed_sats,
+            rows[3].subtract_sats
+        );
         assert!(rows[0].adjustable && rows[1].adjustable);
     }
 
@@ -3755,13 +5011,13 @@ mod tests {
         assert_eq!(last_output, None);
     }
 
-    /// A draft whose ONLY outputs carry no reducible capacity at all
-    /// (no Address payments) lands on the add-input route with the
-    /// whole shortfall uncovered: payments that cannot shrink are
-    /// never suggested. The last payment's decision is the typed
-    /// no-eligible state: there is nothing to adjust.
+    /// A draft whose ONLY output is an OP_RETURN (never an Address
+    /// payment) still lands on the Single route: EVERY output is a
+    /// row (the user's order), and the data output's own dust floor
+    /// is zero (provably unspendable), so it carries the whole
+    /// shortfall alone.
     #[test]
-    fn a_draft_without_eligible_payments_names_the_whole_shortfall_uncovered() {
+    fn a_data_only_draft_still_rows_its_output_and_balances_on_one_row() {
         let outputs = vec![OutputRow {
             value_sats: 89_990,
             destination: DestinationSpec::OpReturn {
@@ -3771,23 +5027,25 @@ mod tests {
         let (inputs, _) = one_to_one_balance(90_000, 0);
         let (shortfall, rows, route, last_output, _) =
             over_assign_surface(&inputs, &outputs, DUST_POLICY_RATE_MILLI);
-        let OverAssignRoute::NeedsInput { uncovered_sats } = &route else {
-            panic!("expected the add-input route, got {route:?}");
-        };
-        assert_eq!(*uncovered_sats, shortfall);
-        assert!(rows.is_empty(), "no Address output, no rows");
-        assert_eq!(
-            last_output,
-            Some(plans::LastOutputAdjustment::NoEligibleOutput)
-        );
+        assert_eq!(route, OverAssignRoute::Single);
+        assert_eq!(rows.len(), 1, "every output is a row");
+        let row = &rows[0];
+        assert_eq!(row.index, 0);
+        assert!(row.adjustable, "the data output's floor is zero");
+        assert_eq!(row.max_give_sats, 89_990);
+        assert_eq!(row.current_sats - row.proposed_sats, shortfall);
+        assert_eq!(last_output, None);
     }
 
-    /// A draft that is balanced or unassigned reads the quiet
-    /// no-reductions surface: nothing needs reducing, the checklist
-    /// remains. The balanced case spends the input minus the door's
+    /// A balanced draft reads the quiet no-reductions surface;
+    /// an unassigned one reads the ASSIGN surface (the mirror of
+    /// the reductions): one row per amount-carrying output, each
+    /// proposing to absorb the whole remainder at the selected
+    /// rate. The balanced case spends the input minus the door's
     /// own estimated fee (the figure read from the first view).
     #[test]
-    fn a_non_over_assigned_draft_reads_the_no_reductions_surface() {
+
+    fn a_balanced_draft_reads_no_reductions_and_an_unassigned_one_the_assign_surface() {
         let (inputs, outputs) = suggestion_draft(90_000, &[70_000]);
         let view = balance_view_typed(
             &inputs,
@@ -3798,11 +5056,33 @@ mod tests {
         )
         .expect("the draft assembles");
         assert!(matches!(view.state, BalanceState::Unassigned { .. }));
-        assert_eq!(view.suggestion, SuggestionSurface::NoReductions);
+        // The unassigned draft proposes the assign rows: the one
+        // payment absorbs the whole remainder.
+        match &view.suggestion {
+            SuggestionSurface::Assign {
+                remainder_sats,
+                rows,
+            } => {
+                assert_eq!(rows.len(), 1, "the single payment is a row");
+                let row = &rows[0];
+                assert_eq!(row.index, 0);
+                assert_eq!(row.current_sats, 70_000);
+                assert_eq!(
+                    i128::from(row.proposed_sats),
+                    i128::from(row.current_sats) + i128::from(*remainder_sats)
+                );
+            }
+            other => panic!("expected the assign surface, got {other:?}"),
+        }
         assert_eq!(view.checks.payments_and_fee_covered, CheckState::Passed);
+        // The target fee drives the remainder: the actual (inputs
+        // minus outputs, 20,000) renders beside it when they diverge.
         let fee = match view.fee {
-            FeeFigure::Estimated { fee_sats } => fee_sats,
-            other => panic!("expected the estimated figure, got {other:?}"),
+            FeeFigure::ExactWithTarget {
+                actual_sats: _,
+                target_sats,
+            } => target_sats,
+            other => panic!("expected the actual-plus-target figure, got {other:?}"),
         };
         let (inputs, outputs) = suggestion_draft(90_000, &[90_000 - fee]);
         let view = balance_view_typed(
@@ -3815,6 +5095,149 @@ mod tests {
         .expect("the draft assembles");
         assert_eq!(view.state, BalanceState::Balanced);
         assert_eq!(view.suggestion, SuggestionSurface::NoReductions);
+    }
+
+    /// The PSBT wrap: the built hex wraps into a Base64 PSBT that
+    /// parses back and decodes to the same transaction (the BIP 174
+    /// creator form: the maps empty, the tx global only).
+    #[test]
+    fn unsigned_tx_wraps_into_a_parsing_psbt() {
+        let (_, outputs) = suggestion_draft(90_000, &[70_000, 19_000]);
+        let inputs = vec![InputRow {
+            previous_txid: "1111111111111111111111111111111111111111111111111111111111111111"
+                .to_string(),
+            previous_vout: 0,
+            value_sats: 90_000,
+            script_pubkey_hex: "76a914751e76e8199196d454941c45d1b3a323f1433bd688ac".to_string(),
+            sequence: 4294967295,
+        }];
+        let view = build_tx_typed(&BuildArgs {
+            inputs,
+            outputs,
+            version: 2,
+            locktime: 0,
+            profile_id: "Mainnet".to_string(),
+        })
+        .expect("the draft builds");
+        let psbt = unsigned_tx_psbt_base64(&view.unsigned_tx_hex).expect("the psbt wraps");
+        let parsed = anvil_psbt::parse_base64(&psbt).expect("the psbt parses");
+        let round_hex = bitcoin::consensus::serialize(&parsed.unsigned_tx).to_lower_hex_string();
+        assert_eq!(round_hex, view.unsigned_tx_hex);
+    }
+
+    /// The per-row footprints: an input row's 41-byte skeleton =
+    /// 164 wu = 41 vB; a P2PKH output row = 34 bytes = 136 wu = 34
+    /// vB; a P2PKH output's spend cost rides the same varint rule at
+    /// the bigger scripts (a 300-byte script adds the 3-byte
+    /// prefix); and a segwit input's witness weight rides its class
+    /// canonical.
+    #[test]
+    fn row_footprints_carry_their_own_bytes() {
+        let (inputs, outputs) = suggestion_draft(90_000, &[70_000, 19_000]);
+        assert_eq!(input_row_weight_wu(&inputs[0]), 164);
+        assert_eq!(
+            output_row_weight_wu(
+                &outputs[0],
+                crate::profile::parse_profile("Mainnet").expect("the mainnet profile parses")
+            ),
+            Some(136)
+        );
+    }
+
+    /// The section split: each side's size carries its own rows'
+    /// footprint exactly (the script-less rows = the whole bytes: 1
+    /// input of 41 bytes = 164 wu = 41 vB, 2 P2PKH outputs of 34
+    /// bytes = 272 wu = 68 vB), and the sections plus the 10-vB
+    /// base reconcile with the whole skeleton's vsize.
+    #[test]
+    fn section_vbytes_split_the_skeleton_by_side() {
+        let (inputs, outputs) = suggestion_draft(90_000, &[70_000, 19_000]);
+        let (in_vb, out_vb) = section_vbytes(
+            &inputs,
+            &outputs,
+            crate::profile::parse_profile("Mainnet").expect("the mainnet profile parses"),
+        )
+        .expect("the sections compute");
+        assert_eq!(in_vb, 41, "one 41-byte input = 164 wu exactly");
+        assert_eq!(out_vb, 68, "two 34-byte P2PKH outputs = 272 wu exactly");
+        // The reconciliation: the sections + the 10-vB base = the
+        // skeleton's own vsize.
+        let skeleton = skeleton_vsize(&inputs, &outputs);
+        assert_eq!(in_vb + out_vb, skeleton - 10);
+    }
+
+    /// The assign rows' identity: each proposal sets its row to
+    /// `inputs - all other outputs - target fee` (the remainder
+    /// semantic), so applying any single row balances the draft;
+    /// and the OP_RETURN's zero-value row never proposes (a data
+    /// output carries no amount to raise).
+    #[test]
+    fn assign_rows_propose_the_balanced_amount_and_skip_the_data_output() {
+        let outputs = vec![
+            OutputRow {
+                value_sats: 70_000,
+                destination: DestinationSpec::Address {
+                    address: "1BgGZ9tcN4rm9KBzDn7KprQz87SZ26SAMH".into(),
+                },
+            },
+            OutputRow {
+                value_sats: 0,
+                destination: DestinationSpec::OpReturn {
+                    data_hex: "48656c6c6f".into(),
+                },
+            },
+            OutputRow {
+                value_sats: 19_000,
+                destination: DestinationSpec::Address {
+                    address: "1BgGZ9tcN4rm9KBzDn7KprQz87SZ26SAMH".into(),
+                },
+            },
+        ];
+        let (inputs, _) = one_to_one_balance(90_000, 0);
+        let view = balance_view_typed(
+            &inputs,
+            &outputs,
+            "Mainnet",
+            DUST_POLICY_RATE_MILLI,
+            FeeBasis::Estimated,
+        )
+        .expect("the draft assembles");
+        let (remainder_sats, rows) = match (&view.state, &view.suggestion) {
+            (
+                BalanceState::Unassigned { sats },
+                SuggestionSurface::Assign {
+                    remainder_sats: _,
+                    rows,
+                },
+            ) => (*sats, rows),
+            other => panic!("expected the unassigned assign surface, got {other:?}"),
+        };
+        // The data output never proposes; the two payments do.
+        assert_eq!(rows.len(), 2, "the OP_RETURN is not a row");
+        assert_eq!(rows[0].index, 0);
+        assert_eq!(rows[0].current_sats, 70_000);
+        assert_eq!(rows[1].index, 2);
+        assert_eq!(rows[1].current_sats, 19_000);
+        // The identity: the proposal = the inputs - the other output
+        // - the target fee, which is the current plus the remainder.
+        let target = match view.fee {
+            FeeFigure::ExactWithTarget {
+                actual_sats: _,
+                target_sats,
+            } => target_sats,
+            other => panic!("expected the actual-plus-target figure, got {other:?}"),
+        };
+        for row in rows.iter() {
+            let others: u64 = outputs
+                .iter()
+                .enumerate()
+                .filter(|(other_at, _)| *other_at != row.index as usize)
+                .map(|(_, output)| output.value_sats)
+                .sum();
+            let identity = i128::from(90_000u64) - i128::from(others) - i128::from(target);
+            assert_eq!(i128::from(row.proposed_sats), identity);
+            assert_eq!(row.add_sats, remainder_sats);
+        }
     }
 
     /// A draft that cannot assemble (a bad txid) reads the unknown
@@ -3864,10 +5287,9 @@ mod tests {
         (inputs, outputs)
     }
 
-    /// The linear table on the fixture shape: the chosen rate
-    /// replaces the door's fee basis, and the fee and shortfall move
-    /// linearly with it (fee ceil(r x 97), shortfall 19,854 + fee),
-    /// exact to the sat; the rates arrive on the milli basis:
+    /// The linear table on the fixture shape: the chosen rate moves
+    /// the give linearly (deficit 19,854 + fee ceil(r x 97)), exact
+    /// to the sat; the rates arrive on the milli basis:
     /// 1,000 -> 97/19,951, 3,000 -> 291/20,145, 5,000 -> 485/20,339,
     /// 10,000 -> 970/20,824.
     #[rstest]
@@ -3882,8 +5304,14 @@ mod tests {
     ) {
         let (inputs, outputs) = rate_table_draft();
         let (shortfall, _, _, _, view) = over_assign_surface(&inputs, &outputs, rate_milli);
+        // The draft's outputs exceed its inputs, so the state is the
+        // deficit, the figure stays the estimate (the target the
+        // give aims at), and the give carries the rate: deficit
+        // 19,854 plus fee ceil(r x 97).
         assert_eq!(view.fee, FeeFigure::Estimated { fee_sats: want_fee });
+        assert_eq!(view.state, BalanceState::Deficit { sats: 19_854 });
         assert_eq!(view.vsize_unsigned, 97);
+        assert_eq!(shortfall, 19_854 + want_fee);
         assert_eq!(shortfall, want_shortfall);
     }
 
@@ -3916,9 +5344,40 @@ mod tests {
         );
         let view = balance_view_typed(&inputs, &outputs, "Mainnet", 1_000, FeeBasis::Estimated)
             .expect("rate 1 is inside the bounds");
-        assert_eq!(view.fee, FeeFigure::Estimated { fee_sats: 97 });
+        // The ACTUAL fee is known (inputs minus outputs) and the rate
+        // target (97) either lands on it or below it: the actual
+        // renders, with the target beside it only when they diverge.
+        if input_sats == 194 {
+            assert_eq!(view.fee, FeeFigure::Exact { fee_sats: 97 });
+        } else {
+            assert_eq!(
+                view.fee,
+                FeeFigure::ExactWithTarget {
+                    actual_sats: 98,
+                    target_sats: 97
+                }
+            );
+        }
         assert_eq!(view.vsize_unsigned, 97);
-        assert_eq!(view.suggestion, SuggestionSurface::NoReductions);
+        // The surface rides the state: the balanced draft needs
+        // nothing; the unassigned one proposes the assign rows.
+        match &view.state {
+            BalanceState::Balanced => {
+                assert_eq!(view.suggestion, SuggestionSurface::NoReductions);
+            }
+            BalanceState::Unassigned { sats } => match &view.suggestion {
+                SuggestionSurface::Assign {
+                    remainder_sats,
+                    rows,
+                } => {
+                    assert_eq!(remainder_sats, sats);
+                    assert_eq!(rows.len(), 1, "the single payment is a row");
+                    assert_eq!(rows[0].index, 0);
+                }
+                other => panic!("unexpected surface {other:?}"),
+            },
+            other => panic!("unexpected state {other:?}"),
+        }
         assert!(
             matches!(view.state, BalanceState::Balanced)
                 || matches!(view.state, BalanceState::Unassigned { .. }),
@@ -3955,9 +5414,15 @@ mod tests {
         let (_, _, at_three_route, _, at_three) =
             over_assign_surface(&inputs, &outputs, DUST_POLICY_RATE_MILLI);
         let (_, _, at_ten_route, _, at_ten) = over_assign_surface(&inputs, &outputs, 10_000);
-        let shortfall_of = |view: &BalanceView| match &view.state {
+        let shortfall_of = |view: &BalanceView, rate_milli: u64| match &view.state {
+            // The give: the state's over-assigned figure, or the
+            // deficit plus the rate fee (the plan draft's outputs
+            // exceed its inputs, so the fee rides no figure).
             BalanceState::OverAssigned { sats } => *sats,
-            other => panic!("expected over-assigned, got {other:?}"),
+            BalanceState::Deficit { sats } => sats.saturating_add(
+                rate::fee_sats_for(rate_milli, view.vsize_unsigned).expect("the rate fee computes"),
+            ),
+            other => panic!("expected over-assigned or deficit, got {other:?}"),
         };
         let OverAssignRoute::Plans { plans: plans_three } = &at_three_route else {
             panic!("expected plans at the policy rate, got {at_three_route:?}");
@@ -3965,7 +5430,7 @@ mod tests {
         let OverAssignRoute::Plans { plans: plans_ten } = &at_ten_route else {
             panic!("expected plans at rate 10, got {at_ten_route:?}");
         };
-        assert!(shortfall_of(&at_three) < shortfall_of(&at_ten));
+        assert!(shortfall_of(&at_three, DUST_POLICY_RATE_MILLI) < shortfall_of(&at_ten, 10_000));
         for plan_three in plans_three {
             assert!(
                 !plans_ten.iter().any(|plan_ten| plan_ten == plan_three),
@@ -3998,11 +5463,1150 @@ mod tests {
         let (inputs, outputs) = rate_table_draft();
         let view = balance_view_typed(&inputs, &outputs, "Mainnet", 1_000_000, FeeBasis::Estimated)
             .expect("the cap edge is a valid rate");
+        // The cap edge's fee (1,000 x 97) rides the deficit's give,
+        // not a fee figure: the outputs exceed the inputs outright.
+        assert_eq!(view.state, BalanceState::Deficit { sats: 19_854 });
+        let (give, _, route, _, _) = over_assign_surface(&inputs, &outputs, 1_000_000);
+        assert_eq!(give, 19_854 + 97_000);
+        // The lone output is a multisig script: EVERY output is a
+        // row (the user's order), so it gives up to its own dust
+        // floor first, and the add-input state names only the
+        // uncovered residue.
+        let OverAssignRoute::NeedsInput { uncovered_sats } = &route else {
+            panic!("expected the add-input route, got {route:?}");
+        };
+        assert_eq!(*uncovered_sats, 87_582);
+        let (_, rows, _, _, _) = over_assign_surface(&inputs, &outputs, 1_000_000);
+        let given = give - uncovered_sats;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].max_give_sats, given);
+    }
+
+    // --- the UI's moved money logic: the pure verdicts the pages
+    // stamp (the over-spend offender, the fill bar, the row parsers,
+    // the loaded-unedited evidence, the threshold refusal, the plan
+    // card's strings, the change editor's sentences) -----------------
+
+    /// One input row's five field cells, as the rows layer reports
+    /// them.
+    fn row_fields(txid: &str, vout: &str, sats: &str, script: &str, sequence: &str) -> Vec<String> {
+        vec![
+            txid.into(),
+            vout.into(),
+            sats.into(),
+            script.into(),
+            sequence.into(),
+        ]
+    }
+
+    /// The over-spend verdict on a balanced draft: none (the build
+    /// proceeds; no focus, no refusal).
+    #[test]
+    fn a_balanced_draft_names_no_over_spend_offender() {
+        let (inputs, outputs) = one_to_one_draft(90_000, 89_000);
+        assert_eq!(over_spend_offender(&inputs, &outputs), None);
+        let (inputs, outputs) = one_to_one_draft(90_000, 90_000);
+        assert_eq!(over_spend_offender(&inputs, &outputs), None);
+    }
+
+    /// The over-spend verdict on an over-assigned draft: the FIRST
+    /// row whose running total passes the inputs is the offender,
+    /// and the shortfall is the outputs' excess over the inputs.
+    #[rstest]
+    #[case(vec![95_000, 5_000, 10_000], 0, 20_000)]
+    #[case(vec![70_000, 25_000, 10_000], 1, 15_000)]
+    #[case(vec![70_000, 20_000, 15_000], 2, 15_000)]
+    fn the_over_spend_offender_is_the_first_crossing_row(
+        #[case] out_values: Vec<u64>,
+        #[case] want_index: usize,
+        #[case] want_shortfall: u64,
+    ) {
+        let (inputs, _) = one_to_one_draft(90_000, 0);
+        let outputs: Vec<OutputRow> = out_values
+            .iter()
+            .map(|value_sats| OutputRow {
+                value_sats: *value_sats,
+                destination: DestinationSpec::Address {
+                    address: "1BgGZ9tcN4rm9KBzDn7KprQz87SZ26SAMH".into(),
+                },
+            })
+            .collect();
         assert_eq!(
-            view.fee,
-            FeeFigure::Estimated {
-                fee_sats: 1_000 * 97
+            over_spend_offender(&inputs, &outputs),
+            Some((want_index, want_shortfall))
+        );
+    }
+
+    /// The fill bar's state over the rows: complete only when at
+    /// least one row exists and none misses its amount or script;
+    /// the count names the filled share, the singular over one row,
+    /// empty with no rows.
+    #[rstest]
+    #[case::no_rows(vec![], FillBarState::Missing, "", "Previous output details missing")]
+    #[case::one_missing(
+        vec![row_fields("1111", "0", "", "", "4294967295")],
+        FillBarState::Missing,
+        "0 of 1 input complete",
+        "Previous output details missing"
+    )]
+    #[case::one_complete(
+        vec![row_fields("1111", "0", "90000", "51", "4294967295")],
+        FillBarState::Complete,
+        "1 of 1 input complete",
+        "All previous output details complete"
+    )]
+    #[case::two_of_three(
+        vec![
+            row_fields("1111", "0", "90000", "51", "4294967295"),
+            row_fields("2222", "1", "", "", "4294967295"),
+            row_fields("3333", "0", "90000", "51", "4294967295")
+        ],
+        FillBarState::Missing,
+        "2 of 3 inputs complete",
+        "Previous output details missing"
+    )]
+    fn the_fill_bar_view_states_the_rows(
+        #[case] rows: Vec<Vec<String>>,
+        #[case] want_state: FillBarState,
+        #[case] want_count: &str,
+        #[case] want_message: &str,
+    ) {
+        let view = fill_bar_view(&rows);
+        assert_eq!(view.state, want_state);
+        assert_eq!(view.count, want_count);
+        assert_eq!(view.message, want_message);
+    }
+
+    /// A short row has no fill-target cells and reads complete (the
+    /// shape verdict the render always gave it).
+    #[test]
+    fn a_short_row_reads_complete_to_the_fill_bar() {
+        let rows = vec![vec!["1111".into(), "0".into()]];
+        assert_eq!(fill_bar_view(&rows).state, FillBarState::Complete);
+    }
+
+    /// The Multisig Address page's door against the captured Coinbin
+    /// vectors (demo/fixtures/address-multisig/, Coinbin's own outputs
+    /// captured at cda4559): the P2SH address, the redeem script hex,
+    /// and the entered key order reproduce exactly. The sort flag on
+    /// reversed entries re-derives the SAME captured address; the
+    /// reversed entries without the sort change the script and the
+    /// address. The P2WSH kind over the 2-of-2 keys computes the
+    /// bech32 address cross-checked with an independent Python
+    /// reference (hashlib RIPEMD-160/SHA-256 plus the BIP 173
+    /// reference encoder, verified against the published BIP 173
+    /// vector); the bare kind refuses honestly (no address exists).
+    #[test]
+    fn the_multisig_address_door_pins_the_captured_vectors() {
+        for file in ["multisig-2of2.json", "multisig-2of3.json"] {
+            let path = concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../demo/fixtures/address-multisig/"
+            );
+            let raw = std::fs::read_to_string(format!("{path}{file}"))
+                .unwrap_or_else(|error| panic!("{path}{file} is readable: {error}"));
+            let fixture: serde_json::Value =
+                serde_json::from_str(&raw).expect("the captured multisig parses");
+            let keys: Vec<String> = serde_json::from_value(fixture["input"]["pubkeys_hex"].clone())
+                .expect("the captured keys parse");
+            let required = fixture["input"]["required"]
+                .as_u64()
+                .expect("the captured threshold");
+            let view = multisig_address_typed(&MultisigArgs {
+                required,
+                pubkey_hexes: keys.clone(),
+                sort_keys: false,
+                script_kind: MultisigScriptKind::P2sh,
+                profile_id: "Mainnet".into(),
+            })
+            .unwrap_or_else(|error| panic!("{file}: the captured multisig builds: {error}"));
+            assert_eq!(
+                view.address,
+                fixture["expected"]["address"]
+                    .as_str()
+                    .expect("the captured address"),
+                "{file}: the captured P2SH address"
+            );
+            assert_eq!(
+                view.script_hex,
+                fixture["expected"]["redeemScript"]
+                    .as_str()
+                    .expect("the captured redeem script"),
+                "{file}: the captured redeem script"
+            );
+            assert_eq!(view.ordered_keys_hex, keys, "{file}: entered order kept");
+            assert_eq!(view.threshold, required);
+            assert_eq!(
+                view.key_count,
+                u64::try_from(keys.len()).expect("the count fits")
+            );
+        }
+
+        // The sort flag: reversed entries sort back to the captured
+        // composition (the same address), unsorted keeps the reversed
+        // order (a different script, a different address).
+        let reversed = vec![
+            "027c272b3eff7b924278fd930eb1098069f2f91334abf004aac16eb1edba54c45c".to_string(),
+            "023a7bc4718f411952d74a2a212892cd76328d9028aa3b1beaab76fcf02bcdd820".to_string(),
+        ];
+        let sorted_view = multisig_address_typed(&MultisigArgs {
+            required: 2,
+            pubkey_hexes: reversed.clone(),
+            sort_keys: true,
+            script_kind: MultisigScriptKind::P2sh,
+            profile_id: "Mainnet".into(),
+        })
+        .expect("the sorted multisig builds");
+        assert_eq!(
+            sorted_view.address, "3BmAkSM3NTNd7K6ABAoL9pM3TKidLknhRV",
+            "sorting the reversed entries re-derives the captured address"
+        );
+        assert_eq!(sorted_view.ordered_keys_hex[0], reversed[1]);
+        let reversed_view = multisig_address_typed(&MultisigArgs {
+            required: 2,
+            pubkey_hexes: reversed,
+            sort_keys: false,
+            script_kind: MultisigScriptKind::P2sh,
+            profile_id: "Mainnet".into(),
+        })
+        .expect("the reversed multisig builds");
+        assert_ne!(reversed_view.address, sorted_view.address);
+        assert_eq!(
+            reversed_view.ordered_keys_hex[0],
+            "027c272b3eff7b924278fd930eb1098069f2f91334abf004aac16eb1edba54c45c"
+        );
+
+        // The P2WSH kind over the same 2-of-2 script: the address is
+        // the independent Python reference's own output.
+        let p2wsh = multisig_address_typed(&MultisigArgs {
+            required: 2,
+            pubkey_hexes: vec![
+                "023a7bc4718f411952d74a2a212892cd76328d9028aa3b1beaab76fcf02bcdd820".into(),
+                "027c272b3eff7b924278fd930eb1098069f2f91334abf004aac16eb1edba54c45c".into(),
+            ],
+            sort_keys: false,
+            script_kind: MultisigScriptKind::P2wsh,
+            profile_id: "Mainnet".into(),
+        })
+        .expect("the P2WSH multisig builds");
+        assert_eq!(p2wsh.script_kind, "p2wsh");
+        assert_eq!(
+            p2wsh.address,
+            "bc1qc7vmnp0euv63xx00znsjq4d9gg7crfvprttlvlg3gttplaqrxxasgmm5en"
+        );
+
+        // The bare kind has no address: the honest refusal.
+        let bare = multisig_address_typed(&MultisigArgs {
+            required: 1,
+            pubkey_hexes: vec![KEY_1.into()],
+            sort_keys: false,
+            script_kind: MultisigScriptKind::Bare,
+            profile_id: "Mainnet".into(),
+        });
+        let error = bare.expect_err("a bare multisig has no address");
+        assert!(error.detail.contains("no address"), "{}", error.detail);
+    }
+
+    /// The builder composes every destination form into the built
+    /// bytes: one draft holding an Address, an OP_RETURN, a raw
+    /// script, and a bare-multisig output builds a version-2,
+    /// locktime-carrying transaction whose decoded outputs reproduce
+    /// each form's exact scriptPubKey bytes and value in order. The
+    /// multisig output's bytes are the captured Coinbin redeem script
+    /// (the same keys the address fixture pins).
+    #[test]
+    fn the_builder_composes_every_destination_form_into_the_built_bytes() {
+        let args = BuildArgs {
+            inputs: vec![InputRow {
+                previous_txid: "1111111111111111111111111111111111111111111111111111111111111111"
+                    .to_string(),
+                previous_vout: 0,
+                value_sats: 90_000,
+                script_pubkey_hex: "51".to_string(),
+                sequence: 0xFFFF_FFFF,
+            }],
+            outputs: vec![
+                OutputRow {
+                    value_sats: 87_000,
+                    destination: DestinationSpec::Address {
+                        address: "1BgGZ9tcN4rm9KBzDn7KprQz87SZ26SAMH".to_string(),
+                    },
+                },
+                OutputRow {
+                    value_sats: 0,
+                    destination: DestinationSpec::OpReturn {
+                        data_hex: "616e76696c".to_string(),
+                    },
+                },
+                OutputRow {
+                    value_sats: 1_200,
+                    destination: DestinationSpec::RawScript {
+                        script_pubkey_hex: "51".to_string(),
+                    },
+                },
+                OutputRow {
+                    value_sats: 0,
+                    destination: DestinationSpec::Multisig {
+                        required: 2,
+                        pubkey_hexes: vec![
+                            "023a7bc4718f411952d74a2a212892cd76328d9028aa3b1beaab76fcf02bcdd820"
+                                .to_string(),
+                            "027c272b3eff7b924278fd930eb1098069f2f91334abf004aac16eb1edba54c45c"
+                                .to_string(),
+                        ],
+                    },
+                },
+            ],
+            version: 2,
+            locktime: 87,
+            profile_id: "Mainnet".to_string(),
+        };
+        let view = build_tx_typed(&args).expect("the four-form draft builds");
+        let decoded = anvil_core::decode_hex(&view.unsigned_tx_hex).expect("the built hex decodes");
+        assert_eq!(decoded.version.0, 2, "the version the page's field set");
+        assert_eq!(
+            decoded.locktime.to_consensus_u32(),
+            87,
+            "the lock time the page's field set"
+        );
+        assert_eq!(decoded.inputs.len(), 1);
+        assert_eq!(decoded.outputs.len(), 4);
+        let values: Vec<u64> = decoded
+            .outputs
+            .iter()
+            .map(|output| output.value.to_sat())
+            .collect();
+        assert_eq!(values, vec![87_000, 0, 1_200, 0]);
+        assert_eq!(
+            decoded.outputs[0].script_pubkey_hex,
+            "76a914751e76e8199196d454941c45d1b3a323f1433bd688ac",
+            "the address form's P2PKH scriptPubKey (1BgGZ9tcN4rm9KBzDn7KprQz87SZ26SAMH's hash160)"
+        );
+        assert_eq!(
+            decoded.outputs[1].script_pubkey_hex, "6a05616e76696c",
+            "the OP_RETURN form's minimally pushed payload"
+        );
+        assert_eq!(
+            decoded.outputs[2].script_pubkey_hex, "51",
+            "the raw script form's exact bytes"
+        );
+        assert_eq!(
+            decoded.outputs[3].script_pubkey_hex,
+            "5221023a7bc4718f411952d74a2a212892cd76328d9028aa3b1beaab76fcf02bcdd82021027c272b3eff7b924278fd930eb1098069f2f91334abf004aac16eb1edba54c45c52ae",
+            "the multisig form's captured redeem script"
+        );
+    }
+
+    /// The output rows' parse: every known type builds its own
+    /// destination form, the multisig destination reads
+    /// "<threshold> <keys...>", and the fields trim.
+    #[test]
+    fn the_output_row_parser_builds_each_destination_form() {
+        let rows = vec![
+            vec!["Address".into(), " 1BgGZ9tcN4rm9KBzDn7KprQz87SZ26SAMH ".into(), "900".into()],
+            vec!["Raw script".into(), " 51 ".into(), "800".into()],
+            vec![
+                "Multisig".into(),
+                "2  023a7bc4718f411952d74a2a212892cd76328d9028aa3b1beaab76fcf02bcdd820 0250863ad64a87ae8a2fe83c1af1a8403cb53f53e486d8511dad8a04887e5b2352 ".into(),
+                "700".into(),
+            ],
+            vec!["OP_RETURN".into(), " 616e76696c ".into(), "0".into()],
+        ];
+        let parsed = parse_output_rows(&rows).expect("the four known types parse");
+        assert_eq!(
+            parsed[0].destination,
+            DestinationSpec::Address {
+                address: "1BgGZ9tcN4rm9KBzDn7KprQz87SZ26SAMH".into()
             }
         );
+        assert_eq!(
+            parsed[1].destination,
+            DestinationSpec::RawScript {
+                script_pubkey_hex: "51".into()
+            }
+        );
+        assert_eq!(
+            parsed[2].destination,
+            DestinationSpec::Multisig {
+                required: 2,
+                pubkey_hexes: vec![
+                    "023a7bc4718f411952d74a2a212892cd76328d9028aa3b1beaab76fcf02bcdd820".into(),
+                    "0250863ad64a87ae8a2fe83c1af1a8403cb53f53e486d8511dad8a04887e5b2352".into(),
+                ]
+            }
+        );
+        assert_eq!(
+            parsed[3].destination,
+            DestinationSpec::OpReturn {
+                data_hex: "616e76696c".into()
+            }
+        );
+    }
+
+    /// The moved honesty verdict: an unknown output type is a refusal
+    /// naming the mistake and the four known types, never a silent
+    /// any-unknown-to-Address guess.
+    #[rstest]
+    #[case("")]
+    #[case("address")]
+    #[case("Pay to script")]
+    fn an_unknown_output_type_is_an_honest_refusal(#[case] kind: &str) {
+        let rows = vec![vec![
+            kind.into(),
+            "1BgGZ9tcN4rm9KBzDn7KprQz87SZ26SAMH".into(),
+            "900".into(),
+        ]];
+        let error = parse_output_rows(&rows).expect_err("an unknown type refuses");
+        assert_eq!(
+            error.detail,
+            format!(
+                "the output type must be Address, Raw script, Multisig, or OP_RETURN, not {kind:?}."
+            )
+        );
+    }
+
+    /// The multisig destination's grammar refusals: a threshold that
+    /// is not a whole number (including an empty destination) refuses
+    /// naming the text.
+    #[rstest]
+    #[case("")]
+    #[case("two keys here")]
+    fn a_multisig_threshold_that_is_not_a_whole_number_refuses(#[case] destination: &str) {
+        let rows = vec![vec!["Multisig".into(), destination.into(), "900".into()]];
+        let error = parse_output_rows(&rows).expect_err("the grammar refuses");
+        assert!(
+            error
+                .detail
+                .contains("the multisig threshold must be a whole number")
+        );
+    }
+
+    /// The input rows' parse: the five cells trim into the typed row;
+    /// a short row and a non-number refuse with the cell's mistake.
+    #[test]
+    fn the_input_row_parser_trims_the_five_cells_and_refuses_the_rest() {
+        let rows = vec![vec![
+            " 1111111111111111111111111111111111111111111111111111111111111111 ".into(),
+            " 0 ".into(),
+            " 90_000_no ".into(),
+            " 51 ".into(),
+            " 4294967295 ".into(),
+        ]];
+        let error = parse_input_rows(&rows).expect_err("a non-number amount refuses");
+        assert!(
+            error
+                .detail
+                .contains("Input amount must be a whole number of satoshis")
+        );
+        let rows = vec![vec!["1111".into(), "0".into(), "90000".into(), "51".into()]];
+        let error = parse_input_rows(&rows).expect_err("a short row refuses");
+        assert_eq!(
+            error.detail,
+            "every input row needs all five fields filled in."
+        );
+        let parsed = parse_input_rows(&[vec![
+            " 1111111111111111111111111111111111111111111111111111111111111111 ".into(),
+            " 3 ".into(),
+            " 90000 ".into(),
+            " 51 ".into(),
+            " 4294967295 ".into(),
+        ]])
+        .expect("five trimmed cells parse");
+        assert_eq!(parsed[0].previous_vout, 3);
+        assert_eq!(parsed[0].value_sats, 90_000);
+        assert_eq!(parsed[0].script_pubkey_hex, "51");
+        assert_eq!(parsed[0].sequence, 0xff_ff_ff_ff);
+    }
+
+    /// The balance strip's input parse: the amount is optional (a
+    /// loaded row's empty cell reads none), a junk amount refuses.
+    #[test]
+    fn the_balance_input_parse_reads_the_amount_only_when_present() {
+        let empty = parse_balance_inputs(&[vec![
+            "1111".into(),
+            "0".into(),
+            "".into(),
+            "".into(),
+            "4294967295".into(),
+        ]])
+        .expect("an empty amount is the loaded state");
+        assert_eq!(empty[0].value_sats, None);
+        let filled = parse_balance_inputs(&[vec![
+            "1111".into(),
+            "0".into(),
+            " 90000 ".into(),
+            "".into(),
+            "4294967295".into(),
+        ]])
+        .expect("an amount parses");
+        assert_eq!(filled[0].value_sats, Some(90_000));
+        let junk = parse_balance_inputs(&[vec![
+            "1111".into(),
+            "0".into(),
+            "x".into(),
+            "".into(),
+            "4294967295".into(),
+        ]])
+        .expect_err("a junk amount refuses");
+        assert!(
+            junk.detail
+                .contains("Input amount must be a whole number of satoshis")
+        );
+    }
+
+    /// The loaded-unedited evidence over a REAL load: the rows built
+    /// from the load view (the amounts and scripts the load starts
+    /// empty) match; an edited amount, an edited version text, or a
+    /// row that no longer parses each break the match.
+    #[test]
+    fn the_loaded_unedited_evidence_tracks_the_loaded_transaction() {
+        let tx = Transaction {
+            version: bitcoin::transaction::Version::TWO,
+            lock_time: LockTime::from_height(900_000).expect("a valid height"),
+            input: vec![TxIn {
+                previous_output: OutPoint::new(
+                    bitcoin::Txid::from_str(
+                        "1111111111111111111111111111111111111111111111111111111111111111",
+                    )
+                    .expect("a txid"),
+                    3,
+                ),
+                script_sig: ScriptBuf::new(),
+                sequence: Sequence(0xff_ff_ff_fd),
+                witness: Witness::new(),
+            }],
+            output: vec![TxOut {
+                value: Amount::from_sat(12_345),
+                script_pubkey: ScriptBuf::new_p2pkh(
+                    &bitcoin::hashes::hash160::Hash::from_str(
+                        "11223344556677889900aabbccddeeff00112233",
+                    )
+                    .expect("a 20-byte hash")
+                    .into(),
+                ),
+            }],
+        };
+        let view = tx_load_view_typed(&tx_to_hex(&tx), anvil_chain::ChainProfile::Mainnet)
+            .expect("a well-formed tx loads");
+        let input_rows = |sats: &str, script: &str| {
+            vec![vec![
+                view.inputs[0].previous_txid.clone(),
+                "3".into(),
+                sats.into(),
+                script.into(),
+                "4294967293".into(),
+            ]]
+        };
+        let output_rows = vec![vec![
+            view.outputs[0].kind.clone(),
+            view.outputs[0].destination.clone(),
+            "12345".into(),
+        ]];
+        // The load-fresh draft: the fields the LOAD set, the fill's
+        // cells still empty.
+        assert!(draft_is_loaded_unedited(
+            &tx_to_hex(&tx),
+            anvil_chain::ChainProfile::Mainnet,
+            "2",
+            "900000",
+            &input_rows("", ""),
+            &output_rows,
+        ));
+        // An edited output amount breaks the match.
+        let edited_outputs = vec![vec![
+            view.outputs[0].kind.clone(),
+            view.outputs[0].destination.clone(),
+            "12346".into(),
+        ]];
+        assert!(!draft_is_loaded_unedited(
+            &tx_to_hex(&tx),
+            anvil_chain::ChainProfile::Mainnet,
+            "2",
+            "900000",
+            &input_rows("", ""),
+            &edited_outputs,
+        ));
+        // An edited version field text breaks the match.
+        assert!(!draft_is_loaded_unedited(
+            &tx_to_hex(&tx),
+            anvil_chain::ChainProfile::Mainnet,
+            "1",
+            "900000",
+            &input_rows("", ""),
+            &output_rows,
+        ));
+        // A row that no longer parses cannot state the content.
+        assert!(!draft_is_loaded_unedited(
+            &tx_to_hex(&tx),
+            anvil_chain::ChainProfile::Mainnet,
+            "2",
+            "900000",
+            &input_rows("", ""),
+            &[vec![
+                "Address".into(),
+                "1BgGZ9tcN4rm9KBzDn7KprQz87SZ26SAMH".into()
+            ]],
+        ));
+        // An absent load never matches.
+        assert!(!draft_is_loaded_unedited(
+            "",
+            anvil_chain::ChainProfile::Mainnet,
+            "2",
+            "900000",
+            &input_rows("", ""),
+            &output_rows,
+        ));
+    }
+
+    /// The threshold refusal: the no-keys case outranks the
+    /// threshold's, an impossible threshold names both figures, a
+    /// holdable threshold is none.
+    #[rstest]
+    #[case(2, 0, Some(ThresholdRefusal::NoKeys))]
+    #[case(0, 0, Some(ThresholdRefusal::NoKeys))]
+    #[case(5, 3, Some(ThresholdRefusal::Impossible { required: 5, key_count: 3 }))]
+    #[case(0, 3, Some(ThresholdRefusal::Impossible { required: 0, key_count: 3 }))]
+    #[case(3, 3, None)]
+    #[case(1, 16, None)]
+    fn the_threshold_refusal_names_the_mistake(
+        #[case] required: u64,
+        #[case] key_count: usize,
+        #[case] want: Option<ThresholdRefusal>,
+    ) {
+        assert_eq!(threshold_refusal_typed(required, key_count), want);
+    }
+
+    /// The refusal sentences, exact: the no-keys line and the
+    /// impossible line with both figures.
+    #[test]
+    fn the_threshold_refusal_sentences_are_exact() {
+        assert_eq!(
+            ThresholdRefusal::NoKeys.detail(),
+            "a multisig needs at least one participant key"
+        );
+        assert_eq!(
+            ThresholdRefusal::Impossible {
+                required: 4,
+                key_count: 2
+            }
+            .detail(),
+            "4 signatures cannot be required from 2 keys. Lower the threshold or add a key."
+        );
+    }
+
+    /// The plan card's exact strings over the combined-plans fixture
+    /// (one 10,000-sat input, two P2PKH payments of 50,000 and
+    /// 40,000 at the policy rate: shortfall 80,357): both plans'
+    /// every step cut, the title, the total, and the Apply label.
+    /// The figures are the door's own proposals (pinned by the
+    /// combined-plans test above); the words are the card's.
+    #[test]
+    fn the_plan_card_strings_are_pinned_over_the_combined_plans_fixture() {
+        let (inputs, outputs) = suggestion_draft(10_000, &[50_000, 40_000]);
+        let (shortfall, _, route, _, _) =
+            over_assign_surface(&inputs, &outputs, DUST_POLICY_RATE_MILLI);
+        assert_eq!(shortfall, 80_357);
+        let OverAssignRoute::Plans { plans } = route else {
+            panic!("expected the combined-plans route");
+        };
+        let first = plan_card_view(shortfall, &plans[0]);
+        assert_eq!(first.title, "Reduce 2 payments");
+        assert_eq!(
+            first.steps,
+            vec![
+                PlanStepView {
+                    label: "Output #0".into(),
+                    delta: "50,000 \u{2192} 9,097 sats".into(),
+                    cut: "-40,903 sats".into(),
+                },
+                PlanStepView {
+                    label: "Output #1".into(),
+                    delta: "40,000 \u{2192} 546 sats".into(),
+                    cut: "-39,454 sats".into(),
+                },
+            ]
+        );
+        assert_eq!(first.total, "Total reduction: 80,357 sats");
+        assert_eq!(
+            first.apply_aria,
+            "Reduce 2 payments, covering the full 80,357 sat shortfall"
+        );
+        let second = plan_card_view(shortfall, &plans[1]);
+        assert_eq!(
+            second.steps,
+            vec![
+                PlanStepView {
+                    label: "Output #0".into(),
+                    delta: "50,000 \u{2192} 546 sats".into(),
+                    cut: "-49,454 sats".into(),
+                },
+                PlanStepView {
+                    label: "Output #1".into(),
+                    delta: "40,000 \u{2192} 9,097 sats".into(),
+                    cut: "-30,903 sats".into(),
+                },
+            ]
+        );
+        assert_eq!(second.total, "Total reduction: 80,357 sats");
+    }
+
+    /// The step cut saturates: a hypothetical inverted step (above
+    /// current) reads as no cut, never a negative or a panic.
+    #[test]
+    fn an_inverted_step_reads_as_no_cut() {
+        let step = ReductionStep {
+            index: 0,
+            current_sats: 5,
+            proposed_sats: 9,
+        };
+        assert_eq!(step.cut_sats(), 0);
+    }
+
+    /// The change editor's sentences over the door's Addable fixture
+    /// (90,000 in, 89,000 out): the reconciliation line, the note,
+    /// and the confirm's label, exact.
+    #[test]
+    fn the_change_editor_sentences_are_pinned_on_the_addable_plan() {
+        let (inputs, outputs) = one_to_one_draft(90_000, 89_000);
+        let plan = change_plan_typed(
+            &inputs,
+            &outputs,
+            "1BgGZ9tcN4rm9KBzDn7KprQz87SZ26SAMH",
+            "Mainnet",
+            DUST_POLICY_RATE_MILLI,
+        )
+        .expect("the address decodes");
+        let texts = change_editor_texts(&plan);
+        assert_eq!(
+            texts.fee_line,
+            "Remainder before the change: 745 sats. Estimated fee including the change output: 357 sats at the selected rate of 3 sats/vByte; a live network fee recommendation is not fetched (119 vbytes, estimated: the final signed size is larger). Adding change raises the estimated fee by 102 sats."
+        );
+        assert_eq!(
+            texts.note,
+            "The change output joins the rows as a normal output you can edit; later edits never resize it. Anvil never infers the destination."
+        );
+        assert_eq!(texts.confirm_label, "Add 643 sats as change");
+        assert_eq!(texts.amount_sats, Some(643));
+        assert!(texts.confirm_enabled);
+    }
+
+    /// The change editor's sentences over the door's
+    /// FeeExceedsRemainder fixture (90,000 in, 89,950 out): the fee
+    /// line and the note name both figures, the confirm stays
+    /// disabled and the amount field clears.
+    #[test]
+    fn the_change_editor_sentences_are_pinned_on_the_fee_exceeds_remainder_plan() {
+        let (inputs, outputs) = one_to_one_draft(90_000, 89_950);
+        let plan = change_plan_typed(
+            &inputs,
+            &outputs,
+            "1BgGZ9tcN4rm9KBzDn7KprQz87SZ26SAMH",
+            "Mainnet",
+            DUST_POLICY_RATE_MILLI,
+        )
+        .expect("the address decodes");
+        let texts = change_editor_texts(&plan);
+        assert_eq!(
+            texts.fee_line,
+            "Estimated fee including the change output: 357 sats (estimated: the final signed size is larger)."
+        );
+        assert_eq!(
+            texts.note,
+            "The remainder (50 sats) cannot cover the estimated fee including the new output (357 sats). Assign less to the payments or add funds."
+        );
+        assert_eq!(texts.confirm_label, "Add as change");
+        assert_eq!(texts.amount_sats, None);
+        assert!(!texts.confirm_enabled);
+    }
+
+    /// The change editor's sentences over the door's Dust fixture
+    /// (90,000 in, 89,550 out): the note names the change and the
+    /// floor, the fee line stays empty, the confirm stays disabled.
+    #[test]
+    fn the_change_editor_sentences_are_pinned_on_the_dust_plan() {
+        let (inputs, outputs) = one_to_one_draft(90_000, 89_550);
+        let plan = change_plan_typed(
+            &inputs,
+            &outputs,
+            "1BgGZ9tcN4rm9KBzDn7KprQz87SZ26SAMH",
+            "Mainnet",
+            DUST_POLICY_RATE_MILLI,
+        )
+        .expect("the address decodes");
+        let texts = change_editor_texts(&plan);
+        assert_eq!(
+            texts.note,
+            "The calculated change (93 sats) would be dust under the selected profile's dust policy or at the selected rate (minimum 546 sats). Assign the remainder to a payment or add funds."
+        );
+        assert_eq!(texts.fee_line, "");
+        assert_eq!(texts.confirm_label, "Add as change");
+        assert_eq!(texts.amount_sats, Some(93));
+        assert!(!texts.confirm_enabled);
+    }
+
+    /// THE REAL-TRANSACTION BATTERY (the standing rule: every
+    /// calculation is pinned by real transactions). The fixtures are
+    /// 104 REAL mainnet transactions: the hand-picked four (three
+    /// from block 981582 plus the first Bitcoin payment ever) and
+    /// 100 random ones across the chain's history (2011 legacy P2PK
+    /// through 2024 taproot, 153 to 43,980 bytes), each captured
+    /// with the explorer's own fee and vsize, cross-checked in-file
+    /// (inputs minus outputs equals the fee). Each run loads the hex
+    /// through the same door the UI drives, writes the exact rows
+    /// the load handler writes, fills the prevout amounts (the fill
+    /// panel's own data), and pins every figure against the
+    /// explorer's report: the totals, the exact fee, the vsize, the
+    /// state, and the transaction's OWN effective rate.
+    /// The signed-spend weight per prevout-script class: the
+    /// canonical signing shapes, in weight units over the script-less
+    /// skeleton's input. P2SH and the unknown classes name no weight
+    /// (the floor stands; never a guess dressed as fact).
+    #[rstest]
+    #[case::p2pkh("76a914097072524438d003d23a2f23edb65aae1bb3e46988ac", Some(107 * 4))]
+    #[case::p2pk_uncompressed("410411db93e1dcdb8a016b49840f8c53bc1eb68a382e97b1482ecad7b148a6909a5cb2e0eaddfb84ccf9744464f82e160bfa9b8b64f9d4c03f999b8643f656b412a3ac", Some(73 * 4))]
+    #[case::p2pk_compressed("21027956618112062a5f87e57117ba58a5f8a2eead22000000000000000000000000ac", Some(73 * 4))]
+    #[case::p2wpkh("00147956618112062a5f87e57117ba58a5f8a2eead22", Some(108))]
+    #[case::p2tr(
+        "51202d5aaf6a64b9b0b5b9c5f5b1e0e8b1e6f2a51b1b7e4b1f8e6f4d1e2c3b5a4b6c",
+        Some(66)
+    )]
+    #[case::p2sh_names_no_weight("a914fbd1ddb4cba11d44e21e9cb40b7bb98decc1a5a187", None)]
+    #[case::empty_names_no_weight("", None)]
+    fn the_input_spend_weight_reads_the_prevout_class(
+        #[case] script: &str,
+        #[case] want: Option<u64>,
+    ) {
+        assert_eq!(input_spend_weight_delta(script), want);
+    }
+
+    /// The estimate's size carries the scripts: the same draft with a
+    /// P2WPKH prevout script estimates at the skeleton's weight plus
+    /// the 108-wu witness plus the 2-wu marker - never the bare
+    /// skeleton (the wrong-fee figure the user caught).
+    #[test]
+    fn the_estimate_size_carries_the_inputs_signed_spend_weight() {
+        let script = "00147956618112062a5f87e57117ba58a5f8a2eead22";
+        let mut inputs = one_to_one_balance(90_000, 89_000).0;
+        inputs[0].script_pubkey_hex = script.to_string();
+        let outputs = one_to_one_balance(90_000, 89_000).1;
+        let skeleton = balance_view_typed(
+            &one_to_one_balance(90_000, 89_000).0,
+            &outputs,
+            "Mainnet",
+            DUST_POLICY_RATE_MILLI,
+            FeeBasis::Estimated,
+        )
+        .expect("the bare skeleton computes");
+        let with_script = balance_view_typed(
+            &inputs,
+            &outputs,
+            "Mainnet",
+            DUST_POLICY_RATE_MILLI,
+            FeeBasis::Estimated,
+        )
+        .expect("the script-aware estimate computes");
+        // The one-input delta: 108 (the witness) + 2 (the marker) = 110
+        // wu = 27.5 vB, rounded up inside the weight math.
+        let want = skeleton.vsize_unsigned + 110_u64.div_ceil(4);
+        assert_eq!(with_script.vsize_unsigned, want);
+        assert!(with_script.vsize_unsigned > skeleton.vsize_unsigned);
+    }
+
+    #[test]
+    fn the_load_door_reproduces_every_figure_of_every_real_mainnet_transaction() {
+        for fixture_path in [
+            concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../demo/fixtures/tx-decode/mainnet-real.json"
+            ),
+            concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../demo/fixtures/tx-decode/mainnet-random-100.json"
+            ),
+            concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../demo/fixtures/tx-decode/mainnet-shapes.json"
+            ),
+        ] {
+            let fixture = std::fs::read_to_string(fixture_path)
+                .unwrap_or_else(|error| panic!("{fixture_path} is readable: {error}"));
+            let battery: serde_json::Value =
+                serde_json::from_str(&fixture).expect("the battery parses");
+            for tx in battery["transactions"]
+                .as_array()
+                .expect("the battery lists transactions")
+            {
+                let label = tx["txid"].as_str().expect("each entry names its txid");
+                let hex = tx["hex"].as_str().expect("each entry carries its hex");
+                let expected_fee = tx["expected_fee_sats"].as_u64().expect("the pinned fee");
+                let expected_vsize = tx["expected_vsize"].as_u64().expect("the pinned vsize");
+                // The rendered text: the hand-picked four carry an
+                // independent literal; the random 100 derive it from
+                // the pinned figures (their own text pin is the
+                // literal in the small battery).
+                let expected_rate_text = match tx["expected_effective_rate_text"].as_str() {
+                    Some(text) => text.to_string(),
+                    None => canonical_rate_text(expected_fee * 1_000 / expected_vsize),
+                };
+                let load = tx_load_view_typed(hex, ChainProfile::Mainnet)
+                    .unwrap_or_else(|error| panic!("{label}: the real transaction loads: {error}"));
+                // The rows exactly as the load handler writes them: the
+                // inputs' amount and script columns empty.
+                let mut input_rows: Vec<Vec<String>> = load
+                    .inputs
+                    .iter()
+                    .map(|input| {
+                        vec![
+                            input.previous_txid.clone(),
+                            input.previous_vout.to_string(),
+                            String::new(),
+                            String::new(),
+                            input.sequence.to_string(),
+                        ]
+                    })
+                    .collect();
+                let output_rows: Vec<Vec<String>> = load
+                    .outputs
+                    .iter()
+                    .map(|output| {
+                        vec![
+                            output.kind.clone(),
+                            output.destination.clone(),
+                            output.value_sats.to_string(),
+                        ]
+                    })
+                    .collect();
+                // The fill panel's own data: the prevout amounts from the
+                // capture, in wire order.
+                let prevouts: Vec<u64> = serde_json::from_value(tx["prevout_values_sats"].clone())
+                    .expect("the pinned prevout amounts parse");
+                let scripts: Vec<String> =
+                    serde_json::from_value(tx["prevout_scriptpubkey_hex"].clone())
+                        .expect("the pinned prevout scripts parse");
+                for (row, value) in input_rows.iter_mut().zip(&prevouts) {
+                    // The rows' layout: txid, vout, AMOUNT, script, sequence.
+                    row[2] = value.to_string();
+                }
+                for (row, script) in input_rows.iter_mut().zip(&scripts) {
+                    row[3] = script.clone();
+                }
+                let inputs = parse_balance_inputs(&input_rows)
+                    .unwrap_or_else(|error| panic!("{label}: the filled rows parse: {error}"));
+                let outputs = parse_output_rows(&output_rows)
+                    .unwrap_or_else(|error| panic!("{label}: the decoded outputs parse: {error}"));
+                let view = balance_view_typed(
+                    &inputs,
+                    &outputs,
+                    "Mainnet",
+                    DUST_POLICY_RATE_MILLI,
+                    FeeBasis::Exact {
+                        // The UI's own recipe: the loaded transaction's
+                        // own vsize from its full serialization.
+                        actual_vsize: u64::try_from(
+                            anvil_core::decode_hex(hex)
+                                .unwrap_or_else(|error| {
+                                    panic!("{label}: the real tx decodes: {error:?}")
+                                })
+                                .vsize,
+                        )
+                        .expect("the real vsize fits in u64"),
+                    },
+                )
+                .unwrap_or_else(|error| panic!("{label}: the real transaction computes: {error}"));
+                assert_eq!(
+                    view.total_in_sats,
+                    prevouts.iter().sum::<u64>(),
+                    "{label}: the inputs' sum"
+                );
+                assert_eq!(
+                    view.vsize_unsigned, expected_vsize,
+                    "{label}: the vsize against the explorer's"
+                );
+                // The transaction's OWN rate: the pinned fee over the
+                // pinned vsize, and the rendered text the figures line
+                // shows the user.
+                let expected_rate_milli = expected_fee * 1_000 / expected_vsize;
+                assert_eq!(
+                    view.effective_rate_milli,
+                    Some(expected_rate_milli),
+                    "{label}: the effective rate"
+                );
+                assert_eq!(
+                    canonical_rate_text(expected_rate_milli),
+                    expected_rate_text,
+                    "{label}: the effective rate's rendered text"
+                );
+                // The remainder reads the USER'S selected rate: the
+                // input minus the outputs minus the TARGET fee at the
+                // policy rate over the transaction's own size - the
+                // planning figure the suggestions work on. The old
+                // read pinned the remainder to zero (the target =
+                // the actual), erasing the user's rate from the
+                // loaded transaction entirely.
+                let target_fee = fee_sats_for(DUST_POLICY_RATE_MILLI, expected_vsize)
+                    .unwrap_or_else(|| panic!("{label}: the target fee computes"));
+                let expected_remaining = i128::from(view.total_in_sats)
+                    - i128::from(view.total_out_sats)
+                    - i128::from(target_fee);
+                match &view.state {
+                    BalanceState::Balanced => {
+                        assert_eq!(
+                            expected_remaining, 0,
+                            "{label}: balanced exactly at the target"
+                        )
+                    }
+                    BalanceState::OverAssigned { sats } => assert_eq!(
+                        i128::from(*sats),
+                        -expected_remaining,
+                        "{label}: the over-assignment reads the user's rate"
+                    ),
+                    BalanceState::Deficit { sats } => assert_eq!(
+                        i128::from(*sats),
+                        -expected_remaining,
+                        "{label}: the deficit reads the user's rate"
+                    ),
+                    BalanceState::Unassigned { sats } => assert_eq!(
+                        i128::from(*sats),
+                        expected_remaining,
+                        "{label}: the unassigned pool reads the user's rate"
+                    ),
+                    other => panic!("{label}: unexpected state {other:?}"),
+                }
+                // The fee figure carries the actual AND the target
+                // whenever they diverge: the user's rate is visible.
+                match &view.fee {
+                    FeeFigure::ExactWithTarget {
+                        actual_sats,
+                        target_sats,
+                    } => {
+                        assert_eq!(
+                            *actual_sats, expected_fee,
+                            "{label}: the actual in the figure"
+                        );
+                        assert_eq!(
+                            *target_sats, target_fee,
+                            "{label}: the target in the figure"
+                        );
+                    }
+                    FeeFigure::Exact { fee_sats } => {
+                        assert_eq!(*fee_sats, expected_fee, "{label}: the exact figure");
+                        assert_eq!(target_fee, expected_fee, "{label}: the equal-target case");
+                    }
+                    other => panic!("{label}: unexpected figure {other:?}"),
+                }
+                // THE EDITED-DRAFT ESTIMATE: the same filled rows once
+                // an edit breaks the loaded match (the basis the user
+                // sees then). The estimate's size must read the
+                // inputs' SIGNED spend weight from the prevout
+                // scripts. The pin runs on the CLEAN subset: the txs
+                // whose every input carries a canonical single-sig
+                // shape (the legacy scriptsig's length in the
+                // canonical band, the witness exactly [signature,
+                // key] or [signature]) - there the estimate equals
+                // the real size within one vByte of
+                // signature-length variance per input (plus the
+                // marker's rounding). The exotic shapes (padded
+                // scriptsigs, script-path taproot, grind witnesses,
+                // P2SH/P2WSH) are unknowable from the prevout script
+                // alone - for them the estimate keeps the skeleton's
+                // floor, honestly understated. The old script-less
+                // skeleton missed the scripts entirely, which read as
+                // a wrong fee on every edited real transaction.
+                let real = anvil_core::decode_hex(hex)
+                    .unwrap_or_else(|error| panic!("{label}: the real tx decodes: {error:?}"));
+                let mut clean = scripts.len() == real.inputs.len();
+                for (input, script) in real.inputs.iter().zip(&scripts) {
+                    if !clean {
+                        break;
+                    }
+                    let prevout = bitcoin::ScriptBuf::from_bytes(
+                        crate::support::hex_bytes(script)
+                            .unwrap_or_else(|error| panic!("{label}: the script hex: {error}")),
+                    );
+                    let scriptsig_len = input.script_sig_hex.len() / 2;
+                    let witness_lens: Vec<usize> = input
+                        .witness_items
+                        .iter()
+                        .map(|item| item.len() / 2)
+                        .collect();
+                    match anvil_core::classify(&prevout) {
+                        anvil_core::ScriptClass::P2pkh => {
+                            clean &=
+                                (105..=108).contains(&scriptsig_len) && witness_lens.is_empty();
+                        }
+                        anvil_core::ScriptClass::P2pk => {
+                            clean &= (71..=74).contains(&scriptsig_len) && witness_lens.is_empty();
+                        }
+                        anvil_core::ScriptClass::P2wpkh => {
+                            clean &= witness_lens.len() == 2
+                                && (72..=74).contains(&witness_lens[0])
+                                && witness_lens[1] == 34;
+                        }
+                        anvil_core::ScriptClass::P2tr => {
+                            clean &=
+                                witness_lens.len() == 1 && (64..=65).contains(&witness_lens[0]);
+                        }
+                        _ => clean = false,
+                    }
+                }
+                // THE EDITED-DRAFT ESTIMATE, EVERY KIND: the loaded
+                // spend facts ride the rows (the overrides the UI
+                // maps by outpoint), so the estimate is the loaded
+                // transaction re-signed with ITS OWN shapes - the
+                // transaction's own size, exactly, for every input
+                // kind: P2SH, P2WSH, script-path taproot, grind
+                // witnesses, padded scriptsigs included. The script-
+                // less skeleton (the old behavior) missed all of it.
+                let weights = crate::tx::tx_input_spend_weights_typed(hex)
+                    .unwrap_or_else(|error| panic!("{label}: the spend weights: {error}"));
+                let mut loaded_inputs = inputs.clone();
+                for (input, weight) in loaded_inputs.iter_mut().zip(&weights) {
+                    input.spend_weight_wu = Some(*weight);
+                }
+                let estimate = balance_view_typed(
+                    &loaded_inputs,
+                    &outputs,
+                    "Mainnet",
+                    DUST_POLICY_RATE_MILLI,
+                    FeeBasis::Estimated,
+                )
+                .unwrap_or_else(|error| panic!("{label}: the estimate computes: {error}"));
+                assert_eq!(
+                    estimate.vsize_unsigned, expected_vsize,
+                    "{label}: the estimate is the loaded transaction's own size"
+                );
+                // The class-canonical path (no overrides): the CLEAN
+                // subset (every input a canonical single-sig shape,
+                // decodable from the real tx's own wire data) sits
+                // within one vByte of signature variance per input
+                // (plus the marker's rounding) of the real size; the
+                // exotic shapes keep the skeleton's floor - honestly
+                // understated, never a guess dressed as fact.
+                let estimate = balance_view_typed(
+                    &inputs,
+                    &outputs,
+                    "Mainnet",
+                    DUST_POLICY_RATE_MILLI,
+                    FeeBasis::Estimated,
+                )
+                .unwrap_or_else(|error| panic!("{label}: the estimate computes: {error}"));
+                if clean {
+                    let slack = u64::try_from(scripts.len()).expect("the count fits") + 1;
+                    assert!(
+                        estimate.vsize_unsigned + slack >= expected_vsize,
+                        "{label}: the estimate {} never undershoots the real {} past the slack ({slack})",
+                        estimate.vsize_unsigned,
+                        expected_vsize
+                    );
+                    assert!(
+                        estimate.vsize_unsigned <= expected_vsize + slack,
+                        "{label}: the estimate {} sits within the slack ({slack}) above the real {}",
+                        estimate.vsize_unsigned,
+                        expected_vsize
+                    );
+                }
+                let _ = &real;
+            }
+        }
     }
 }

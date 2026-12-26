@@ -160,7 +160,7 @@ pub fn sighash_verify_report(
         ),
     };
     let outcome = format!(
-        "Input {input_index}, algorithm {algorithm}: {}.",
+        "Input #{input_index}, algorithm {algorithm}: {}.",
         badge.label
     );
     InspectionReport {

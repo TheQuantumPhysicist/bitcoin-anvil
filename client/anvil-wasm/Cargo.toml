@@ -40,6 +40,7 @@ web-sys = { workspace = true, features = [
   "Headers",
   "Request",
   "RequestInit",
+  "RequestRedirect",
   "Response",
   "Window",
   "console",

@@ -85,10 +85,7 @@ pub fn bytewords_minimal_decode(body: &str) -> Result<Zeroizing<Vec<u8>>, SeedQr
     for pair in body.as_bytes().as_chunks::<2>().0 {
         let Some(byte) = byte_from_minimal(pair) else {
             return Err(SeedQrRefusal::UrBody {
-                detail: format!(
-                    "the pair {:?} is not a valid bytewords minimal word",
-                    core::str::from_utf8(pair).unwrap_or_default()
-                ),
+                detail: "a pair is not a valid bytewords minimal word".into(),
             });
         };
         bytes.push(byte);

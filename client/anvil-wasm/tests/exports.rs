@@ -140,7 +140,7 @@ fn output_type(script_hex: &str, profile: ChainProfile) -> String {
         &tx_decode_typed(&tx_with_output(script_hex)).unwrap(),
         profile,
     );
-    evidence_row_value(&report, "Output 0", "Type")
+    evidence_row_value(&report, "Output #0", "Type")
 }
 
 // --- tx decode -------------------------------------------------------------
@@ -170,7 +170,7 @@ fn decode_fixture_matches_its_expected_facts() {
     // displayed value comes from the decoded bytes, pinned by the
     // committed vector.
     assert_eq!(
-        evidence_row_value(&report, "Output 0", "Value"),
+        evidence_row_value(&report, "Output #0", "Value"),
         expected["outs"][0]["value_sats"].as_str().unwrap()
     );
 }
@@ -188,7 +188,7 @@ fn decode_fixture_output_names_its_type_and_address() {
     );
     assert_eq!(report.evidence.len(), 2, "one group per input and output");
     assert_eq!(
-        evidence_row_value(&report, "Output 0", "Type"),
+        evidence_row_value(&report, "Output #0", "Type"),
         "P2PKH - 1runeksijzfVxyrpiyCY2LCBvYsSiFsCm (the address under Mainnet)"
     );
 }
@@ -203,7 +203,7 @@ fn decode_addresses_rederive_under_the_profile() {
         ChainProfile::Testnet3,
     );
     assert_eq!(
-        evidence_row_value(&report, "Output 0", "Type"),
+        evidence_row_value(&report, "Output #0", "Type"),
         "P2PKH - mgNs5hqrXmRvH5TUYHwaMwYX3v9aPQwvXn (the address under Testnet3)"
     );
     let report = tx_decode_report(
@@ -211,7 +211,7 @@ fn decode_addresses_rederive_under_the_profile() {
         ChainProfile::Xbt,
     );
     assert_eq!(
-        evidence_row_value(&report, "Output 0", "Type"),
+        evidence_row_value(&report, "Output #0", "Type"),
         "P2PKH - 1runeksijzfVxyrpiyCY2LCBvYsSiFsCm (the address under Xbt)"
     );
 }
@@ -292,7 +292,7 @@ fn witnessed_input_shows_its_stack_size() {
         ChainProfile::Mainnet,
     );
     assert_eq!(
-        evidence_row_value(&report, "Input 0", "Witness stack"),
+        evidence_row_value(&report, "Input #0", "Witness stack"),
         "2 items"
     );
     // The legacy fixture's input carries no witness stack and names
@@ -304,7 +304,7 @@ fn witnessed_input_shows_its_stack_size() {
     let input_group = legacy
         .evidence
         .iter()
-        .find(|group| group.label == "Input 0")
+        .find(|group| group.label == "Input #0")
         .expect("the fixture's input group");
     assert!(
         !input_group
@@ -595,7 +595,7 @@ fn authorization_rows_pin_the_signed_fixture_money_facts() {
             .unwrap_or_else(|| panic!("no {label:?} row"))
     };
     assert_eq!(row("Previous output (sats)"), "100000000");
-    assert_eq!(row("Output 0 (sats)"), "99900000");
+    assert_eq!(row("Output #0 (sats)"), "99900000");
     assert_eq!(row("Total outputs (sats)"), "99900000");
 }
 
@@ -783,9 +783,12 @@ fn psbt_inspect_reports_inputs_and_outputs() {
         fixture("tx-build-sign/build-unsigned-p2pkh.json")["input"]["spend_address"]
             .as_str()
             .unwrap();
-    assert_eq!(evidence_row_value(&shaped, "Output 0", "Value"), "99900000");
     assert_eq!(
-        evidence_row_value(&shaped, "Output 0", "Address"),
+        evidence_row_value(&shaped, "Output #0", "Value"),
+        "99900000"
+    );
+    assert_eq!(
+        evidence_row_value(&shaped, "Output #0", "Address"),
         spend_address
     );
 }

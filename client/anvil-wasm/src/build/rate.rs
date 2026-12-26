@@ -29,17 +29,19 @@ pub const fn sat_per_vbyte_to_milli(sats_per_vbyte: u64) -> u64 {
 /// minimum (0.001 sats/vByte is one milli).
 pub const CUSTOM_RATE_FLOOR_MILLI: u64 = 1;
 
-/// The stepper's step on the milli basis: one click or one arrow key
-/// moves the chosen rate 0.1 sats/vByte (100 milli).
+/// The stepper's plain step on the milli basis: one click or one
+/// arrow moves the chosen rate 0.1 sats/vByte (100 milli). The
+/// Shift-hold is the coarse one (1 sats/vByte = 1,000 milli).
 pub const CUSTOM_RATE_STEP_MILLI: u64 = 100;
+pub const CUSTOM_RATE_COARSE_STEP_MILLI: u64 = 1_000;
 
 /// One stepper step up from the held rate, clamped to the cap: a
 /// step that would land above 1,000 sats/vByte lands on it. The
 /// clamp is an if, not `Ord::min`: the method is only
 /// conditionally const on this toolchain, and a const fn cannot
 /// call it yet.
-pub const fn step_rate_up_milli(held_milli: u64) -> u64 {
-    let stepped = held_milli.saturating_add(CUSTOM_RATE_STEP_MILLI);
+pub const fn step_rate_up_milli(held_milli: u64, step_milli: u64) -> u64 {
+    let stepped = held_milli.saturating_add(step_milli);
     if stepped > CUSTOM_RATE_CAP_MILLI {
         CUSTOM_RATE_CAP_MILLI
     } else {
@@ -50,8 +52,8 @@ pub const fn step_rate_up_milli(held_milli: u64) -> u64 {
 /// One stepper step down from the held rate, clamped to the floor:
 /// a step that would land below 0.001 sats/vByte lands on it. The
 /// clamp is an if, not `Ord::max` (see step_rate_up_milli).
-pub const fn step_rate_down_milli(held_milli: u64) -> u64 {
-    let stepped = held_milli.saturating_sub(CUSTOM_RATE_STEP_MILLI);
+pub const fn step_rate_down_milli(held_milli: u64, step_milli: u64) -> u64 {
+    let stepped = held_milli.saturating_sub(step_milli);
     if stepped < CUSTOM_RATE_FLOOR_MILLI {
         CUSTOM_RATE_FLOOR_MILLI
     } else {
@@ -73,9 +75,12 @@ pub const fn can_step_rate_down(held_milli: u64) -> bool {
 
 /// The one refusal sentence for a rate outside the bounds: the field
 /// and the door share it, so they can never disagree about the rule.
+/// The cap is labeled a product guardrail: it is Anvil's own sane
+/// bound, not a network or consensus rule.
 pub fn rate_bounds_message() -> String {
     format!(
-        "A whole number or up to three decimals, 0.001 to {} sats/vByte.",
+        "A whole number or up to three decimals, 0.001 to {} sats/vByte. The {} sats/vByte cap is a product guardrail, not a network rule.",
+        crate::support::grouped(CUSTOM_RATE_CAP_SAT_PER_VBYTE),
         crate::support::grouped(CUSTOM_RATE_CAP_SAT_PER_VBYTE)
     )
 }
@@ -239,10 +244,7 @@ mod tests {
     #[case(u64::MAX)]
     fn a_milli_rate_outside_the_bounds_is_refused(#[case] rate_milli: u64) {
         let error = validate_rate_milli(rate_milli).expect_err("outside the bounds");
-        assert_eq!(
-            error.detail,
-            "A whole number or up to three decimals, 0.001 to 1,000 sats/vByte."
-        );
+        assert_eq!(error.detail, rate_bounds_message());
     }
 
     #[rstest]
@@ -304,7 +306,10 @@ mod tests {
         #[case] want_milli: u64,
         #[case] want_canonical: &str,
     ) {
-        assert_eq!(step_rate_up_milli(held_milli), want_milli);
+        assert_eq!(
+            step_rate_up_milli(held_milli, CUSTOM_RATE_STEP_MILLI),
+            want_milli
+        );
         assert_eq!(canonical_rate_text(want_milli), want_canonical);
     }
 
@@ -325,7 +330,10 @@ mod tests {
         #[case] want_milli: u64,
         #[case] want_canonical: &str,
     ) {
-        assert_eq!(step_rate_down_milli(held_milli), want_milli);
+        assert_eq!(
+            step_rate_down_milli(held_milli, CUSTOM_RATE_STEP_MILLI),
+            want_milli
+        );
         assert_eq!(canonical_rate_text(want_milli), want_canonical);
     }
 
@@ -348,19 +356,41 @@ mod tests {
 
     /// The policy rate 3 walked to both bounds by repeated steps:
     /// down-steps land on the floor (0.001) and stop there, and
-    /// up-steps retrace to the cap (1000) and stop there.
+    /// up-steps retrace to the cap (1000) and stop there. The FINE
+    /// step (the buttons' Shift step) walks the same bounds.
     #[test]
     fn repeated_steps_walk_the_whole_bounds_range() {
         let mut rate = 3_000;
         while can_step_rate_down(rate) {
-            rate = step_rate_down_milli(rate);
+            rate = step_rate_down_milli(rate, CUSTOM_RATE_STEP_MILLI);
         }
         assert_eq!(rate, CUSTOM_RATE_FLOOR_MILLI);
         assert_eq!(canonical_rate_text(rate), "0.001");
         while can_step_rate_up(rate) {
-            rate = step_rate_up_milli(rate);
+            rate = step_rate_up_milli(rate, CUSTOM_RATE_STEP_MILLI);
         }
         assert_eq!(rate, CUSTOM_RATE_CAP_MILLI);
         assert_eq!(canonical_rate_text(rate), "1000");
+    }
+
+    /// The COARSE step (the buttons' plain 1-sat/vByte step) walks
+    /// the same bounds; from the policy rate 3, four coarse down-steps
+    /// land on the floor and the up-steps retrace to the cap.
+    #[test]
+    fn coarse_steps_walk_the_bounds_in_one_sat_moves() {
+        let mut rate = 3_000;
+        while can_step_rate_down(rate) {
+            rate = step_rate_down_milli(rate, CUSTOM_RATE_COARSE_STEP_MILLI);
+        }
+        assert_eq!(rate, CUSTOM_RATE_FLOOR_MILLI);
+        while can_step_rate_up(rate) {
+            rate = step_rate_up_milli(rate, CUSTOM_RATE_COARSE_STEP_MILLI);
+        }
+        assert_eq!(rate, CUSTOM_RATE_CAP_MILLI);
+        // A coarse step from 3 lands exactly on the integer, canonically.
+        assert_eq!(
+            canonical_rate_text(step_rate_up_milli(2_000, CUSTOM_RATE_COARSE_STEP_MILLI)),
+            "3"
+        );
     }
 }

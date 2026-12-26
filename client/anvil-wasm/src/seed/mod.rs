@@ -92,6 +92,7 @@ pub mod preset;
 pub mod qr;
 
 use crate::error::WasmError;
+use crate::report::{Badge, BadgeKind, InspectionReport, Row, Verdict};
 use anvil_chain::ChainProfile;
 use anvil_sign::derive_xprv;
 use bip39::{Language, Mnemonic};
@@ -711,19 +712,79 @@ fn generate_mnemonic_from_parts(
     }
 }
 
-/// Checks a mnemonic's syntax and checksum. Verdict copy lives in the
-/// UI; this returns the engine's facts only. `checksum_ok` is true
+/// The import report carries counts, never the submitted words.
+pub fn mnemonic_inspection_typed(words: Vec<String>) -> InspectionReport {
+    let check = mnemonic_check(&words);
+    let count = check.word_count;
+    let mut rows = vec![Row::text("Word count", count.to_string())];
+    let rejected = || Badge::new(BadgeKind::Rejected, "Not a valid mnemonic");
+    let (badge, conclusion, reason, next_action) = if check.valid {
+        (
+            Badge::new(BadgeKind::Verified, "Checksum valid"),
+            format!("The phrase parses as a valid BIP 39 mnemonic of {count} words."),
+            "The word list, the word count and the checksum were verified locally; nothing left this page.",
+            "The workbench derives from this phrase now; the passphrase below applies explicitly, or correct the words first.",
+        )
+    } else if !is_bip39_word_count(count) {
+        (
+            rejected(),
+            format!(
+                "A BIP 39 mnemonic holds 12, 15, 18, 21 or 24 words; this phrase holds {count}."
+            ),
+            "The checksum could not be checked: the word count is not one a BIP 39 mnemonic has.",
+            "Enter the words in order, separated by spaces; everything you typed is still in place.",
+        )
+    } else {
+        let unknown = words.iter().filter(|word| !word_known_typed(word)).count();
+        if unknown > 0 {
+            rows.push(Row::text(
+                "Words not in the BIP 39 English word list",
+                unknown.to_string(),
+            ));
+            (
+                rejected(),
+                format!(
+                    "The phrase is not a valid BIP 39 mnemonic: {unknown} word(s) are not in the BIP 39 English word list."
+                ),
+                "The word count fits, so each word was checked against the word list first; the checksum is only checked once every word is known.",
+                "Open Review words: every unknown word's row is named. Correct the words; everything you typed is still in place.",
+            )
+        } else {
+            (rejected(), "The phrase is not a valid BIP 39 mnemonic: every word is in the word list, but the checksum fails, so the phrase's structure is wrong.".into(),
+            "The checksum is computed over the whole phrase, so a failed checksum names no wrong word; there is no such thing as one wrong word for a checksum.",
+            "Check the words' order and spelling against your backup, or open Review words to compare them one by one. Everything you typed is still in place.")
+        }
+    };
+    InspectionReport {
+        heading: "Mnemonic check".into(),
+        badge,
+        rows,
+        evidence: vec![],
+        verdict: Verdict {
+            conclusion,
+            reason: reason.into(),
+            evidence: vec![],
+            next_action: next_action.into(),
+        },
+    }
+}
+
+/// Checks a mnemonic's syntax and checksum. `checksum_ok` is true
 /// only when the words were checkable (known words, supported count)
 /// AND the checksum passed; a phrase with an unknown word or a bad
 /// count lands false without the checksum ever being computed.
 pub fn mnemonic_check_typed(words: Vec<String>) -> MnemonicCheck {
+    mnemonic_check(&words)
+}
+
+fn mnemonic_check(words: &[String]) -> MnemonicCheck {
     let phrase = words.join(" ");
     let words_ok =
         Mnemonic::parse_in_normalized_without_checksum_check(Language::English, &phrase).is_ok();
     let valid = Mnemonic::parse_in_normalized(Language::English, &phrase).is_ok();
     MnemonicCheck {
         valid,
-        word_count: observation_count(&words),
+        word_count: observation_count(words),
         checksum_ok: words_ok && valid,
     }
 }
@@ -1204,6 +1265,15 @@ fn bip48_path_view(path: anvil_keys::bip48::Bip48Path) -> Bip48PathView {
             .map(|version| version.to_string())
             .collect(),
     }
+}
+
+/// Compare the same NFKD text that BIP 39 uses, without trimming whitespace.
+pub fn passphrase_changes_wallet(previous_raw: &str, draft_raw: &str) -> bool {
+    let mut previous = std::borrow::Cow::Borrowed(previous_raw);
+    let mut draft = std::borrow::Cow::Borrowed(draft_raw);
+    Mnemonic::normalize_utf8_cow(&mut previous);
+    Mnemonic::normalize_utf8_cow(&mut draft);
+    previous != draft
 }
 
 #[cfg(test)]

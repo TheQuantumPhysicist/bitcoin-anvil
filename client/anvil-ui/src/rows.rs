@@ -64,6 +64,11 @@ pub struct HintFollow {
     pub target: usize,
     /// Option label → the hint the followed field shows.
     pub hints: &'static [(&'static str, &'static str)],
+    /// Option label → the followed field's LABEL override (a choice
+    /// whose column means something else: OP_RETURN's "Destination"
+    /// is hex data). A non-matching choice restores the field's own
+    /// default name.
+    pub labels: &'static [(&'static str, &'static str)],
 }
 
 /// A row cell's persistence gate (the round-20 secret-persistence
@@ -388,13 +393,13 @@ fn renumber(container: &Element, spec: &GroupSpec) {
 }
 
 /// One row's stamp text: the group's noun, capitalized, with its
-/// zero-based position ("Input 0"), plus the row's tag when it
-/// carries one ("Output 1 \u{b7} change"). Pure, so the numbering is
-/// testable without a DOM.
+/// zero-based position in the explicit # form ("Input #0"), plus the
+/// row's tag when it carries one ("Output #1 \u{b7} change"). Pure, so
+/// the numbering is testable without a DOM.
 fn row_stamp_text(spec: &GroupSpec, position: usize, tag: Option<&str>) -> String {
     match tag {
-        Some(tag) => format!("{} {position} \u{b7} {tag}", capitalized_noun(spec.noun)),
-        None => format!("{} {position}", capitalized_noun(spec.noun)),
+        Some(tag) => format!("{} #{position} \u{b7} {tag}", capitalized_noun(spec.noun)),
+        None => format!("{} #{position}", capitalized_noun(spec.noun)),
     }
 }
 
@@ -457,7 +462,7 @@ fn sync_move_buttons(row: &Element, spec: &GroupSpec, position: usize, count: us
         button.set_disabled(disabled);
         let noun = spec.noun;
         button
-            .set_attribute("aria-label", &format!("Move {noun} {position} {arrow}"))
+            .set_attribute("aria-label", &format!("Move {noun} #{position} {arrow}"))
             .ok();
     }
 }
@@ -597,6 +602,23 @@ fn sync_followed_hints(row: &Element, spec: &'static GroupSpec) {
             hint.set_text_content(Some(text));
         }
     }
+    // The label rides the same selection: the override when the
+    // choice renames the column, the field's own default name
+    // otherwise.
+    let field_name = target
+        .closest(".field")
+        .ok()
+        .flatten()
+        .and_then(|field| field.query_selector(".field-name").ok().flatten());
+    let Some(name_slot) = field_name else {
+        return;
+    };
+    let overridden = follow
+        .labels
+        .iter()
+        .find(|(label, _)| *label == selected)
+        .map(|(_, text)| *text);
+    name_slot.set_text_content(Some(overridden.unwrap_or(spec.fields[follow.target].name)));
 }
 
 /// Every row's field values, in creation order -- the single read the
@@ -854,9 +876,11 @@ fn field_el(doc: &Document, field: &RowField, value: &str) -> Element {
             label.append_child(&input).ok();
         }
     }
-    label
-        .append_child(&el_text(doc, "span", "hint", field.hint))
-        .ok();
+    if !field.hint.is_empty() {
+        label
+            .append_child(&el_text(doc, "span", "hint", field.hint))
+            .ok();
+    }
     label
 }
 
@@ -927,18 +951,18 @@ mod tests {
     /// The visible row index: zero-based (Bitcoin convention), the
     /// group's noun capitalized, re-stamped on every add/remove so a
     /// verdict's "input N" names the number the row card shows. A
-    /// tagged row's stamp carries the tag ("Output 1 \u{b7} change").
+    /// tagged row's stamp carries the tag ("Output #1 \u{b7} change").
     #[test]
     fn row_stamps_are_zero_based_capitalized() {
-        assert_eq!(row_stamp_text(&INPUT_SPEC_STAND_IN, 0, None), "Input 0");
-        assert_eq!(row_stamp_text(&INPUT_SPEC_STAND_IN, 1, None), "Input 1");
+        assert_eq!(row_stamp_text(&INPUT_SPEC_STAND_IN, 0, None), "Input #0");
+        assert_eq!(row_stamp_text(&INPUT_SPEC_STAND_IN, 1, None), "Input #1");
         assert_eq!(
             row_stamp_text(&stack_spec_stand_in(), 2, None),
-            "Stack item 2"
+            "Stack item #2"
         );
         assert_eq!(
             row_stamp_text(&INPUT_SPEC_STAND_IN, 0, Some("change")),
-            "Input 0 \u{b7} change"
+            "Input #0 \u{b7} change"
         );
     }
 

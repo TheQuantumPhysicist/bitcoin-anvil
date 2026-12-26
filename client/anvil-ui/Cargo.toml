@@ -26,6 +26,10 @@ console_error_panic_hook = { workspace = true }
 web-sys = { workspace = true, features = [
     "Event",
     "EventInit",
+    "Clipboard",
+    "ClipboardEvent",
+    "Navigator",
+    "DataTransfer",
     "EventTarget",
     "Window",
     "Location",
@@ -38,6 +42,7 @@ web-sys = { workspace = true, features = [
     "HtmlTextAreaElement",
     "HtmlButtonElement",
     "KeyboardEvent",
+    "MouseEvent",
     "NodeList",
     "Storage",
     # The Seed QR import's image leg: the canvas downscale and the

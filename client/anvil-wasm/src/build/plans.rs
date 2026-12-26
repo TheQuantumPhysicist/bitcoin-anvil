@@ -4,6 +4,7 @@
 //! and together cover the whole shortfall. Pure arithmetic over
 //! integer satoshis (D-1-5): no DOM, no state, fully unit-tested.
 
+use crate::support::grouped;
 use bitcoin::Amount;
 use bitcoin::ScriptBuf;
 use serde::Serialize;
@@ -27,6 +28,20 @@ pub struct ReductionStep {
     pub proposed_sats: u64,
 }
 
+impl ReductionStep {
+    /// The sat amount this step removes from its payment. The
+    /// planner never proposes above a payment's current amount, so
+    /// the subtraction holds; a hypothetical inverted step saturates
+    /// to no cut instead of panicking (the card shows what the plan
+    /// gives, never a negative figure).
+    pub const fn cut_sats(&self) -> u64 {
+        match self.current_sats.checked_sub(self.proposed_sats) {
+            Some(cut) => cut,
+            None => 0,
+        }
+    }
+}
+
 /// One combined plan: the reductions over several payments that
 /// together cover the full shortfall. The steps are in transaction
 /// order, and their reductions sum to exactly the shortfall (a plan
@@ -34,6 +49,57 @@ pub struct ReductionStep {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ReductionPlan {
     pub steps: Vec<ReductionStep>,
+}
+
+/// One step's rendered line on the plan card: the payment's label,
+/// the amount before and after, and the cut. Every field is the
+/// line's final text; the UI only stamps it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlanStepView {
+    pub label: String,
+    pub delta: String,
+    pub cut: String,
+}
+
+/// One plan card's rendered strings: the title, the step lines, the
+/// total, and the Apply button's accessible label. Composed once
+/// here so the tests pin the card's exact words; the UI only
+/// renders them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlanCardView {
+    pub title: String,
+    pub steps: Vec<PlanStepView>,
+    pub total: String,
+    pub apply_aria: String,
+}
+
+/// One combined plan's card strings over the shortfall it covers.
+/// The figures are the plan's own exact satoshis, grouped for the
+/// display only (D-1-5: the value stays the integer).
+pub fn plan_card_view(shortfall_sats: u64, plan: &ReductionPlan) -> PlanCardView {
+    let steps = plan
+        .steps
+        .iter()
+        .map(|step| PlanStepView {
+            label: format!("Output #{}", step.index),
+            delta: format!(
+                "{} \u{2192} {} sats",
+                grouped(step.current_sats),
+                grouped(step.proposed_sats)
+            ),
+            cut: format!("-{} sats", grouped(step.cut_sats())),
+        })
+        .collect();
+    PlanCardView {
+        title: format!("Reduce {} payments", plan.steps.len()),
+        steps,
+        total: format!("Total reduction: {} sats", grouped(shortfall_sats)),
+        apply_aria: format!(
+            "Reduce {} payments, covering the full {} sat shortfall",
+            plan.steps.len(),
+            grouped(shortfall_sats)
+        ),
+    }
 }
 
 /// The planner's outcome, typed so no caller peels an Option or a
@@ -233,14 +299,8 @@ pub struct RemovalFacts {
     pub fee_without_last_sats: u64,
 }
 
-/// The last payment's end state: the honest end when the payments
-/// ALONE exceed the inputs, or the no-card outcome. `None` means the
-/// rows carry the story (the last row's own honest line), no
-/// end-state sentence renders beneath them. An Address payment that
-/// EXISTS and whose removal still leaves the draft short is the
-/// honest end: the payments alone exceed the inputs by the
-/// uncovered amount. (No Address payment at all never reaches here:
-/// the door's caller returns the typed no-eligible note first.)
+/// This shortfall includes the smaller fee after removing the last
+/// payment. Only the current balance establishes a payment deficit.
 pub fn last_output_adjustment(facts: RemovalFacts) -> Option<LastOutputAdjustment> {
     // Signed i128 so a negative balance (the removal covers the
     // draft) rides the same arithmetic instead of saturating: every

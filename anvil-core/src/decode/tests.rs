@@ -386,3 +386,55 @@ fn overlong_varint_is_truncated() {
     raw.truncate(8); // ...followed by only 3 of its 8 value bytes.
     assert!(matches!(decode(&raw), Err(DecodeError::Truncated)));
 }
+
+/// THE REAL-TRANSACTION DECODE PIN: every entry in the batteries is
+/// a REAL mainnet transaction - the hand-picked four (three from
+/// block 981582 plus the first Bitcoin payment ever) and 100 random
+/// ones across the chain's history (2011 legacy P2PK through 2024
+/// taproot, 153 to 43,980 bytes) - captured with the block
+/// explorer's own fee and vsize. The decoder's size facts must equal
+/// the explorer's report - no input from this crate's own doors, so
+/// the crate's size math itself is what the pin holds.
+#[test]
+fn the_decoder_reproduces_the_explorers_sizes_of_every_real_transaction() {
+    for fixture_path in [
+        concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../demo/fixtures/tx-decode/mainnet-real.json"
+        ),
+        concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../demo/fixtures/tx-decode/mainnet-random-100.json"
+        ),
+    ] {
+        let fixture = std::fs::read_to_string(fixture_path)
+            .unwrap_or_else(|error| panic!("{fixture_path} is readable: {error}"));
+        let battery: serde_json::Value =
+            serde_json::from_str(&fixture).expect("the battery parses");
+        for tx in battery["transactions"]
+            .as_array()
+            .expect("the battery lists transactions")
+        {
+            let label = tx["txid"].as_str().expect("each entry names its txid");
+            let hex = tx["hex"].as_str().expect("each entry carries its hex");
+            let report = decode_hex(hex)
+                .unwrap_or_else(|error| panic!("{label}: the real transaction decodes: {error:?}"));
+            let expected_vsize = tx["expected_vsize"].as_u64().expect("the pinned vsize");
+            assert_eq!(
+                u64::try_from(report.vsize).expect("the vsize fits"),
+                expected_vsize,
+                "{label}: the decoder's vsize against the explorer's"
+            );
+            // The fee's output side: the decoder's outputs' sum equals
+            // the capture's (the prevout side lives outside the tx; the
+            // load battery pins the fee whole).
+            let outs: Vec<u64> = serde_json::from_value(tx["output_values_sats"].clone())
+                .expect("the pinned output amounts parse");
+            assert_eq!(
+                report.outputs.iter().map(|o| o.value.to_sat()).sum::<u64>(),
+                outs.iter().sum::<u64>(),
+                "{label}: the outputs' sum"
+            );
+        }
+    }
+}

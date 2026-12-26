@@ -32,12 +32,12 @@ pub struct FetchFailure {
 pub enum FailureCause {
     /// The id is not 64 hexadecimal characters: no request was sent.
     BadTxidForm,
+    RefusedDestination,
     /// HTTP 404: this explorer does not have the transaction.
     NotFound,
     /// A different HTTP status, answered by the endpoint.
     Http(u16),
-    /// No answer at all: a network failure, or the endpoint refused
-    /// the cross-origin request (CORS).
+    /// Fetch hides the distinction between network, CORS and redirect failures.
     Unreachable,
     /// The reply was text, but not a raw transaction in hex.
     NotHexReply,
@@ -52,6 +52,7 @@ impl FailureCause {
     /// ("Input 1: ...") or a failure's own name.
     pub fn line(&self) -> String {
         match self {
+            Self::RefusedDestination => "No request was sent. Enter an HTTP or HTTPS explorer address without credentials, a query, or a fragment. The page cannot verify that URL parameters are free of secrets.".into(),
             Self::BadTxidForm => "Parent transaction not fetched: its transaction id is not 64 hexadecimal characters, so no request was sent".to_string(),
             Self::NotFound => {
                 "Parent transaction not found by this explorer (HTTP 404)".to_string()
@@ -59,7 +60,7 @@ impl FailureCause {
             Self::Http(status) => {
                 format!("Parent transaction not fetched: the explorer answered HTTP {status}")
             }
-            Self::Unreachable => "Parent transaction not fetched: the endpoint could not be reached (a network failure, or the endpoint refused the cross-origin request)".to_string(),
+            Self::Unreachable => "Parent transaction not fetched: no usable response (network failure, cross-origin refusal or blocked redirect)".to_string(),
             Self::NotHexReply => "Parent transaction not fetched: the reply is not a raw transaction in hex; the endpoint may not be an explorer API".to_string(),
             Self::Unreadable => {
                 "Parent transaction not fetched: the reply could not be read".to_string()
@@ -94,7 +95,7 @@ pub fn txid_is_fetchable(txid: &str) -> bool {
 /// is named in the verdict.
 pub async fn tx_prevout_fetch_parents_typed(base_url: &str, txids: &[String]) -> ExplorerFetch {
     let mut outcome = ExplorerFetch::default();
-    let base = base_url.trim().trim_end_matches('/');
+    let base = crate::network::parse_destination_url(base_url).map(|url| url.trim_end_matches('/'));
     for txid in txids {
         let txid = txid.trim();
         if !txid_is_fetchable(txid) {
@@ -104,6 +105,13 @@ pub async fn tx_prevout_fetch_parents_typed(base_url: &str, txids: &[String]) ->
             });
             continue;
         }
+        let Ok(base) = base else {
+            outcome.failed.push(FetchFailure {
+                txid: txid.to_string(),
+                cause: FailureCause::RefusedDestination,
+            });
+            continue;
+        };
         let url = format!("{base}/tx/{txid}/hex");
         match fetch_text(&url).await {
             Ok(text) => {
@@ -136,7 +144,10 @@ pub async fn tx_prevout_fetch_parents_typed(base_url: &str, txids: &[String]) ->
 /// CORS is the endpoint's own concern and surfaces as Unreachable.
 async fn fetch_text(url: &str) -> Result<String, FailureCause> {
     let window = web_sys::window().ok_or(FailureCause::Unreachable)?;
-    let request = web_sys::Request::new_with_str(url).map_err(|_| FailureCause::Unreachable)?;
+    let init = web_sys::RequestInit::new();
+    init.set_redirect(web_sys::RequestRedirect::Error);
+    let request = web_sys::Request::new_with_str_and_init(url, &init)
+        .map_err(|_| FailureCause::Unreachable)?;
     let response_value = wasm_bindgen_futures::JsFuture::from(window.fetch_with_request(&request))
         .await
         .map_err(|_| FailureCause::Unreachable)?;
@@ -189,6 +200,18 @@ mod tests {
         assert_eq!(txid_is_fetchable(txid), fetchable, "txid: {txid:?}");
     }
 
+    #[test]
+    fn a_query_is_refused_before_fetch() {
+        let outcome = drive_to_completion(tx_prevout_fetch_parents_typed(
+            "https://example.test/api?x=1",
+            &[HEX_64.to_string()],
+        ));
+        assert_eq!(
+            outcome.failed.first().unwrap().cause,
+            FailureCause::RefusedDestination
+        );
+    }
+
     /// The door refuses a mistyped txid as a named failure WITHOUT a
     /// request: it lands in `failed` classified as a bad form, and
     /// nothing reaches `fetched`. (Only ill-formed ids run here, so
@@ -227,7 +250,7 @@ mod tests {
     )]
     #[case(
         FailureCause::Unreachable,
-        "Parent transaction not fetched: the endpoint could not be reached (a network failure, or the endpoint refused the cross-origin request)"
+        "Parent transaction not fetched: no usable response (network failure, cross-origin refusal or blocked redirect)"
     )]
     fn failure_lines_name_the_class_without_the_url(
         #[case] cause: FailureCause,

@@ -375,7 +375,15 @@ pub fn analysis_cpfp_typed(
                 continue;
             }
             linked = true;
-            let output = funding.output.get(point.vout as usize).ok_or_else(|| {
+            // usize's index: a vout beyond the target's pointer width
+            // cannot name a slot in the parent's outputs; the same
+            // honest error as an out-of-range index.
+            let vout_index = usize::try_from(point.vout).map_err(|_| {
+                ComparisonTx(WasmError::msg(format!(
+                    "Child input {index} references nonexistent parent output {point}."
+                )))
+            })?;
+            let output = funding.output.get(vout_index).ok_or_else(|| {
                 ComparisonTx(WasmError::msg(format!(
                     "Child input {index} references nonexistent parent output {point}."
                 )))

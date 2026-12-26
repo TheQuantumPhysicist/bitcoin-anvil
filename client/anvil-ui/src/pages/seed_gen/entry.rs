@@ -35,7 +35,12 @@ pub fn wire(doc: &Document) {
         listen(
             &element::<HtmlInputElement>(doc, id),
             "change",
-            move |_: web_sys::Event| reset_downstream(&doc_handle),
+            move |_: web_sys::Event| {
+                reset_downstream(&doc_handle);
+                if id == "seed-mode-import" {
+                    render_import_verdict(&doc_handle);
+                }
+            },
         );
     }
     // Entropy edits reset the stages below them: any transcript,
@@ -121,8 +126,9 @@ pub fn wire(doc: &Document) {
                 build_word_review(&doc);
                 update_word_review_states(&doc);
                 element::<HtmlElement>(&doc, "seed-word-review").set_hidden(false);
-                element::<HtmlButtonElement>(&doc, "seed-review-words")
-                    .set_text_content(Some("Hide word review"));
+                let toggle = element::<HtmlButtonElement>(&doc, "seed-review-words");
+                toggle.set_hidden(false);
+                toggle.set_text_content(Some("Hide word review"));
             }
         },
     );
@@ -441,14 +447,14 @@ fn generated_report(
 /// readonly input per word, re-masked on every fresh draw.
 fn render_word_grid(doc: &Document, words: &[String]) {
     let grid = element::<HtmlElement>(doc, "seed-words-grid");
-    grid.set_text_content(None);
+    super::clear_secret_rows(&grid);
     for (position, word) in words.iter().enumerate() {
         let cell = el(doc, "label", "seed-word-cell");
         cell.append_child(&el_text(
             doc,
             "span",
             "seed-word-num",
-            &(position + 1).to_string(),
+            &position.to_string(),
         ))
         .ok();
         let input = doc
@@ -458,7 +464,7 @@ fn render_word_grid(doc: &Document, words: &[String]) {
             .expect("an input is an input");
         input.set_type("password");
         input.set_class_name("seed-word");
-        input.set_id(&format!("seed-word-{}", position + 1));
+        input.set_id(&format!("seed-word-{position}"));
         input.set_read_only(true);
         input.set_autocomplete("off");
         input.set_attribute("spellcheck", "false").ok();
@@ -511,84 +517,12 @@ fn render_import_verdict(doc: &Document) {
         slot.set_hidden(true);
         return;
     }
-    let check = anvil_wasm::seed::mnemonic_check_typed(words.clone());
-    let count = check.word_count;
-    let report = if check.valid {
-        InspectionReport {
-            heading: "Mnemonic check".into(),
-            badge: Badge::new(BadgeKind::Verified, "Checksum valid"),
-            rows: vec![Row::text("Word count", count.to_string())],
-            evidence: vec![],
-            verdict: Verdict {
-                conclusion: format!(
-                    "The phrase parses as a valid BIP 39 mnemonic of {count} words."
-                ),
-                reason: "The word list, the word count and the checksum were verified locally; nothing left this page.".into(),
-                evidence: vec![],
-                next_action: "The workbench derives from this phrase now; the passphrase below applies explicitly, or correct the words first.".into(),
-            },
-        }
-    } else if !anvil_wasm::seed::is_bip39_word_count(count) {
-        InspectionReport {
-            heading: "Mnemonic check".into(),
-            badge: Badge::new(BadgeKind::Rejected, "Not a valid mnemonic"),
-            rows: vec![Row::text("Word count", count.to_string())],
-            evidence: vec![],
-            verdict: Verdict {
-                conclusion: format!(
-                    "A BIP 39 mnemonic holds 12, 15, 18, 21 or 24 words; this phrase holds {count}."
-                ),
-                reason: "The checksum could not be checked: the word count is not one a BIP 39 mnemonic has.".into(),
-                evidence: vec![],
-                next_action: "Enter the words in order, separated by spaces; everything you typed is still in place.".into(),
-            },
-        }
-    } else {
-        let unknown = words
-            .iter()
-            .filter(|word| !anvil_wasm::seed::word_known_typed(word))
-            .count();
-        if unknown > 0 {
-            InspectionReport {
-                heading: "Mnemonic check".into(),
-                badge: Badge::new(BadgeKind::Rejected, "Not a valid mnemonic"),
-                rows: vec![
-                    Row::text("Word count", count.to_string()),
-                    Row::text(
-                        "Words not in the BIP 39 English word list",
-                        unknown.to_string(),
-                    ),
-                ],
-                evidence: vec![],
-                verdict: Verdict {
-                    conclusion: format!(
-                        "The phrase is not a valid BIP 39 mnemonic: {unknown} word(s) are not in the BIP 39 English word list."
-                    ),
-                    reason: "The word count fits, so each word was checked against the word list first; the checksum is only checked once every word is known.".into(),
-                    evidence: vec![],
-                    next_action: "Open Review words: every unknown word's row is named. Correct the words; everything you typed is still in place.".into(),
-                },
-            }
-        } else {
-            InspectionReport {
-                heading: "Mnemonic check".into(),
-                badge: Badge::new(BadgeKind::Rejected, "Not a valid mnemonic"),
-                rows: vec![Row::text("Word count", count.to_string())],
-                evidence: vec![],
-                verdict: Verdict {
-                    conclusion: "The phrase is not a valid BIP 39 mnemonic: every word is in the word list, but the checksum fails, so the phrase's structure is wrong.".into(),
-                    reason: "The checksum is computed over the whole phrase, so a failed checksum names no wrong word; there is no such thing as one wrong word for a checksum.".into(),
-                    evidence: vec![],
-                    next_action: "Check the words' order and spelling against your backup, or open Review words to compare them one by one. Everything you typed is still in place.".into(),
-                },
-            }
-        }
-    };
+    let report = anvil_wasm::seed::mnemonic_inspection_typed(words);
     slot.set_class_name("fill-report");
     render(&slot, &report);
-    // A failed check offers the per-word review; a passing one needs
-    // no offer.
-    element::<HtmlButtonElement>(doc, "seed-review-words").set_hidden(check.valid);
+    let closed = element::<HtmlElement>(doc, "seed-word-review").hidden();
+    element::<HtmlButtonElement>(doc, "seed-review-words")
+        .set_hidden(closed && report.badge.kind == BadgeKind::Verified);
 }
 
 // --- the import review (the failed check's corrective) -----------------------
@@ -605,8 +539,9 @@ fn toggle_word_review(doc: &Document) {
         element::<HtmlButtonElement>(doc, "seed-review-words")
             .set_text_content(Some("Hide word review"));
     } else {
-        review.set_text_content(None);
+        super::clear_secret_rows(&review);
         review.set_hidden(true);
+        render_import_verdict(doc);
         element::<HtmlButtonElement>(doc, "seed-review-words")
             .set_text_content(Some("Review words"));
     }
@@ -615,16 +550,16 @@ fn toggle_word_review(doc: &Document) {
 /// Rebuilds the review's rows from the main field's current words.
 fn build_word_review(doc: &Document) {
     let review = element::<HtmlElement>(doc, "seed-word-review");
-    review.set_text_content(None);
+    super::clear_secret_rows(&review);
     for (position, word) in super::import_words(doc).into_iter().enumerate() {
         let row = el(doc, "div", "seed-review-row");
-        row.set_attribute("data-word-position", &(position + 1).to_string())
+        row.set_attribute("data-word-position", &position.to_string())
             .ok();
         row.append_child(&el_text(
             doc,
             "span",
             "seed-word-num",
-            &(position + 1).to_string(),
+            &position.to_string(),
         ))
         .ok();
         let input = doc
@@ -683,7 +618,13 @@ fn review_words(doc: &Document) -> Vec<String> {
 /// (its edit path rebuilds the rows, which would pull the row out
 /// from under the typing caret).
 fn review_row_edited(doc: &Document) {
-    element::<HtmlInputElement>(doc, "seed-import-words").set_value(&review_words(doc).join(" "));
+    let rows = review_words(doc);
+    element::<HtmlInputElement>(doc, "seed-import-words").set_value(&rows.join(" "));
+    // Keep the typing caret only while every row still matches its token.
+    if rows != super::import_words(doc) {
+        build_word_review(doc);
+    }
+    super::invalidate_word_outputs(doc);
     render_import_verdict(doc);
     update_word_review_states(doc);
     super::sync(doc);

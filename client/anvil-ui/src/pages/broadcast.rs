@@ -10,7 +10,7 @@
 //!   the destination, the txid, and the cannot-recall warning.
 //! - The second press sends sendrawtransaction through the same
 //!   credentials and renders the node's answer: the accepted txid, or
-//!   the rejection verbatim.
+//!   the escaped, capped rejection.
 //!
 //! Nothing leaves the page until the explicit press, and everything
 //! that leaves goes to the destination and nowhere else. The
@@ -23,7 +23,7 @@ use crate::report_view::{render, render_error};
 use anvil_wasm::error::WasmError;
 use anvil_wasm::network::NodeDestination;
 use anvil_wasm::report::{Badge, BadgeKind, InspectionReport, Verdict};
-use web_sys::{Document, HtmlButtonElement};
+use web_sys::{Document, HtmlButtonElement, HtmlElement, HtmlInputElement};
 
 /// The two controls an in-flight round darkens: the primary action
 /// and the connection test (a double press must not interleave two
@@ -32,14 +32,33 @@ const ROUND_BUTTONS: [&str; 2] = ["broadcast-action", "broadcast-test"];
 
 /// The page's revision: every invalidating edit bumps it (the shared
 /// invalidation's reset path lands here through the broadcast arm);
-/// an async round snapshots it, and a verdict that would name data
-/// the page no longer shows is discarded, loudly (the create_tx
-/// fill's staleness pattern).
+/// stale probes are discarded, but sends retain their original outcome.
 static REVISION: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
-/// The reset-path hook pages::reset_page runs for this page.
+/// The reset-path hook pages::reset_page runs for this page: the
+/// revision bumps and the cleartext confirm's surface hides (an edit
+/// disarms the page; the next review re-evaluates the destination).
 pub fn on_page_reset() {
     REVISION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let doc = crate::dom::document();
+    hide_cleartext_confirm(&doc);
+}
+
+/// The cleartext confirm's two elements (the warning strip and the
+/// checkbox's field) hide, and the box unticks: every disarm path
+/// (an edit, the round's end) lands here, so a stale tick can never
+/// authorize a later send.
+fn hide_cleartext_confirm(doc: &Document) {
+    element::<web_sys::HtmlInputElement>(doc, "broadcast-cleartext-box").set_checked(false);
+    element::<HtmlElement>(doc, "broadcast-cleartext-warning").set_hidden(true);
+    element::<HtmlElement>(doc, "broadcast-cleartext-confirm").set_hidden(true);
+}
+
+/// Shows the cleartext confirm's surface for an unencrypted
+/// destination, or hides it for an encrypted/loopback one.
+fn show_cleartext_confirm(doc: &Document, cleartext: bool) {
+    element::<HtmlElement>(doc, "broadcast-cleartext-warning").set_hidden(!cleartext);
+    element::<HtmlElement>(doc, "broadcast-cleartext-confirm").set_hidden(!cleartext);
 }
 
 fn revision() -> u32 {
@@ -88,15 +107,12 @@ fn read_destination(doc: &Document) -> Result<NodeDestination, WasmError> {
             "No destination is set: the request has nowhere to go.",
         ));
     }
-    if !anvil_wasm::network::destination_url_shape(&url) {
-        return Err(WasmError::msg(format!(
-            "The destination is not an http:// or https:// address: {url:?} cannot name a node."
-        )));
-    }
+    anvil_wasm::network::parse_destination_url(&url)
+        .map_err(|failure| WasmError::msg(failure.line(&url)))?;
     Ok(NodeDestination {
         url,
-        username: text_of(doc, "broadcast-user"),
-        password: text_of(doc, "broadcast-password"),
+        username: super::raw_input(doc, "broadcast-user"),
+        password: super::raw_input(doc, "broadcast-password"),
     })
 }
 
@@ -121,6 +137,21 @@ async fn test_connection(doc: &Document) {
             return;
         }
     };
+    // A probe replaces any armed review and consumes its own consent.
+    next_state(doc, "broadcast", "empty", "Review broadcast");
+    if anvil_wasm::network::destination_is_cleartext_remote(&destination.url)
+        && !element::<HtmlInputElement>(doc, "broadcast-cleartext-box").checked()
+    {
+        show_cleartext_confirm(doc, true);
+        render_error(
+            &result_panel(doc, "broadcast"),
+            "This connection is not encrypted: the probe sends the credentials in the clear.",
+            "Tick the unencrypted-connection confirm and test again, or switch the destination to https://.",
+            Some("broadcast-cleartext-box"),
+        );
+        return;
+    }
+    hide_cleartext_confirm(doc);
     let profile_id = chain_profile_id(doc);
     let before = revision();
     let outcome =
@@ -155,6 +186,13 @@ fn review(doc: &Document) {
             return;
         }
     };
+    // The unencrypted destination's confirm gate: the warning strip
+    // and the checkbox show beside the armed review (the engine's
+    // report names the risk in its verdict too).
+    show_cleartext_confirm(
+        doc,
+        anvil_wasm::network::destination_is_cleartext_remote(&destination.url),
+    );
     let tx_hex = text_of(doc, "broadcast-tx");
     let profile_id = chain_profile_id(doc);
     run(
@@ -188,10 +226,25 @@ async fn send_broadcast(doc: &Document) {
             // the armed guarantee is broken, so the page disarms and
             // refuses instead of sending.
             next_state(doc, "broadcast", "empty", "Review broadcast");
+            hide_cleartext_confirm(doc);
             refuse_destination(&problem, doc);
             return;
         }
     };
+    // The unencrypted destination's confirm: the send refuses while
+    // the box is unticked (the review's warning named the risk), and
+    // the page STAYS armed - the tick, then the send.
+    if anvil_wasm::network::destination_is_cleartext_remote(&destination.url)
+        && !element::<HtmlInputElement>(doc, "broadcast-cleartext-box").checked()
+    {
+        render_error(
+            &result_panel(doc, "broadcast"),
+            "This connection is not encrypted: the credentials and the transaction travel in the clear.",
+            "Tick the unencrypted-connection confirm to allow the send, or switch the destination to https://, then broadcast again.",
+            Some("broadcast-cleartext-box"),
+        );
+        return;
+    }
     let tx_hex = text_of(doc, "broadcast-tx");
     let profile_id = chain_profile_id(doc);
     let before = revision();
@@ -210,10 +263,6 @@ async fn send_broadcast(doc: &Document) {
                 return;
             }
         };
-    if before != revision() {
-        render_discarded(doc);
-        return;
-    }
     let panel = result_panel(doc, "broadcast");
     match anvil_wasm::network::broadcast_outcome_report(
         &destination.url,
@@ -221,7 +270,10 @@ async fn send_broadcast(doc: &Document) {
         &profile_id,
         &outcome,
     ) {
-        Ok(report) => render(&panel, &report),
+        Ok(report) => render(
+            &panel,
+            &anvil_wasm::network::send_report_for_revision(report, before, revision()),
+        ),
         Err(error) => render_error(
             &panel,
             &error.detail,
@@ -230,7 +282,9 @@ async fn send_broadcast(doc: &Document) {
         ),
     }
     // The round is over: the next press reviews again (a second send
-    // needs a fresh armed review).
+    // needs a fresh armed review), and the cleartext confirm's tick
+    // dies with the round.
+    hide_cleartext_confirm(doc);
     next_state(doc, "broadcast", "empty", "Review broadcast");
 }
 

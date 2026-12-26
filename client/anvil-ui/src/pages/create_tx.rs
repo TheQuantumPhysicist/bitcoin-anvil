@@ -13,7 +13,9 @@ use crate::dom::{RoundGuard as FillRoundGuard, element, focus};
 use crate::rows::{CellGate, FieldKind, GroupSpec, HintFollow, RowField};
 use crate::severity::Severity;
 use wasm_bindgen::JsCast;
-use web_sys::{Document, Element, HtmlElement, HtmlInputElement, HtmlSelectElement};
+use web_sys::{
+    Document, Element, HtmlElement, HtmlInputElement, HtmlSelectElement, HtmlTextAreaElement,
+};
 
 /// The fill surface's element ids: the expandable bar (the panel's
 /// header; the interactive bar carries the resting state's glyph,
@@ -83,12 +85,19 @@ const DESTINATION_HINTS: &[(&str, &str)] = &[
     ("OP_RETURN", "Enter the OP_RETURN payload in hex."),
 ];
 
+/// The Destination column's label per choice: an OP_RETURN's second
+/// column holds no destination at all - the payload's hex data; a
+/// raw script's holds the scriptPubKey's hex.
+const DESTINATION_LABELS: &[(&str, &str)] =
+    &[("Raw script", "Script in hex"), ("OP_RETURN", "Hex data")];
+
 /// The output row's three columns. The Destination hint is the
 /// default selection's (the type-specific table overrides it).
 const OUTPUT_FIELDS: &[RowField] = &[
     RowField {
         name: "Output type",
-        hint: "Choose Address, Raw script, Multisig or OP_RETURN.",
+        // The options speak for themselves; no hint text.
+        hint: "",
         kind: FieldKind::Choice(&["Address", "Raw script", "Multisig", "OP_RETURN"]),
     },
     RowField {
@@ -144,6 +153,7 @@ pub static OUTPUT_GROUP: GroupSpec = GroupSpec {
         source: 0,
         target: 1,
         hints: DESTINATION_HINTS,
+        labels: DESTINATION_LABELS,
     }),
     empty_cells_meaningful: false,
     // The change output's designation describes the destination the
@@ -403,6 +413,10 @@ fn load(doc: &Document, hex: &str, origin: &str) {
         .collect();
     crate::rows::restore(doc, &INPUT_GROUP, &input_values);
     crate::rows::restore(doc, &OUTPUT_GROUP, &output_values);
+    // A fresh import re-arms the rate adoption: the transaction's
+    // own rate is the current value, and the box takes it the first
+    // time the exact fee exists (the prevouts' fill).
+    RATE_ADOPTED.with(|flag| flag.set(false));
     // A new draft invalidates the previous result (the shared
     // contract: source data changes invalidate dependent results).
     super::reset_page(doc, "create-tx");
@@ -557,26 +571,14 @@ fn refresh_fill_availability(doc: &Document) {
     static_bar.set_hidden(true);
     bar.set_hidden(false);
     let rows = crate::rows::values(doc, INPUT_GROUP.rows_id);
-    let total = rows.len();
-    let missing = rows
-        .iter()
-        .filter(|fields| row_misses_details(fields))
-        .count();
-    let (state, message) = if total > 0 && missing == 0 {
-        ("complete", "All previous output details complete")
-    } else {
-        ("missing", "Previous output details missing")
+    let view = anvil_wasm::build::fill_bar_view(&rows);
+    let state = match view.state {
+        anvil_wasm::build::FillBarState::Complete => "complete",
+        anvil_wasm::build::FillBarState::Missing => "missing",
     };
     bar.set_attribute("data-state", state).ok();
-    element::<web_sys::HtmlElement>(doc, FILL_BAR_MESSAGE).set_text_content(Some(message));
-    let complete = total - missing;
-    let noun = if total == 1 { "input" } else { "inputs" };
-    let count = if total == 0 {
-        String::new()
-    } else {
-        format!("{complete} of {total} {noun} complete")
-    };
-    element::<web_sys::HtmlElement>(doc, FILL_BAR_COUNT).set_text_content(Some(&count));
+    element::<web_sys::HtmlElement>(doc, FILL_BAR_MESSAGE).set_text_content(Some(view.message));
+    element::<web_sys::HtmlElement>(doc, FILL_BAR_COUNT).set_text_content(Some(&view.count));
     sync_bar_glyph(doc);
 }
 
@@ -701,7 +703,7 @@ fn apply_or_refuse(
     let row_fields = crate::rows::values(doc, INPUT_GROUP.rows_id);
     let complete: Vec<bool> = row_fields
         .iter()
-        .map(|fields| !row_misses_details(fields))
+        .map(|fields| !anvil_wasm::build::row_misses_fill_details(fields))
         .collect();
     let input_txids: Vec<String> = row_fields
         .iter()
@@ -875,25 +877,13 @@ fn render_no_load_refusal(doc: &Document) {
     );
 }
 
-/// Whether one row still misses the fill's targets: the value or the
-/// script (the two columns a fill writes; the txid and vout are the
-/// outpoint the fill matches by).
-fn row_misses_details(fields: &[String]) -> bool {
-    match fields {
-        [_txid, _vout, sats, script, _sequence] => {
-            sats.trim().is_empty() || script.trim().is_empty()
-        }
-        _ => false,
-    }
-}
-
 /// Focuses the first unresolved row's first missing field (the value,
 /// else the script): the fill's after-action (D-2-6: the offender,
 /// not the container).
 fn focus_first_unresolved(doc: &Document) {
     let rows = crate::rows::values(doc, INPUT_GROUP.rows_id);
     for (row_index, fields) in rows.iter().enumerate() {
-        if !row_misses_details(fields) {
+        if !anvil_wasm::build::row_misses_fill_details(fields) {
             continue;
         }
         let value_first = fields.get(2).is_some_and(|sats| sats.trim().is_empty());
@@ -1115,7 +1105,7 @@ fn refuse_mistyped_txid(doc: &Document, txids: &[(String, usize)]) -> bool {
             // Zero-based: the row cards' visible index (the shared row
             // pattern stamps "Input N"), so the refusal names the
             // row the user sees.
-            "Input {}'s transaction id {txid:?} is not 64 hexadecimal characters: no request can name a transaction with it.",
+            "Input #{}'s transaction id {txid:?} is not 64 hexadecimal characters: no request can name a transaction with it.",
             row_index
         ),
         "Correct that row's transaction id, then fetch again.",
@@ -1349,10 +1339,10 @@ fn build(doc: &Document) {
     };
     let profile_id = chain_profile_id(doc);
     let input_rows = crate::rows::values(doc, "tx-input-rows");
-    let inputs = parse_input_rows(&input_rows);
+    let inputs = anvil_wasm::build::parse_input_rows(&input_rows);
 
     let output_rows = crate::rows::values(doc, "tx-output-rows");
-    let outputs = parse_output_rows(&output_rows);
+    let outputs = anvil_wasm::build::parse_output_rows(&output_rows);
 
     // The over-spend check runs page-side so the offending output row's
     // amount field gets the focus (D-2-6); the engine's door keeps its
@@ -1389,40 +1379,146 @@ fn build(doc: &Document) {
             Ok(anvil_wasm::build::build_report(&view))
         },
     );
+    append_result_copies(doc);
 }
 
-/// The over-spend check, page-side: which output row pushed the total
-/// past the inputs, focusing ITS amount field (D-2-6: the offender,
-/// not the container). The engine's door keeps its own authoritative
-/// refusal (tested in the export layer); this exists for the focus.
+/// The built artifact's copies (the user's order): the hex sits in a
+/// read-only field (one click selects it all; the browser's copy
+/// does the rest) with a one-click copy, and a second button copies
+/// the same transaction wrapped as a Base64 PSBT (BIP 174's creator
+/// form, built in-process from the same hex).
+fn append_result_copies(doc: &Document) {
+    let hex = text_of(doc, "create-tx-result-hex");
+    if hex.is_empty() {
+        return;
+    }
+    let panel = crate::dom::result_panel(doc, "create-tx");
+    let row = crate::dom::el(doc, "div", "result-copies");
+    append_copy_group(doc, &row, "Built transaction hex", "Copy hex", &hex);
+    match anvil_wasm::build::unsigned_tx_psbt_base64(&hex) {
+        Ok(psbt) => append_copy_group(
+            doc,
+            &row,
+            "Built transaction as PSBT (base64)",
+            "Copy as PSBT",
+            &psbt,
+        ),
+        Err(error) => {
+            // The wrap refused (the build's own shape guarantees it
+            // does not): the honest disabled button names the case.
+            let button = crate::dom::el_text(doc, "button", "secondary", "Copy as PSBT");
+            button
+                .set_attribute("title", &format!("PSBT unavailable: {}", error.detail))
+                .ok();
+            button.set_attribute("disabled", "").ok();
+            row.append_child(&button).ok();
+        }
+    }
+    panel.append_child(&row).ok();
+}
+
+/// One copy group: the serialized artifact sits in a read-only
+/// multi-line textarea (one click selects it all; the browser's copy
+/// works even where the async clipboard does not) with its copy
+/// button under it.
+fn append_copy_group(
+    doc: &Document,
+    row: &web_sys::Element,
+    label: &str,
+    button_label: &str,
+    text: &str,
+) {
+    let group = crate::dom::el(doc, "div", "result-copy");
+    let area = doc
+        .create_element("textarea")
+        .expect("the result area creates");
+    let area = area
+        .dyn_ref::<HtmlTextAreaElement>()
+        .expect("the result area is a textarea")
+        .clone();
+    area.set_class_name("mono result-hex-field");
+    area.set_read_only(true);
+    area.set_attribute("spellcheck", "false").ok();
+    area.set_attribute("rows", "4").ok();
+    area.set_attribute("aria-label", label).ok();
+    area.set_value(text);
+    let for_select = area.clone();
+    crate::dom::listen(
+        area.dyn_ref::<web_sys::EventTarget>()
+            .expect("a textarea is an event target"),
+        "focus",
+        move |_: web_sys::Event| {
+            for_select.select();
+        },
+    );
+    group.append_child(&area).ok();
+    group
+        .append_child(&copy_button(doc, button_label, text))
+        .ok();
+    row.append_child(&group).ok();
+}
+
+/// One clipboard-copy button: one window-eval statement writes the
+/// text through the async clipboard and flips the button's own label
+/// to the ack (the resolved or the rejected side). A refused write
+/// (a non-secure context, a denied permission) reads the honest
+/// "Could not copy"; the field above stays for select-and-copy.
+fn copy_button(doc: &Document, label: &str, text: &str) -> web_sys::Element {
+    let button = crate::dom::el_text(doc, "button", "secondary", label);
+    button.set_attribute("type", "button").ok();
+    let click_button = button.clone();
+    let text = text.to_string();
+    crate::dom::listen(
+        button
+            .dyn_ref::<web_sys::EventTarget>()
+            .expect("a button is an event target"),
+        "click",
+        move |_: web_sys::Event| {
+            let Some(clipboard) = web_sys::window().map(|window| window.navigator().clipboard())
+            else {
+                click_button.set_text_content(Some("Could not copy"));
+                return;
+            };
+            let on_ok = click_button.clone();
+            let ok_callback =
+                wasm_bindgen::closure::Closure::own(move |_value: wasm_bindgen::JsValue| {
+                    on_ok.set_text_content(Some("Copied \u{2713}"));
+                });
+            let on_err = click_button.clone();
+            let err_callback =
+                wasm_bindgen::closure::Closure::own(move |_error: wasm_bindgen::JsValue| {
+                    on_err.set_text_content(Some("Could not copy"));
+                });
+            // The promise's fate is the label's own flip (the ok and
+            // the err callbacks): a rejected write surfaces in the
+            // button, never in an unhandled rejection.
+            let _ignored = clipboard
+                .write_text(&text)
+                .then2(&ok_callback, &err_callback);
+        },
+    );
+    button
+}
+
+/// The over-spend check, page-side render only: the engine's pure
+/// verdict (`over_spend_offender`) names the output row that pushed
+/// the total past the inputs and the shortfall; this focuses THAT
+/// row's amount field (D-2-6: the offender, not the container) and
+/// renders the engine's figure. The engine's door keeps its own
+/// authoritative refusal (tested in the export layer); this exists
+/// for the focus.
 fn check_over_spend(
     doc: &Document,
     inputs: &[anvil_wasm::build::InputRow],
     outputs: &[anvil_wasm::build::OutputRow],
 ) -> bool {
-    let total_in = inputs
-        .iter()
-        .fold(0u64, |sum, row| sum.saturating_add(row.value_sats));
-    let total_out = outputs
-        .iter()
-        .fold(0u64, |sum, row| sum.saturating_add(row.value_sats));
-    if total_out <= total_in {
+    let Some((offending, shortfall_sats)) = anvil_wasm::build::over_spend_offender(inputs, outputs)
+    else {
         return false;
-    }
-    // The first row whose running total exceeds the inputs is the one
-    // that pushed the spend over; its amount field gets the focus.
-    let mut running = 0u64;
-    let mut offending = None;
-    for (index, row) in outputs.iter().enumerate() {
-        running = running.saturating_add(row.value_sats);
-        if running > total_in {
-            offending = Some(index);
-            break;
-        }
-    }
+    };
     let error = anvil_wasm::error::WasmError::msg(format!(
         "Outputs exceed inputs by {} sats. Reduce a payment or add funds.",
-        total_out - total_in
+        shortfall_sats
     ));
     let panel = crate::dom::result_panel(doc, "create-tx");
     crate::report_view::render_error(
@@ -1431,111 +1527,20 @@ fn check_over_spend(
         "Reduce a payment or add funds, then create again.",
         None,
     );
-    if let Some(index) = offending {
-        let rows = element::<Element>(doc, "tx-output-rows")
-            .query_selector_all(&format!(".{}", crate::rows::ROW_CLASS))
-            .expect("the output rows query");
-        if let Some(row) = crate::dom::nodes(&rows).get(index) {
-            let amount = row
-                .query_selector_all("input")
-                .expect("the row's inputs query");
-            if let Some(field) = crate::dom::nodes(&amount).pop()
-                && let Some(field) = field.dyn_ref::<web_sys::HtmlElement>()
-            {
-                field.focus().ok();
-            }
+    let rows = element::<Element>(doc, "tx-output-rows")
+        .query_selector_all(&format!(".{}", crate::rows::ROW_CLASS))
+        .expect("the output rows query");
+    if let Some(row) = crate::dom::nodes(&rows).get(offending) {
+        let amount = row
+            .query_selector_all("input")
+            .expect("the row's inputs query");
+        if let Some(field) = crate::dom::nodes(&amount).pop()
+            && let Some(field) = field.dyn_ref::<web_sys::HtmlElement>()
+        {
+            field.focus().ok();
         }
     }
     true
-}
-
-/// The rows → typed engine rows parse, shared by the build action and
-/// the balance strip: one parse, one error vocabulary (D-1-2's one
-/// computation surface; the strip and the build see the same rows the
-/// same way).
-fn parse_input_rows(
-    rows: &[Vec<String>],
-) -> Result<Vec<anvil_wasm::build::InputRow>, anvil_wasm::error::WasmError> {
-    rows.iter()
-        .map(|fields| match fields.as_slice() {
-            [txid, vout, sats, script, sequence] => {
-                let vout = vout.trim().parse::<u32>().map_err(|_| {
-                    anvil_wasm::error::WasmError::msg(format!(
-                        "Output index must be a whole number, not {vout:?}."
-                    ))
-                })?;
-                let sequence = sequence.trim().parse::<u32>().map_err(|_| {
-                    anvil_wasm::error::WasmError::msg(format!(
-                        "Sequence must be a whole number, not {sequence:?}."
-                    ))
-                })?;
-                let sats = sats.trim().parse::<u64>().map_err(|_| {
-                    anvil_wasm::error::WasmError::msg(format!(
-                        "Input amount must be a whole number of satoshis, not {sats:?}."
-                    ))
-                })?;
-                Ok(anvil_wasm::build::InputRow {
-                    previous_txid: txid.trim().to_string(),
-                    previous_vout: vout,
-                    value_sats: sats,
-                    script_pubkey_hex: script.trim().to_string(),
-                    sequence,
-                })
-            }
-            _ => Err(anvil_wasm::error::WasmError::msg(
-                "every input row needs all five fields filled in.",
-            )),
-        })
-        .collect()
-}
-
-/// The output rows' parse (see `parse_input_rows`).
-fn parse_output_rows(
-    rows: &[Vec<String>],
-) -> Result<Vec<anvil_wasm::build::OutputRow>, anvil_wasm::error::WasmError> {
-    rows.iter()
-        .map(|fields| match fields.as_slice() {
-            [kind, destination, sats] => {
-                let sats = sats.trim().parse::<u64>().map_err(|_| {
-                    anvil_wasm::error::WasmError::msg(format!(
-                        "Output amount must be a whole number of satoshis, not {sats:?}."
-                    ))
-                })?;
-                let destination = match kind.as_str() {
-                    "Raw script" => anvil_wasm::build::DestinationSpec::RawScript {
-                        script_pubkey_hex: destination.trim().to_string(),
-                    },
-                    "Multisig" => {
-                        let mut parts = destination.split_whitespace();
-                        let required = parts.next().unwrap_or("");
-                        let keys: Result<Vec<String>, anvil_wasm::error::WasmError> =
-                            parts.map(|key| Ok(key.trim().to_string())).collect();
-                        anvil_wasm::build::DestinationSpec::Multisig {
-                            required: required.parse().map_err(|_| {
-                                anvil_wasm::error::WasmError::msg(format!(
-                                    "the multisig threshold must be a whole number, not {required:?}"
-                                ))
-                            })?,
-                            pubkey_hexes: keys?,
-                        }
-                    }
-                    "OP_RETURN" => anvil_wasm::build::DestinationSpec::OpReturn {
-                        data_hex: destination.trim().to_string(),
-                    },
-                    _ => anvil_wasm::build::DestinationSpec::Address {
-                        address: destination.trim().to_string(),
-                    },
-                };
-                Ok(anvil_wasm::build::OutputRow {
-                    value_sats: sats,
-                    destination,
-                })
-            }
-            _ => Err(anvil_wasm::error::WasmError::msg(
-                "every output row needs its type, destination, and amount.",
-            )),
-        })
-        .collect()
 }
 
 // --- balance strip: the remainder line under the outputs -----------------
@@ -1545,8 +1550,8 @@ fn parse_output_rows(
 /// opens (the consultation's surface, computed by the wasm doors).
 const BALANCE_LINE: &str = "tx-balance-line";
 const BALANCE_ACTION: &str = "tx-balance-action";
-const BALANCE_REVIEW: &str = "tx-balance-review";
 const SUGGEST_TOGGLE: &str = "tx-suggest-toggle";
+const SUGGEST_BAR_GLYPH: &str = "tx-suggest-bar-glyph";
 const SUGGEST_PANEL: &str = "tx-suggest-panel";
 const SUGGEST_TITLE: &str = "tx-suggest-title";
 const SUGGEST_TEACH: &str = "tx-suggest-teach";
@@ -1556,12 +1561,11 @@ const SUGGEST_PLANS: &str = "tx-suggest-plans";
 const SUGGEST_NONE: &str = "tx-suggest-none";
 const SUGGEST_LAST: &str = "tx-suggest-last";
 /// The rate selector's ids (the panel's top block): the block, the
-/// Custom toggle, the stepper's two buttons flanking the one inline
-/// numeric field, the figures line, and the field's live parse line.
-/// The preset chips carry no ids (they are found by their data-rate
-/// attribute).
-const SUGGEST_RATE_BLOCK: &str = "tx-suggest-rate";
-const SUGGEST_RATE_CUSTOM: &str = "tx-suggest-rate-custom";
+/// stepper's two buttons flanking the one inline numeric field, the
+/// figures line, the field's live parse line, and the section's own
+/// check row (the default-rate fact, the checklist's icon language).
+const RATE_CHECK_LABEL: &str = "tx-rate-check-label";
+const RATE_CHECK_ICON: &str = "tx-rate-check-icon";
 const SUGGEST_RATE_STEP_DOWN: &str = "tx-suggest-rate-step-down";
 const SUGGEST_RATE_STEP_UP: &str = "tx-suggest-rate-step-up";
 const SUGGEST_RATE_INPUT: &str = "tx-suggest-rate-input";
@@ -1575,10 +1579,10 @@ const CHANGE_NOTE: &str = "tx-change-note";
 const CHANGE_CONFIRM: &str = "tx-change-confirm";
 const CHANGE_CANCEL: &str = "tx-change-cancel";
 
-/// Wires the strip's controls: the positive state's change action, the
-/// negative state's review action, the suggestions toggle (the
-/// over-assigned state's panel), the editor's address input (the
-/// plan recomputes on every edit), and its confirm and cancel buttons.
+/// Wires the strip's controls: the positive state's change action,
+/// the suggestions toggle (the over-assigned state's panel), the
+/// editor's address input (the plan recomputes on every edit), and
+/// its confirm and cancel buttons.
 fn wire_balance_strip(doc: &Document) {
     crate::dom::listen(
         &element::<web_sys::HtmlButtonElement>(doc, BALANCE_ACTION),
@@ -1586,16 +1590,6 @@ fn wire_balance_strip(doc: &Document) {
         move |_: web_sys::Event| {
             let doc = crate::dom::document();
             open_change_editor(&doc);
-        },
-    );
-    crate::dom::listen(
-        &element::<web_sys::HtmlButtonElement>(doc, BALANCE_REVIEW),
-        "click",
-        move |_: web_sys::Event| {
-            let doc = crate::dom::document();
-            // Focus the first output row's amount field: the offender
-            // the over-assigned state names (D-2-6), nothing changed.
-            focus_row_input(&doc, OUTPUT_GROUP.rows_id, 0, 2);
         },
     );
     crate::dom::listen(
@@ -1641,54 +1635,41 @@ fn wire_balance_strip(doc: &Document) {
     wire_suggest_rate_selector(doc);
 }
 
-/// The rate selector's selection: a preset chip's rate, or the custom
-/// field's mode carrying its last valid parse. Both hold the rate on
-/// the FIXED-POINT milli basis (1 sat/vByte = 1,000; never a float).
-/// The selection is a draft pref (D-2-9): every choice persists (the
-/// milli figure under persist's rate-choice key), a boot restores it,
-/// and only the profile change's and the armed clear's invalidation
-/// rewind it to the policy rate. It starts at the policy rate (the
-/// transaction's current fee basis) when nothing valid is stored.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum RateSelection {
-    Preset(u64),
-    Custom { rate: u64 },
-}
-
+// The chosen rate on the FIXED-POINT milli basis (1 sat/vByte =
+// 1,000; never a float). ONE spin box shows and edits it: the field
+// always carries the canonical text of the rate driving the
+// figures, the minus/plus buttons step by 0.1 sats/vByte (Shift
+// for the 1-sat coarse step), and the arrow keys match the
+// buttons. The
+// rate is a draft pref (D-2-9): every choice persists (the milli
+// figure under persist's rate-choice key), a boot restores it, and
+// only the profile change's and the armed clear's invalidation
+// rewind it to the policy rate. It starts at the policy rate (the
+// transaction's current fee basis) when nothing valid is stored.
 thread_local! {
-    static RATE_SELECTION: std::cell::Cell<RateSelection> = const {
-        std::cell::Cell::new(RateSelection::Preset(anvil_wasm::build::DUST_POLICY_RATE_MILLI))
-    };
+    static RATE_MILLI: std::cell::Cell<u64> =
+        const { std::cell::Cell::new(anvil_wasm::build::DUST_POLICY_RATE_MILLI) };
+    // The import's rate-adoption gate: false on a fresh load, set
+    // the first time the loaded transaction's own exact rate lands
+    // in the box. After it, the box is the user's to edit and
+    // nothing adopts again until the next import.
+    static RATE_ADOPTED: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
 }
 
 /// The selected rate on the milli basis (the doors' fee basis for the
 /// whole panel).
 fn selected_rate() -> u64 {
-    RATE_SELECTION.with(|selection| match selection.get() {
-        RateSelection::Preset(rate) | RateSelection::Custom { rate } => rate,
-    })
-}
-
-/// Whether the custom field's mode is the active one (the highlight
-/// and the field's visibility derive from this).
-fn rate_selection_is_custom() -> bool {
-    RATE_SELECTION.with(|selection| match selection.get() {
-        RateSelection::Preset(_) => false,
-        RateSelection::Custom { rate: _ } => true,
-    })
+    RATE_MILLI.with(|rate| rate.get())
 }
 
 /// The selection's ONE write: stores the draft pref (the milli
-/// figure), re-renders the selector's controls, then invalidates
-/// every shown plan and pending selection and recomputes the panel
-/// at the new basis. The clear runs BEFORE the recompute, so no
-/// figure from the old rate survives the change.
-fn set_rate_selection(doc: &Document, next: RateSelection) {
-    let rate = match next {
-        RateSelection::Preset(rate) | RateSelection::Custom { rate } => rate,
-    };
-    RATE_SELECTION.with(|selection| selection.set(next));
-    crate::persist::save_rate_choice(rate);
+/// figure), re-renders the spin box, then invalidates every shown
+/// plan and pending selection and recomputes the panel at the new
+/// basis. The clear runs BEFORE the recompute, so no figure from the
+/// old rate survives the change.
+fn set_rate_selection(doc: &Document, rate_milli: u64) {
+    RATE_MILLI.with(|rate| rate.set(rate_milli));
+    crate::persist::save_rate_choice(rate_milli);
     render_rate_selector(doc);
     clear_suggestions(doc);
     // The strip re-renders at the new basis (its own refresh), and
@@ -1697,105 +1678,85 @@ fn set_rate_selection(doc: &Document, next: RateSelection) {
     refresh_balance_strip(doc);
 }
 
-/// The chosen rate selection's rewind: back to the policy rate, the
-/// field's text and the live refusal cleared, the stored choice
-/// pruned. The PROFILE CHANGE's invalidation is the one caller (the
-/// armed clear replays the same path): it must never run on an
-/// ordinary edit, or an edit's own change event would wipe the
+/// The chosen rate's rewind: back to the policy rate, the stored
+/// choice pruned. The PROFILE CHANGE's invalidation is the one
+/// caller (the armed clear replays the same path): it must never run
+/// on an ordinary edit, or an edit's own change event would wipe the
 /// selection while the draft changes (D-2-2: the pref follows the
 /// profile, not every edit).
 pub fn reset_rate_selection(doc: &Document) {
-    RATE_SELECTION.with(|selection| {
-        selection.set(RateSelection::Preset(
-            anvil_wasm::build::DUST_POLICY_RATE_MILLI,
-        ))
-    });
+    RATE_MILLI.with(|rate| rate.set(anvil_wasm::build::DUST_POLICY_RATE_MILLI));
     crate::persist::clear_rate_choice();
-    element::<web_sys::HtmlInputElement>(doc, SUGGEST_RATE_INPUT).set_value("");
     element::<web_sys::HtmlElement>(doc, SUGGEST_RATE_REFUSAL).set_text_content(Some(""));
     render_rate_selector(doc);
+    show_custom_rate_text(doc);
 }
 
-/// The chosen rate selection restored at boot (the persisted draft
-/// pref): the stored milli figure, projected as a preset selection
-/// when it names a shipped chip's rate, custom otherwise. A custom
-/// pick carrying a chip rate restores as that chip -- the figures
-/// are the same rate either way. Nothing stored (or nothing valid:
-/// the restore prunes garbage) keeps the policy rate default.
+/// The chosen rate restored at boot (the persisted draft pref): the
+/// stored milli figure, garbage pruned by the persist layer. Nothing
+/// stored keeps the policy rate default.
 fn restore_rate_selection(doc: &Document) {
-    let Some(rate_milli) = crate::persist::restore_rate_choice() else {
-        return;
-    };
-    let is_chip = preset_chips(doc)
-        .iter()
-        .any(|(_button, chip_rate)| *chip_rate == rate_milli);
-    RATE_SELECTION.with(|selection| {
-        selection.set(if is_chip {
-            RateSelection::Preset(rate_milli)
-        } else {
-            RateSelection::Custom { rate: rate_milli }
-        })
-    });
-}
-
-/// The shipped preset chips: each chip's button and its rate on the
-/// milli basis, read from the static markup's data-rate attributes.
-fn preset_chips(doc: &Document) -> Vec<(web_sys::HtmlButtonElement, u64)> {
-    let presets = element::<Element>(doc, SUGGEST_RATE_BLOCK)
-        .query_selector_all(".rate-preset[data-rate]")
-        .expect("the shipped preset chips query");
-    crate::dom::nodes(&presets)
-        .into_iter()
-        .map(|node| {
-            let button = node
-                .dyn_ref::<web_sys::HtmlButtonElement>()
-                .expect("a preset chip is a button")
-                .clone();
-            let chip_sat_rate = button
-                .get_attribute("data-rate")
-                .and_then(|rate| rate.parse::<u64>().ok())
-                // The chips are the shipped static markup: an
-                // unparseable data-rate is a boot bug, not user
-                // input.
-                .expect("the shipped chip's data-rate parses");
-            (
-                button,
-                anvil_wasm::build::sat_per_vbyte_to_milli(chip_sat_rate),
-            )
-        })
-        .collect()
-}
-
-/// The selector's DOM projection: which control carries the accent
-/// (the selected preset chip, or the Custom button in custom mode),
-/// whether the stepper shows, and the stepper buttons' honest
-/// disabled states at the bounds. Derived from the state alone.
-fn render_rate_selector(doc: &Document) {
-    let custom_active = rate_selection_is_custom();
-    let rate = selected_rate();
-    for (button, chip_rate) in preset_chips(doc) {
-        let selected = !custom_active && chip_rate == rate;
-        button
-            .set_attribute("aria-pressed", if selected { "true" } else { "false" })
-            .ok();
+    if let Some(rate_milli) = crate::persist::restore_rate_choice() {
+        RATE_MILLI.with(|rate| rate.set(rate_milli));
     }
-    element::<web_sys::HtmlButtonElement>(doc, SUGGEST_RATE_CUSTOM)
-        .set_attribute("aria-pressed", if custom_active { "true" } else { "false" })
-        .ok();
-    element::<web_sys::HtmlInputElement>(doc, SUGGEST_RATE_INPUT).set_hidden(!custom_active);
-    let down = element::<web_sys::HtmlButtonElement>(doc, SUGGEST_RATE_STEP_DOWN);
-    let up = element::<web_sys::HtmlButtonElement>(doc, SUGGEST_RATE_STEP_UP);
-    down.set_hidden(!custom_active);
-    up.set_hidden(!custom_active);
-    down.set_disabled(!anvil_wasm::build::can_step_rate_down(rate));
-    up.set_disabled(!anvil_wasm::build::can_step_rate_up(rate));
+    render_rate_selector(doc);
+    show_custom_rate_text(doc);
 }
 
-/// The custom field's programmatically-written text: the held rate's
-/// canonical form. The typed path never runs this (the entered text
-/// stays in place for correcting, D-2-6); the stepper's steps and
-/// the custom mode's entry and reopen do (the field always shows the
-/// figure that is driving the figures).
+/// The spin box's DOM projection: the step buttons carry their
+/// honest disabled states at the bounds, and the section's check
+/// row reads the held rate (the default passes, a custom choice
+/// dashes). The FIELD TEXT is not
+/// written here: a live parse would otherwise rewrite the user's
+/// mid-typing text (typing "3.05" would canonicalize the "3.0"
+/// prefix to "3" and the next keystroke would read "35"). The text
+/// is written by the explicit paths only (a step, the boot
+/// restore, the panel reopen, and the edit-completion
+/// canonicalize below).
+fn render_rate_selector(doc: &Document) {
+    let rate = selected_rate();
+    element::<web_sys::HtmlButtonElement>(doc, SUGGEST_RATE_STEP_DOWN)
+        .set_disabled(!anvil_wasm::build::can_step_rate_down(rate));
+    element::<web_sys::HtmlButtonElement>(doc, SUGGEST_RATE_STEP_UP)
+        .set_disabled(!anvil_wasm::build::can_step_rate_up(rate));
+    // The section's own check row (the checklist's icon language):
+    // the default rate is the passing fact (nothing to fix), a
+    // custom choice is the muted dash - a deliberate choice, not a
+    // defect. The rate never reaches a failed state here: a refused
+    // entry does not store, and the refusal line names the bounds.
+    let (label, (glyph, class, aria)) = if rate == anvil_wasm::build::DUST_POLICY_RATE_MILLI {
+        (
+            format!(
+                "At the default rate ({} sats/vByte)",
+                anvil_wasm::build::DUST_POLICY_SAT_PER_VBYTE
+            ),
+            check_icon(anvil_wasm::build::CheckState::Passed),
+        )
+    } else {
+        (
+            format!(
+                "Custom rate ({} sats/vByte)",
+                anvil_wasm::build::canonical_rate_text(rate)
+            ),
+            // The dash's class and glyph, but the row's own truth:
+            // the choice is KNOWN custom, not an unknown fact.
+            ("\u{2013}", "check-icon check-unknown", "Custom"),
+        )
+    };
+    element::<web_sys::HtmlElement>(doc, RATE_CHECK_LABEL).set_text_content(Some(&label));
+    let icon = element::<web_sys::HtmlElement>(doc, RATE_CHECK_ICON);
+    icon.set_text_content(Some(glyph));
+    icon.set_class_name(class);
+    icon.set_attribute("aria-label", aria).ok();
+}
+
+/// The spin box field's programmatically-written text: the held
+/// rate's canonical form. The typed path never runs this (the
+/// entered text stays in place until editing completes, D-2-6); the
+/// stepper's steps, the boot restore, the panel reopen, and the
+/// edit-completion canonicalize do (the field always shows
+/// the figure that is driving the figures once the user is not
+/// mid-edit).
 fn show_custom_rate_text(doc: &Document) {
     let rate = selected_rate();
     element::<web_sys::HtmlInputElement>(doc, SUGGEST_RATE_INPUT)
@@ -1832,59 +1793,28 @@ enum StepDirection {
 /// selection (stored with the rest of the pref), the field takes the
 /// canonical rendering, and the live parse line re-derives (a step
 /// always lands on a valid rate, so it clears a typed refusal).
-fn step_custom_rate(doc: &Document, direction: StepDirection) {
+fn step_custom_rate(doc: &Document, direction: StepDirection, coarse: bool) {
     let held = selected_rate();
-    let next = match direction {
-        StepDirection::Up => anvil_wasm::build::step_rate_up_milli(held),
-        StepDirection::Down => anvil_wasm::build::step_rate_down_milli(held),
+    let step_milli = if coarse {
+        anvil_wasm::build::CUSTOM_RATE_COARSE_STEP_MILLI
+    } else {
+        anvil_wasm::build::CUSTOM_RATE_STEP_MILLI
     };
-    set_rate_selection(doc, RateSelection::Custom { rate: next });
+    let next = match direction {
+        StepDirection::Up => anvil_wasm::build::step_rate_up_milli(held, step_milli),
+        StepDirection::Down => anvil_wasm::build::step_rate_down_milli(held, step_milli),
+    };
+    set_rate_selection(doc, next);
     show_custom_rate_text(doc);
     refresh_custom_rate_line(doc);
 }
 
-/// Wires the rate selector's controls: the preset chips (one click
-/// each), the Custom toggle (reveals the stepper, focuses the
-/// field), the stepper's two buttons and the field's arrow keys (a
-/// 0.1 step each, clamped at the bounds), and the field's live parse
-/// (a valid rate recomputes the panel, a refused one keeps the last
+/// Wires the spin box's controls: the minus/plus buttons (a 0.1
+/// sats/vByte step; Shift for the 1-sats/vByte coarse step), the field's
+/// arrow keys (matching the buttons), and the field's live parse (a
+/// valid rate recomputes the panel, a refused one keeps the last
 /// figures and names the bounds).
 fn wire_suggest_rate_selector(doc: &Document) {
-    for (button, chip_rate) in preset_chips(doc) {
-        crate::dom::listen(
-            button
-                .dyn_ref::<web_sys::EventTarget>()
-                .expect("a button is an event target"),
-            "click",
-            move |_: web_sys::Event| {
-                let doc = crate::dom::document();
-                set_rate_selection(&doc, RateSelection::Preset(chip_rate));
-            },
-        );
-    }
-    crate::dom::listen(
-        &element::<web_sys::HtmlButtonElement>(doc, SUGGEST_RATE_CUSTOM),
-        "click",
-        move |_: web_sys::Event| {
-            let doc = crate::dom::document();
-            if rate_selection_is_custom() {
-                element::<web_sys::HtmlInputElement>(&doc, SUGGEST_RATE_INPUT)
-                    .focus()
-                    .ok();
-                return;
-            }
-            set_rate_selection(
-                &doc,
-                RateSelection::Custom {
-                    rate: selected_rate(),
-                },
-            );
-            show_custom_rate_text(&doc);
-            let input = element::<web_sys::HtmlInputElement>(&doc, SUGGEST_RATE_INPUT);
-            refresh_custom_rate_line(&doc);
-            input.focus().ok();
-        },
-    );
     for (id, direction) in [
         (SUGGEST_RATE_STEP_DOWN, StepDirection::Down),
         (SUGGEST_RATE_STEP_UP, StepDirection::Up),
@@ -1892,15 +1822,19 @@ fn wire_suggest_rate_selector(doc: &Document) {
         crate::dom::listen(
             &element::<web_sys::HtmlButtonElement>(doc, id),
             "click",
-            move |_: web_sys::Event| {
+            move |event: web_sys::Event| {
+                let coarse = event
+                    .dyn_ref::<web_sys::MouseEvent>()
+                    .is_some_and(|mouse| mouse.shift_key());
                 let doc = crate::dom::document();
-                step_custom_rate(&doc, direction);
+                step_custom_rate(&doc, direction, coarse);
             },
         );
     }
-    // The field's arrow keys step too (the type=number semantics,
-    // hand-rolled: no native number parsing anywhere). Every other
-    // key edits the text; the input event's parse handles it.
+    // The field's arrow keys step too (the spin-box semantics,
+    // hand-rolled: no native number parsing anywhere). Shift = the
+    // coarse step, matching the buttons. Every other key edits the
+    // text; the input event's parse handles it.
     let input = element::<web_sys::HtmlInputElement>(doc, SUGGEST_RATE_INPUT);
     crate::dom::listen(
         input
@@ -1924,7 +1858,7 @@ fn wire_suggest_rate_selector(doc: &Document) {
             // The step consumes the key: the caret must not move.
             event.prevent_default();
             let doc = crate::dom::document();
-            step_custom_rate(&doc, direction);
+            step_custom_rate(&doc, direction, key_event.shift_key());
         },
     );
     crate::dom::listen(
@@ -1942,7 +1876,7 @@ fn wire_suggest_rate_selector(doc: &Document) {
                 Ok(rate) => {
                     element::<web_sys::HtmlElement>(&doc, SUGGEST_RATE_REFUSAL)
                         .set_text_content(Some(""));
-                    set_rate_selection(&doc, RateSelection::Custom { rate });
+                    set_rate_selection(&doc, rate);
                 }
                 Err(error) => {
                     // The refusal names the bounds; the entered text
@@ -1951,6 +1885,21 @@ fn wire_suggest_rate_selector(doc: &Document) {
                     element::<web_sys::HtmlElement>(&doc, SUGGEST_RATE_REFUSAL)
                         .set_text_content(Some(&error.detail));
                 }
+            }
+        },
+    );
+    // The edit's completion canonicalizes: on the change event (the
+    // field loses focus or the entry commits), a parseable text takes
+    // the held rate's canonical rendering. Typing "3.05" thus ends
+    // with "3.05" in the field; the live parse never rewrote it.
+    crate::dom::listen(
+        &element::<web_sys::HtmlInputElement>(doc, SUGGEST_RATE_INPUT),
+        "change",
+        move |_: web_sys::Event| {
+            let doc = crate::dom::document();
+            let text = text_of(&doc, SUGGEST_RATE_INPUT);
+            if parse_custom_rate(&text).is_ok() {
+                show_custom_rate_text(&doc);
             }
         },
     );
@@ -1984,6 +1933,69 @@ enum StripView {
 
 /// The strip's balance at one fee basis: completeness checked
 /// page-side, the money math in the wasm doors (D-1-2).
+fn apply_loaded_spend_weights(doc: &Document, inputs: &mut [anvil_wasm::build::BalanceInput]) {
+    let Some(weights) = loaded_spend_weights(doc) else {
+        return;
+    };
+    let Some(load_inputs) = loaded_inputs(doc) else {
+        return;
+    };
+    // The outpoint match: each row takes its own loaded input's
+    // spend fact; a row the load does not name keeps the class
+    // canonical's path (the row may be the user's own).
+    for input in inputs.iter_mut() {
+        let position = load_inputs.iter().position(|loaded| {
+            loaded.previous_txid == input.previous_txid.trim()
+                && loaded.previous_vout == input.previous_vout
+        });
+        if let Some(position) = position
+            && let Some(weight) = weights.get(position)
+        {
+            input.spend_weight_wu = Some(*weight);
+        }
+    }
+}
+
+/// The loaded transaction's own inputs (the outpoints), when the load
+/// box still holds a decodable transaction.
+fn loaded_inputs(doc: &Document) -> Option<Vec<anvil_wasm::build::LoadInputRow>> {
+    let hex = text_of(doc, "tx-load-hex");
+    if hex.trim().is_empty() {
+        return None;
+    }
+    anvil_wasm::build::tx_load_view_typed(&hex, load_profile(doc))
+        .ok()
+        .map(|view| view.inputs)
+}
+
+/// The loaded transaction's own per-input spend weights, in input
+/// order. None when the load box is empty or no longer decodes.
+fn loaded_spend_weights(doc: &Document) -> Option<Vec<u64>> {
+    let hex = text_of(doc, "tx-load-hex");
+    if hex.trim().is_empty() {
+        return None;
+    }
+    anvil_wasm::tx::tx_input_spend_weights_typed(&hex).ok()
+}
+
+/// The strip's fee basis: a loaded, unedited draft's own serialized
+/// size is the truth (the skeleton estimate would misrate it); the
+/// shared choice, so every recompute agrees with the strip.
+fn current_fee_basis(doc: &Document) -> anvil_wasm::build::FeeBasis {
+    if !draft_is_loaded_unedited(doc) {
+        return anvil_wasm::build::FeeBasis::Estimated;
+    }
+    match anvil_wasm::tx::tx_decode_typed(&text_of(doc, "tx-load-hex")) {
+        Ok(report) => match u64::try_from(report.vsize) {
+            Ok(actual_vsize) => anvil_wasm::build::FeeBasis::Exact { actual_vsize },
+            // Unreachable for a transaction that loaded; the honest
+            // downgrade keeps the strip alive regardless.
+            Err(_) => anvil_wasm::build::FeeBasis::Estimated,
+        },
+        Err(_) => anvil_wasm::build::FeeBasis::Estimated,
+    }
+}
+
 fn balance_view(doc: &Document, fee_rate_milli: u64) -> StripView {
     let input_rows = crate::rows::values(doc, INPUT_GROUP.rows_id);
     let output_rows = crate::rows::values(doc, OUTPUT_GROUP.rows_id);
@@ -1993,19 +2005,18 @@ fn balance_view(doc: &Document, fee_rate_milli: u64) -> StripView {
     {
         return StripView::Unknown("fill the output amounts first".into());
     }
-    let inputs = match parse_balance_inputs(&input_rows) {
-        Ok(inputs) => inputs,
+    let inputs = match anvil_wasm::build::parse_balance_inputs(&input_rows) {
+        Ok(mut inputs) => {
+            apply_loaded_spend_weights(doc, &mut inputs);
+            inputs
+        }
         Err(_) => return StripView::Unknown("fill input details first".into()),
     };
-    let outputs = match parse_output_rows(&output_rows) {
+    let outputs = match anvil_wasm::build::parse_output_rows(&output_rows) {
         Ok(outputs) => outputs,
         Err(_) => return StripView::Unknown("check the output amounts".into()),
     };
-    let basis = if draft_is_loaded_unedited(doc) {
-        anvil_wasm::build::FeeBasis::Exact
-    } else {
-        anvil_wasm::build::FeeBasis::Estimated
-    };
+    let basis = current_fee_basis(doc);
     match anvil_wasm::build::balance_view_typed(
         &inputs,
         &outputs,
@@ -2018,122 +2029,68 @@ fn balance_view(doc: &Document, fee_rate_milli: u64) -> StripView {
     }
 }
 
-/// The rows to the balance door's input shape: the outpoint and
-/// sequence always, the amount only when the cell carries one (a
-/// loaded transaction's rows start with the amounts empty). The
-/// prevout script is NOT read: the balance math never sees it.
-fn parse_balance_inputs(
-    rows: &[Vec<String>],
-) -> Result<Vec<anvil_wasm::build::BalanceInput>, anvil_wasm::error::WasmError> {
-    rows.iter()
-        .map(|fields| match fields.as_slice() {
-            [txid, vout, sats, _script, sequence] => {
-                let vout = vout.trim().parse::<u32>().map_err(|_| {
-                    anvil_wasm::error::WasmError::msg(format!(
-                        "Output index must be a whole number, not {vout:?}."
-                    ))
-                })?;
-                let sequence = sequence.trim().parse::<u32>().map_err(|_| {
-                    anvil_wasm::error::WasmError::msg(format!(
-                        "Sequence must be a whole number, not {sequence:?}."
-                    ))
-                })?;
-                let value_sats = match sats.trim() {
-                    "" => None,
-                    text => Some(text.parse::<u64>().map_err(|_| {
-                        anvil_wasm::error::WasmError::msg(format!(
-                            "Input amount must be a whole number of satoshis, not {text:?}."
-                        ))
-                    })?),
-                };
-                Ok(anvil_wasm::build::BalanceInput {
-                    previous_txid: txid.trim().to_string(),
-                    previous_vout: vout,
-                    sequence,
-                    value_sats,
-                })
-            }
-            _ => Err(anvil_wasm::error::WasmError::msg(
-                "every input row needs all five fields filled in.",
-            )),
-        })
-        .collect()
-}
-
-/// Whether the draft is exactly the loaded transaction: the load box
-/// holds a transaction and every field the LOAD set still matches.
-/// The match is CONTENT-KEYED, not position-keyed: the reorder
-/// arrows swap rows without changing any row's content, so the match
-/// survives them -- the inputs pair by outpoint identity (the
-/// outpoint is the input's identity; the sequence rides its row) and
-/// the outputs compare as a multiset of (value, kind, destination)
-/// rows, two identical outputs interchangeable. An edit of any
-/// loaded value (an amount, a destination, a sequence) breaks the
-/// pairing. The prevout fill's amount and script writes started
-/// empty at load, so they never break the match. The exact fee basis
+/// Whether the draft is exactly the loaded transaction: the page
+/// hands the engine the load box's hex, the profile, the version and
+/// lock time field texts, and the rows' field vectors; the engine's
+/// pure verdict decides. The match is CONTENT-KEYED, not
+/// position-keyed: the reorder arrows swap rows without changing any
+/// row's content, so the match survives them. The exact fee basis
 /// rides this: the signed transaction's own in-minus-out truth only
 /// describes the transaction it was loaded from.
 fn draft_is_loaded_unedited(doc: &Document) -> bool {
-    let hex = text_of(doc, "tx-load-hex");
-    if hex.trim().is_empty() {
-        return false;
-    }
-    let Ok(view) = anvil_wasm::build::tx_load_view_typed(&hex, load_profile(doc)) else {
-        return false;
-    };
-    if element::<HtmlSelectElement>(doc, "tx-version").value() != view.version.to_string()
-        || element::<HtmlInputElement>(doc, "tx-locktime").value() != view.locktime.to_string()
-    {
-        return false;
-    }
-    let inputs = crate::rows::values(doc, INPUT_GROUP.rows_id);
-    let outputs = crate::rows::values(doc, OUTPUT_GROUP.rows_id);
-    // The rows to the engine's key form: the outpoint and sequence
-    // for an input (a load-fresh row's amount and script cells stay
-    // out of the match), the value, kind and destination for an
-    // output. A row whose text no longer parses cannot state the
-    // loaded transaction's content, so it refuses the match.
-    let draft_inputs: Option<Vec<anvil_wasm::build::LoadInputRow>> = inputs
-        .iter()
-        .map(|fields| match fields.as_slice() {
-            [txid, vout, _sats, _script, sequence] => Some(anvil_wasm::build::LoadInputRow {
-                previous_txid: txid.trim().to_string(),
-                previous_vout: vout.trim().parse().ok()?,
-                sequence: sequence.trim().parse().ok()?,
-            }),
-            _ => None,
-        })
-        .collect();
-    let draft_outputs: Option<Vec<anvil_wasm::build::LoadOutputRow>> = outputs
-        .iter()
-        .map(|fields| match fields.as_slice() {
-            [kind, destination, sats] => Some(anvil_wasm::build::LoadOutputRow {
-                value_sats: sats.trim().parse().ok()?,
-                kind: kind.trim().to_string(),
-                destination: destination.trim().to_string(),
-            }),
-            _ => None,
-        })
-        .collect();
-    let (Some(draft_inputs), Some(draft_outputs)) = (draft_inputs, draft_outputs) else {
-        return false;
-    };
-    anvil_wasm::build::draft_rows_match_loaded(&draft_inputs, &draft_outputs, &view)
+    anvil_wasm::build::draft_is_loaded_unedited(
+        &text_of(doc, "tx-load-hex"),
+        load_profile(doc),
+        &element::<HtmlSelectElement>(doc, "tx-version").value(),
+        &element::<HtmlInputElement>(doc, "tx-locktime").value(),
+        &crate::rows::values(doc, INPUT_GROUP.rows_id),
+        &crate::rows::values(doc, OUTPUT_GROUP.rows_id),
+    )
 }
 
-/// The strip's fee note at one fee basis. The EXACT basis names the
-/// draft's own fee ("Fee:", the signed transaction's truth;
-/// rate-independent, so no rate is named). The estimate basis keeps
-/// the estimated label, with the rate named when the basis is not
-/// the policy rate (the policy basis is the strip's standing
-/// assumption). The absent figure (the exact basis with the outputs
-/// already above the inputs: no fee exists) names nothing.
+/// The strip's fee note at one fee basis. The ACTUAL fee renders
+/// whenever every prevout amount is known ("Fee:", the draft's own
+/// truth; rate-independent, so no rate is named), with the diverging
+/// TARGET (the estimate at the selected rate) beside it when they
+/// differ. The estimate-only figure keeps the estimated label (with
+/// the rate named when the basis is not the policy rate) - some
+/// prevout amount is still unknown, so there is no actual fee to
+/// show. The absent figure (the outputs already above the inputs: no
+/// fee exists) names nothing here; the deficit wording rides the
+/// state's own line.
 fn fee_note(view: &anvil_wasm::build::BalanceView, fee_rate_milli: u64) -> String {
+    // The transaction's own rate beside its fee: the figure the user
+    // inspecting a loaded transaction reads (never the selected
+    // editing rate). Present exactly when the fee figure carries the
+    // real fee.
+    let effective = || {
+        view.effective_rate_milli
+            .map(|rate| {
+                format!(
+                    " \u{b7} {} sats/vByte effective",
+                    anvil_wasm::build::canonical_rate_text(rate)
+                )
+            })
+            .unwrap_or_default()
+    };
     match view.fee {
         anvil_wasm::build::FeeFigure::Exact { fee_sats } => {
             format!(
-                " \u{b7} Fee: {} sats",
-                anvil_wasm::support::grouped(fee_sats)
+                " \u{b7} Fee: {} sats{}",
+                anvil_wasm::support::grouped(fee_sats),
+                effective()
+            )
+        }
+        anvil_wasm::build::FeeFigure::ExactWithTarget {
+            actual_sats,
+            target_sats,
+        } => {
+            format!(
+                " \u{b7} Fee: {} sats{} \u{b7} Target fee at {} sats/vByte: {} sats",
+                anvil_wasm::support::grouped(actual_sats),
+                effective(),
+                anvil_wasm::build::canonical_rate_text(fee_rate_milli),
+                anvil_wasm::support::grouped(target_sats)
             )
         }
         anvil_wasm::build::FeeFigure::Estimated { fee_sats } => {
@@ -2193,6 +2150,16 @@ fn balance_strip_line(view: &anvil_wasm::build::BalanceView, fee_rate_milli: u64
                 anvil_wasm::support::grouped(*sats)
             )
         }
+        // The deficit: the outputs exceed the inputs outright. The
+        // honest wording names the gap; never a negative fee. The
+        // estimate note rides when the basis carries one (the
+        // reductions' give covers it too).
+        anvil_wasm::build::BalanceState::Deficit { sats } => {
+            format!(
+                "The outputs exceed the inputs by {} sats (over-assigned){note}",
+                anvil_wasm::support::grouped(*sats)
+            )
+        }
     }
 }
 
@@ -2202,12 +2169,15 @@ fn balance_strip_line(view: &anvil_wasm::build::BalanceView, fee_rate_milli: u64
 /// selection's basis, so no path can fall back to a hardcoded policy
 /// basis (the apply-path defect: the post-apply refresh reverted the
 /// strip to the policy figures the user's rate had replaced).
-/// The transaction checks checklist's element ids: the three status
+/// The transaction checks checklist's element ids: the four status
 /// icons (each row's label is the static markup, the exact wording;
-/// the icon carries the state's glyph, class, and accessible label).
+/// the icon carries the state's glyph, class, and accessible label)
+/// and the excessive-fee warning strip beneath the list.
 const CHECK_AMOUNTS_ICON: &str = "tx-check-amounts-icon";
 const CHECK_COVERAGE_ICON: &str = "tx-check-coverage-icon";
 const CHECK_DUST_ICON: &str = "tx-check-dust-icon";
+const CHECK_EXCESSIVE_ICON: &str = "tx-check-excessive-icon";
+const CHECKS_WARNING: &str = "tx-checks-warning";
 
 /// The checklist's icon per state: the glyph, class, and accessible
 /// label. Pure, so the states' rendering is pinned by test.
@@ -2221,17 +2191,19 @@ fn check_icon(state: anvil_wasm::build::CheckState) -> (&'static str, &'static s
     }
 }
 
-/// The checklist's three rows from the snapshot: the icon's glyph,
-/// class, and accessible label per state. The dash is the ONLY
-/// honest icon for a fact the draft does not determine yet; a green
-/// check never renders for an unknown fact. The glyphs ride the
-/// fill bar's shape vocabulary (the check, the cross, the dash),
-/// never color alone.
+/// The checklist's four rows from the snapshot: the icon's glyph,
+/// class, and accessible label per state, plus the excessive-fee
+/// warning's strip (its Failed data, the door's own sentence). The
+/// dash is the ONLY honest icon for a fact the draft does not
+/// determine yet; a green check never renders for an unknown fact.
+/// The glyphs ride the fill bar's shape vocabulary (the check, the
+/// cross, the dash), never color alone.
 fn render_transaction_checks(doc: &Document, checks: &anvil_wasm::build::TransactionChecks) {
     for (id, state) in [
         (CHECK_AMOUNTS_ICON, checks.input_amounts_known),
         (CHECK_COVERAGE_ICON, checks.payments_and_fee_covered),
         (CHECK_DUST_ICON, checks.outputs_meet_dust_limits),
+        (CHECK_EXCESSIVE_ICON, checks.fee_not_excessive),
     ] {
         let icon = element::<web_sys::HtmlElement>(doc, id);
         let (glyph, class, label) = check_icon(state);
@@ -2249,11 +2221,107 @@ fn render_transaction_checks(doc: &Document, checks: &anvil_wasm::build::Transac
 /// here recalculates independently. When the draft stops being
 /// unassigned, the change editor closes: its premise died, and a
 /// stale preview must not linger.
+/// The sections' own serialized footprints (the user's order: the
+/// size lives beside the rows): each legend carries its rows' vbytes
+/// over the same class-canonical assembly the estimate basis uses.
+/// Unknown-shaped rows read 0 (no honest number exists yet).
+fn render_section_sizes(doc: &Document) {
+    let input_rows = crate::rows::values(doc, INPUT_GROUP.rows_id);
+    let output_rows = crate::rows::values(doc, OUTPUT_GROUP.rows_id);
+    let sizes = (|| {
+        let inputs = anvil_wasm::build::parse_balance_inputs(&input_rows).ok()?;
+        let outputs = anvil_wasm::build::parse_output_rows(&output_rows).ok()?;
+        anvil_wasm::build::section_vbytes(&inputs, &outputs, load_profile(doc)).ok()
+    })()
+    .unwrap_or((0, 0));
+    element::<web_sys::HtmlElement>(doc, "tx-inputs-size").set_text_content(Some(&format!(
+        "\u{00b7} {} vB",
+        anvil_wasm::support::grouped(sizes.0)
+    )));
+    element::<web_sys::HtmlElement>(doc, "tx-outputs-size").set_text_content(Some(&format!(
+        "\u{00b7} {} vB",
+        anvil_wasm::support::grouped(sizes.1)
+    )));
+    // Each row's own footprint rides its stamp: the weight's quarter
+    // vbytes, rendered as exact quarters (8.5 vB) or whole vB. The
+    // renumber pass rewrites the stamp's own text, so the size span
+    // is removed and re-added here on every pass.
+    let profile = load_profile(doc);
+    let inputs = anvil_wasm::build::parse_balance_inputs(&input_rows);
+    let outputs = anvil_wasm::build::parse_output_rows(&output_rows);
+    stamp_row_sizes(
+        doc,
+        INPUT_GROUP.rows_id,
+        inputs
+            .iter()
+            .flatten()
+            .map(anvil_wasm::build::input_row_weight_wu)
+            .collect(),
+    );
+    if let Ok(outputs) = &outputs {
+        stamp_row_sizes(
+            doc,
+            OUTPUT_GROUP.rows_id,
+            outputs
+                .iter()
+                .map(|row| anvil_wasm::build::output_row_weight_wu(row, profile).unwrap_or(0))
+                .collect(),
+        );
+    }
+}
+
+/// One row's vbytes: the weight's exact quarter-vB figure (the wu
+/// over 4), trimmed to whole vB when it divides evenly.
+fn row_vbytes_text(weight_wu: u64) -> String {
+    let whole = weight_wu / 4;
+    let quarters = weight_wu % 4;
+    if quarters == 0 {
+        format!("{} vB", anvil_wasm::support::grouped(whole))
+    } else {
+        format!(
+            "{}.{:0>2} vB",
+            anvil_wasm::support::grouped(whole),
+            quarters * 25
+        )
+    }
+}
+
+/// Walks a group's rows and re-stamps each row's size span inside
+/// its index stamp (remove + re-add: the renumber pass may have
+/// rewritten the stamp's text and dropped the span).
+fn stamp_row_sizes(doc: &Document, rows_id: &str, weights: Vec<u64>) {
+    let list = element::<Element>(doc, rows_id)
+        .query_selector_all(&format!(".{}", crate::rows::ROW_CLASS))
+        .expect("the row rows query");
+    for (at, row) in crate::dom::nodes(&list).into_iter().enumerate() {
+        let Some(stamp) = row
+            .query_selector(".row-index")
+            .expect("the row-index query")
+        else {
+            continue;
+        };
+        if let Some(existing) = stamp.query_selector(".row-size").ok().flatten() {
+            existing.remove();
+        }
+        let Some(weight) = weights.get(at) else {
+            continue;
+        };
+        stamp
+            .append_child(&crate::dom::el_text(
+                doc,
+                "span",
+                "row-size",
+                &format!(" \u{00b7} {}", row_vbytes_text(*weight)),
+            ))
+            .ok();
+    }
+}
+
 fn refresh_balance_strip(doc: &Document) {
     let line = element::<web_sys::HtmlElement>(doc, BALANCE_LINE);
     let action = element::<web_sys::HtmlButtonElement>(doc, BALANCE_ACTION);
-    let review = element::<web_sys::HtmlButtonElement>(doc, BALANCE_REVIEW);
     let editor = element::<web_sys::HtmlElement>(doc, CHANGE_EDITOR);
+    render_section_sizes(doc);
     match balance_view(doc, selected_rate()) {
         StripView::Unknown(reason) => {
             // No snapshot: no figures, no checklist, no panel (the
@@ -2261,27 +2329,63 @@ fn refresh_balance_strip(doc: &Document) {
             // together).
             line.set_text_content(Some(&unknown_strip_line(&reason)));
             action.set_hidden(true);
-            review.set_hidden(true);
             close_change_editor(doc);
             close_suggestions(doc);
         }
         StripView::Computed(view) => {
+            // The import adopts its own rate: at the FIRST exact
+            // compute of a loaded, unedited draft, the spin box takes
+            // the transaction's own effective rate - the box edits
+            // the current value, and the current value is the
+            // transaction being imported. Once per import: from here
+            // on the box is the user's to edit.
+            if !RATE_ADOPTED.with(std::cell::Cell::get)
+                && draft_is_loaded_unedited(doc)
+                && let Some(effective) = view.effective_rate_milli
+            {
+                RATE_ADOPTED.with(|flag| flag.set(true));
+                let clamped = effective.clamp(
+                    anvil_wasm::build::CUSTOM_RATE_FLOOR_MILLI,
+                    anvil_wasm::build::CUSTOM_RATE_CAP_MILLI,
+                );
+                if clamped != selected_rate() {
+                    set_rate_selection(doc, clamped);
+                    // The box's own text: the adopted rate's
+                    // canonical form (the steps do the same).
+                    show_custom_rate_text(doc);
+                    return;
+                }
+            }
             // The strip's line: the snapshot's own state at the held
             // selection's basis.
             line.set_text_content(Some(&balance_strip_line(&view, selected_rate())));
-            // The checklist: the same snapshot's three facts.
+            // The checklist: the same snapshot's four facts, plus the
+            // excessive-fee warning's strip when it fails.
             render_transaction_checks(doc, &view.checks);
+            let warning = element::<web_sys::HtmlElement>(doc, CHECKS_WARNING);
+            match &view.excessive_fee_warning {
+                Some(sentence) => {
+                    warning.set_text_content(Some(sentence));
+                    warning.set_hidden(false);
+                }
+                None => {
+                    warning.set_text_content(Some(""));
+                    warning.set_hidden(true);
+                }
+            }
             // One exhaustive pass classifies the controls from the
             // state itself: no is-variant round-trips, and a new
-            // BalanceState must decide here.
-            let (unassigned, over_assigned) = match &view.state {
-                anvil_wasm::build::BalanceState::Unknown { reason: _ } => (false, false),
-                anvil_wasm::build::BalanceState::Balanced => (false, false),
-                anvil_wasm::build::BalanceState::Unassigned { sats: _ } => (true, false),
-                anvil_wasm::build::BalanceState::OverAssigned { sats: _ } => (false, true),
+            // BalanceState must decide here. The deficit behaves like
+            // over-assigned for the controls (no change editor; the
+            // suggestions panel names the reductions).
+            let unassigned = match &view.state {
+                anvil_wasm::build::BalanceState::Unknown { reason: _ } => false,
+                anvil_wasm::build::BalanceState::Balanced => false,
+                anvil_wasm::build::BalanceState::Unassigned { sats: _ } => true,
+                anvil_wasm::build::BalanceState::OverAssigned { sats: _ }
+                | anvil_wasm::build::BalanceState::Deficit { sats: _ } => false,
             };
             action.set_hidden(!unassigned || !editor.hidden());
-            review.set_hidden(!over_assigned);
             // The suggestions panel's premise: the snapshot's fee
             // figure exists (the toggle's visibility rides it). Once
             // open the panel STAYS open across states: at balanced
@@ -2291,6 +2395,7 @@ fn refresh_balance_strip(doc: &Document) {
                 close_suggestions(doc);
             } else {
                 element::<web_sys::HtmlButtonElement>(doc, SUGGEST_TOGGLE).set_hidden(false);
+                render_suggest_bar_state(doc, &view.checks);
                 if suggestions_expanded(doc) {
                     render_suggestions(doc, &view);
                 }
@@ -2313,7 +2418,6 @@ fn refresh_balance_strip(doc: &Document) {
 fn open_change_editor(doc: &Document) {
     element::<web_sys::HtmlElement>(doc, CHANGE_EDITOR).set_hidden(false);
     element::<web_sys::HtmlButtonElement>(doc, BALANCE_ACTION).set_hidden(true);
-    element::<web_sys::HtmlButtonElement>(doc, BALANCE_REVIEW).set_hidden(true);
     refresh_change_plan(doc);
     let address = element::<web_sys::HtmlInputElement>(doc, CHANGE_ADDRESS);
     address.focus().ok();
@@ -2337,7 +2441,7 @@ fn close_change_editor(doc: &Document) {
 /// The editor's derived plan, recomputed on open and on every address
 /// edit: the numbers come from the wasm door, and the confirm button's
 /// disabled state and its reason come from the plan's own data. The
-/// fee estimate names its assumption (the dust-policy rate over the
+/// fee estimate names its assumption (the selected rate over the
 /// unsigned size) so nothing here reads as a market rate.
 fn refresh_change_plan(doc: &Document) {
     let note = element::<web_sys::HtmlElement>(doc, CHANGE_NOTE);
@@ -2356,8 +2460,8 @@ fn refresh_change_plan(doc: &Document) {
     let input_rows = crate::rows::values(doc, INPUT_GROUP.rows_id);
     let output_rows = crate::rows::values(doc, OUTPUT_GROUP.rows_id);
     let (Ok(inputs), Ok(outputs)) = (
-        parse_input_rows(&input_rows),
-        parse_output_rows(&output_rows),
+        anvil_wasm::build::parse_input_rows(&input_rows),
+        anvil_wasm::build::parse_output_rows(&output_rows),
     ) else {
         note.set_text_content(Some(
             "Check the input and output details first; the plan needs complete rows.",
@@ -2365,67 +2469,27 @@ fn refresh_change_plan(doc: &Document) {
         confirm.set_disabled(true);
         return;
     };
-    match anvil_wasm::build::change_plan_typed(&inputs, &outputs, &address, &chain_profile_id(doc))
-    {
-        Ok(anvil_wasm::build::ChangePlan::Addable {
-            change_sats,
-            remainder_before_sats,
-            estimated_fee_sats,
-            estimated_fee_delta_sats,
-            vsize_with_change,
-        }) => {
-            amount.set_value(&anvil_wasm::support::grouped(change_sats));
-            // The visible reconciliation (the round-14 finding): the
-            // remainder before, the fee including the change, and the
-            // delta sentence. The rate stays a POLICY estimate: no
-            // live network fee recommendation is fetched.
-            fee_line.set_text_content(Some(&format!(
-                "Remainder before the change: {} sats. Estimated fee including the change output: {} sats at the {} sats/vByte policy rate; a live network fee recommendation is not fetched ({} vbytes, estimated: the final signed size is larger). Adding change raises the estimated fee by {} sats.",
-                anvil_wasm::support::grouped(remainder_before_sats),
-                anvil_wasm::support::grouped(estimated_fee_sats),
-                anvil_wasm::build::DUST_POLICY_SAT_PER_VBYTE,
-                vsize_with_change,
-                anvil_wasm::support::grouped(estimated_fee_delta_sats)
-            )));
-            note.set_text_content(Some(
-                "The change output joins the rows as a normal output you can edit; later edits never resize it. Anvil never infers the destination.",
-            ));
-            confirm.set_text_content(Some(&format!(
-                "Add {} sats as change",
-                anvil_wasm::support::grouped(change_sats)
-            )));
-            confirm.set_disabled(false);
-        }
-        Ok(anvil_wasm::build::ChangePlan::FeeExceedsRemainder {
-            remainder_sats,
-            estimated_fee_sats,
-        }) => {
-            amount.set_value("");
-            fee_line.set_text_content(Some(&format!(
-                "Estimated fee including the change output: {} sats (estimated: the final signed size is larger).",
-                anvil_wasm::support::grouped(estimated_fee_sats)
-            )));
-            note.set_text_content(Some(&format!(
-                "The remainder ({} sats) cannot cover the estimated fee including the new output ({} sats). Assign less to the payments or add funds.",
-                anvil_wasm::support::grouped(remainder_sats),
-                anvil_wasm::support::grouped(estimated_fee_sats)
-            )));
-            confirm.set_text_content(Some("Add as change"));
-            confirm.set_disabled(true);
-        }
-        Ok(anvil_wasm::build::ChangePlan::Dust {
-            change_sats,
-            minimal_non_dust_sats,
-        }) => {
-            amount.set_value(&anvil_wasm::support::grouped(change_sats));
-            fee_line.set_text_content(Some(""));
-            note.set_text_content(Some(&format!(
-                "The calculated change ({} sats) would be dust under the selected profile's dust policy (minimum {} sats). Assign the remainder to a payment or add funds.",
-                anvil_wasm::support::grouped(change_sats),
-                anvil_wasm::support::grouped(minimal_non_dust_sats)
-            )));
-            confirm.set_text_content(Some("Add as change"));
-            confirm.set_disabled(true);
+    match anvil_wasm::build::change_plan_typed(
+        &inputs,
+        &outputs,
+        &address,
+        &chain_profile_id(doc),
+        selected_rate(),
+    ) {
+        Ok(plan) => {
+            // The texts and figures are the engine's pure view (the
+            // money sentences, the amount, the confirm's state);
+            // this only stamps them. The amount renders grouped (the
+            // display's thousands separators over the exact sats).
+            let texts = anvil_wasm::build::change_editor_texts(&plan);
+            match texts.amount_sats {
+                Some(sats) => amount.set_value(&anvil_wasm::support::grouped(sats)),
+                None => amount.set_value(""),
+            }
+            fee_line.set_text_content(Some(&texts.fee_line));
+            note.set_text_content(Some(&texts.note));
+            confirm.set_text_content(Some(&texts.confirm_label));
+            confirm.set_disabled(!texts.confirm_enabled);
         }
         Err(error) => {
             amount.set_value("");
@@ -2454,13 +2518,18 @@ fn confirm_change_output(doc: &Document) {
     let input_rows = crate::rows::values(doc, INPUT_GROUP.rows_id);
     let output_rows = crate::rows::values(doc, OUTPUT_GROUP.rows_id);
     let (Ok(inputs), Ok(outputs)) = (
-        parse_input_rows(&input_rows),
-        parse_output_rows(&output_rows),
+        anvil_wasm::build::parse_input_rows(&input_rows),
+        anvil_wasm::build::parse_output_rows(&output_rows),
     ) else {
         return;
     };
-    let plan =
-        anvil_wasm::build::change_plan_typed(&inputs, &outputs, &address, &chain_profile_id(doc));
+    let plan = anvil_wasm::build::change_plan_typed(
+        &inputs,
+        &outputs,
+        &address,
+        &chain_profile_id(doc),
+        selected_rate(),
+    );
     let Ok(plan) = plan else {
         return;
     };
@@ -2473,6 +2542,7 @@ fn confirm_change_output(doc: &Document) {
         estimated_fee_sats: _,
         estimated_fee_delta_sats: _,
         vsize_with_change: _,
+        fee_rate_milli: _,
     } = plan
     else {
         return;
@@ -2493,6 +2563,37 @@ fn confirm_change_output(doc: &Document) {
 
 // --- over-assigned suggestions: the balance strip's second panel -----
 
+/// The suggestions bar's own glyph and state (the fill bar's
+/// grammar): the transaction checks summarized at a glance on the
+/// closed bar - all passed reads the green check, any failed the
+/// red cross, otherwise the muted dash.
+fn render_suggest_bar_state(doc: &Document, checks: &anvil_wasm::build::TransactionChecks) {
+    let all = [
+        checks.input_amounts_known,
+        checks.payments_and_fee_covered,
+        checks.outputs_meet_dust_limits,
+        checks.fee_not_excessive,
+    ];
+    let (glyph, state) = if all
+        .iter()
+        .all(|c| *c == anvil_wasm::build::CheckState::Passed)
+    {
+        ("\u{2713}", "complete")
+    } else if all.contains(&anvil_wasm::build::CheckState::Failed) {
+        ("\u{2715}", "error")
+    } else {
+        ("\u{2013}", "partial")
+    };
+    let bar = element::<web_sys::HtmlButtonElement>(doc, SUGGEST_TOGGLE);
+    bar.set_attribute("data-state", state).ok();
+    bar.set_attribute(
+        "data-error",
+        if state == "error" { "true" } else { "false" },
+    )
+    .ok();
+    element::<web_sys::HtmlElement>(doc, SUGGEST_BAR_GLYPH).set_text_content(Some(glyph));
+}
+
 /// Whether the suggestions panel is expanded (the toggle's
 /// aria-expanded is the state, the fill bar's pattern).
 fn suggestions_expanded(doc: &Document) -> bool {
@@ -2512,19 +2613,30 @@ fn set_suggest_expanded(doc: &Document, open: bool) {
         .ok();
     element::<web_sys::HtmlElement>(doc, SUGGEST_PANEL).set_hidden(!open);
     // The selection is a persisted draft pref: opening projects the
-    // HELD selection (never a reset -- in custom mode the field
-    // takes the held rate's canonical text and the parse line
-    // re-derives), and closing keeps it (the strip re-renders at the
-    // held basis in the same pass). Only the profile change's and
-    // the armed clear's invalidation rewinds it. The toggle itself
-    // stays put: the panel's premise is the fee figure's existence,
-    // and the strip refresh manages the toggle from the snapshot.
+    // HELD rate (never a reset -- the field takes the held rate's
+    // canonical text and the parse line re-derives), and closing
+    // keeps it (the strip re-renders at the held basis in the same
+    // pass). Only the profile change's and the armed clear's
+    // invalidation rewinds it. The toggle itself stays put: the
+    // panel's premise is the fee figure's existence, and the strip
+    // refresh manages the toggle from the snapshot.
     if open {
+        // The field's canonical write belongs to the panel's OPENING
+        // (the closed -> open transition) and the explicit paths (a
+        // step, the reset, the restore). A re-render while ALREADY
+        // open (the strip's refresh after a rate edit) must NOT
+        // rewrite the field: the user is mid-typing, and the live
+        // parse would otherwise canonicalize under their caret (the
+        // typing "3.05" -> "3" -> "35" bug).
+        let was_closed = element::<web_sys::HtmlButtonElement>(doc, SUGGEST_TOGGLE)
+            .get_attribute("aria-expanded")
+            .as_deref()
+            != Some("true");
         render_rate_selector(doc);
-        if rate_selection_is_custom() {
+        if was_closed {
             show_custom_rate_text(doc);
-            refresh_custom_rate_line(doc);
         }
+        refresh_custom_rate_line(doc);
         match balance_view(doc, selected_rate()) {
             StripView::Computed(view) => render_suggestions(doc, &view),
             StripView::Unknown(_) => clear_suggestions(doc),
@@ -2574,6 +2686,131 @@ fn clear_suggestions(doc: &Document) {
 /// Nothing applies itself: an adjust click is the only write, and it
 /// re-validates the proposal against the current rows first (a stale
 /// proposal never applies).
+/// The assign surface's render: the mirror of the reductions. The
+/// draft leaves sats unassigned at the user's rate (the fee they
+/// chose sits below the draft's own); each row proposes absorbing
+/// the whole excess into one payment, landing the draft balanced.
+/// The change-output button on the strip stays: an equal
+/// alternative, not replaced.
+fn render_assign_suggestions(
+    doc: &Document,
+    view: &anvil_wasm::build::BalanceView,
+    remainder_sats: u64,
+    rows: &[anvil_wasm::build::AssignRow],
+) {
+    let rows_box = element::<web_sys::HtmlElement>(doc, SUGGEST_ROWS);
+    let facts = element::<web_sys::HtmlElement>(doc, SUGGEST_FACTS);
+    let title = element::<web_sys::HtmlElement>(doc, SUGGEST_TITLE);
+    let teach = element::<web_sys::HtmlElement>(doc, SUGGEST_TEACH);
+    if rows.is_empty() {
+        // Every output is a data output (the OP_RETURN): no payment
+        // exists to raise, so the honest line names the change path.
+        title.set_hidden(true);
+        teach.set_hidden(true);
+        let none_line = element::<web_sys::HtmlElement>(doc, SUGGEST_NONE);
+        none_line.set_hidden(false);
+        none_line.set_class_name(&format!("hint {}", Severity::Info.strip_classes()));
+        none_line.set_text_content(Some(
+            "No payment output can take the excess: add it as a change output instead.",
+        ));
+        render_last_output(doc, &None, &view.state);
+        return;
+    }
+    let fee_clause = match view.fee {
+        anvil_wasm::build::FeeFigure::ExactWithTarget {
+            actual_sats,
+            target_sats: _,
+        } => format!(
+            "The draft's own fee is {} sats",
+            anvil_wasm::support::grouped(actual_sats)
+        ),
+        anvil_wasm::build::FeeFigure::Estimated { fee_sats } => format!(
+            "The estimated fee is {} sats",
+            anvil_wasm::support::grouped(fee_sats)
+        ),
+        // The exact figure (the target == the actual) leaves nothing
+        // unassigned; the surface never rides it.
+        anvil_wasm::build::FeeFigure::Exact { fee_sats: _ }
+        | anvil_wasm::build::FeeFigure::Absent => String::from("The draft"),
+    };
+    facts.set_text_content(Some(&format!(
+        "{fee_clause} above the fee at your selected {} sats/vByte rate: the adjustments below add the {}-sat excess to one payment and balance the draft. Adding changes the size, and with it the fee; the strip recomputes on apply.",
+        anvil_wasm::build::canonical_rate_text(selected_rate()),
+        anvil_wasm::support::grouped(remainder_sats)
+    )));
+    title.set_text_content(Some("Add the excess to one payment"));
+    teach.set_hidden(false);
+    teach.set_text_content(Some(
+        "Press Adjust on one payment: it takes the whole excess and the draft balances. Nothing changes until you press.",
+    ));
+    let rows_list = element::<Element>(doc, OUTPUT_GROUP.rows_id)
+        .query_selector_all(&format!(".{}", crate::rows::ROW_CLASS))
+        .expect("the output rows query");
+    let row_elements = crate::dom::nodes(&rows_list);
+    let row_values = crate::rows::values(doc, OUTPUT_GROUP.rows_id);
+    for row in rows {
+        let index = usize::try_from(row.index).expect("the door's index is a row position");
+        let Some(row_element) = row_elements.get(index) else {
+            continue;
+        };
+        let address = row_values
+            .get(index)
+            .and_then(|fields| fields.get(1))
+            .cloned()
+            .unwrap_or_default();
+        let entry = crate::dom::el(doc, "div", "suggest-row");
+        let label = crate::dom::el(doc, "span", "suggest-label");
+        let tag = row_element
+            .get_attribute("data-row-tag")
+            .filter(|tag| !tag.is_empty());
+        label.set_text_content(Some(&anvil_wasm::address::suggestion_label(
+            index,
+            tag.as_deref(),
+            &address,
+        )));
+        entry.append_child(&label).ok();
+        let delta = crate::dom::el(doc, "span", "suggest-delta");
+        delta.set_text_content(Some(&format!(
+            "{} \u{2192} {} sats (add {} sats)",
+            anvil_wasm::support::grouped(row.current_sats),
+            anvil_wasm::support::grouped(row.proposed_sats),
+            anvil_wasm::support::grouped(row.add_sats)
+        )));
+        entry.append_child(&delta).ok();
+        let adjust = crate::dom::el_text(doc, "button", "secondary suggest-apply", "Adjust");
+        adjust.set_attribute("type", "button").ok();
+        adjust
+            .set_attribute(
+                "aria-label",
+                &format!(
+                    "Add {} sats to output #{}, raising it to {} sats",
+                    anvil_wasm::support::grouped(row.add_sats),
+                    row.index,
+                    anvil_wasm::support::grouped(row.proposed_sats)
+                ),
+            )
+            .ok();
+        // The same stale-guarded one write the reductions use: the
+        // door re-runs on the rows as they are NOW; only a
+        // still-proposed identical proposal applies.
+        let row_index = row.index;
+        let proposed = row.proposed_sats;
+        crate::dom::listen(
+            adjust
+                .dyn_ref::<web_sys::EventTarget>()
+                .expect("a button is an event target"),
+            "click",
+            move |_: web_sys::Event| {
+                let doc = crate::dom::document();
+                apply_row_adjustment(&doc, row_index, proposed);
+            },
+        );
+        entry.append_child(&adjust).ok();
+        rows_box.append_child(&entry).ok();
+    }
+    render_last_output(doc, &None, &view.state);
+}
+
 fn render_suggestions(doc: &Document, view: &anvil_wasm::build::BalanceView) {
     let rows_box = element::<web_sys::HtmlElement>(doc, SUGGEST_ROWS);
     let plans_box = element::<web_sys::HtmlElement>(doc, SUGGEST_PLANS);
@@ -2589,14 +2826,41 @@ fn render_suggestions(doc: &Document, view: &anvil_wasm::build::BalanceView) {
     none_line.set_class_name("hint");
     title.set_hidden(false);
     let teach = element::<web_sys::HtmlElement>(doc, SUGGEST_TEACH);
-    // The figures line: the snapshot's own fee figure at its own
-    // basis (the exact basis's "Fee:" truth, the estimate basis's
-    // "Estimated fee:" label), the size always estimated.
+    // The figures line: the snapshot's own fee figures - the actual
+    // ("Fee:", the draft's own truth) with its OWN effective rate
+    // (the loaded transaction's real rate, never the selected
+    // editing rate) and the diverging target beside them, or the
+    // estimate-only label while an amount is unknown. The size is
+    // always estimated.
+    let effective = |view: &anvil_wasm::build::BalanceView| {
+        view.effective_rate_milli
+            .map(|rate| {
+                format!(
+                    " - {} sats/vByte effective",
+                    anvil_wasm::build::canonical_rate_text(rate)
+                )
+            })
+            .unwrap_or_default()
+    };
     match view.fee {
         anvil_wasm::build::FeeFigure::Exact { fee_sats } => {
             figures.set_text_content(Some(&format!(
-                "Fee: {} sats - Estimated size: {} vB",
+                "Fee: {} sats{} - Size: {} vB",
                 anvil_wasm::support::grouped(fee_sats),
+                effective(view),
+                view.vsize_unsigned
+            )));
+        }
+        anvil_wasm::build::FeeFigure::ExactWithTarget {
+            actual_sats,
+            target_sats,
+        } => {
+            figures.set_text_content(Some(&format!(
+                "Fee: {} sats{} - Target fee at {} sats/vByte: {} sats - Size: {} vB",
+                anvil_wasm::support::grouped(actual_sats),
+                effective(view),
+                anvil_wasm::build::canonical_rate_text(selected_rate()),
+                anvil_wasm::support::grouped(target_sats),
                 view.vsize_unsigned
             )));
         }
@@ -2609,78 +2873,89 @@ fn render_suggestions(doc: &Document, view: &anvil_wasm::build::BalanceView) {
         }
         anvil_wasm::build::FeeFigure::Absent => {}
     }
-    let last_output = match &view.suggestion {
+    let (shortfall_sats, rows, route, last_output) = match &view.suggestion {
+        anvil_wasm::build::SuggestionSurface::Assign {
+            remainder_sats,
+            rows,
+        } => {
+            render_assign_suggestions(doc, view, *remainder_sats, rows);
+            return;
+        }
         anvil_wasm::build::SuggestionSurface::Reduce {
-            rows: _,
-            route: _,
+            shortfall_sats,
+            rows,
+            route,
             last_output,
-        } => last_output,
-        _ => &None,
-    };
-    let shortfall_sats = match (&view.state, &view.suggestion) {
-        (
-            anvil_wasm::build::BalanceState::OverAssigned { sats },
-            anvil_wasm::build::SuggestionSurface::Reduce {
-                rows: _,
-                route: _,
-                last_output: _,
-            },
-        ) => *sats,
-        _ => {
-            // No reduction surface: the quiet line's own state (the
-            // no-reductions case) or none at all (NotKnown). The
-            // title, teach line, and facts drop with the cards.
-            match &view.suggestion {
-                anvil_wasm::build::SuggestionSurface::NoReductions => {
-                    title.set_hidden(true);
-                    teach.set_hidden(true);
-                    none_line.set_hidden(false);
-                    none_line.set_class_name(&format!("hint {}", Severity::Info.strip_classes()));
-                    none_line.set_text_content(Some("No output reductions needed."));
-                }
-                anvil_wasm::build::SuggestionSurface::NotKnown => {
-                    title.set_hidden(true);
-                    teach.set_hidden(true);
-                }
-                anvil_wasm::build::SuggestionSurface::Reduce {
-                    rows: _,
-                    route: _,
-                    last_output: _,
-                } => {}
-            }
-            render_last_output(doc, last_output);
+        } => (*shortfall_sats, rows, route, last_output),
+        anvil_wasm::build::SuggestionSurface::NoReductions => {
+            title.set_hidden(true);
+            teach.set_hidden(true);
+            none_line.set_hidden(false);
+            none_line.set_class_name(&format!("hint {}", Severity::Info.strip_classes()));
+            none_line.set_text_content(Some("No output reductions needed."));
+            render_last_output(doc, &None, &view.state);
+            return;
+        }
+        anvil_wasm::build::SuggestionSurface::NotKnown => {
+            title.set_hidden(true);
+            teach.set_hidden(true);
+            render_last_output(doc, &None, &view.state);
             return;
         }
     };
-    let anvil_wasm::build::SuggestionSurface::Reduce {
-        rows,
-        route,
-        last_output: _,
-    } = &view.suggestion
-    else {
-        return;
-    };
-    // The shortfall sentence: the estimate basis names the fee's part
-    // in the gap (the rate's own words); the exact basis's deficit is
-    // the outputs alone (no fee exists in a genuinely broken draft).
+    // The shortfall sentence: the deficit names the outputs' own gap
+    // (no fee exists there); at the estimate basis the reductions
+    // also cover the estimated fee, and the sentence names it at the
+    // selected rate; the exact figures' gap is the outputs alone.
     let facts = element::<web_sys::HtmlElement>(doc, SUGGEST_FACTS);
-    match view.fee {
-        anvil_wasm::build::FeeFigure::Estimated { fee_sats } => {
-            facts.set_text_content(Some(&format!(
-                "The shortfall is {} sats: the payments plus the estimated fee ({} sats at your selected {} sats/vByte rate, {} vbytes) above the inputs.",
-                anvil_wasm::support::grouped(shortfall_sats),
+    if let anvil_wasm::build::BalanceState::Deficit { sats: deficit_sats } = &view.state {
+        let sentence = match view.fee {
+            anvil_wasm::build::FeeFigure::Estimated { fee_sats } => format!(
+                "The outputs exceed the inputs by {} sats: the reductions below cover the gap and the {}-sat estimated fee at your selected {} sats/vByte rate.",
+                anvil_wasm::support::grouped(*deficit_sats),
                 anvil_wasm::support::grouped(fee_sats),
-                anvil_wasm::build::canonical_rate_text(selected_rate()),
-                view.vsize_unsigned
-            )));
-        }
-        anvil_wasm::build::FeeFigure::Exact { fee_sats: _ }
-        | anvil_wasm::build::FeeFigure::Absent => {
-            facts.set_text_content(Some(&format!(
+                anvil_wasm::build::canonical_rate_text(selected_rate())
+            ),
+            anvil_wasm::build::FeeFigure::Exact { fee_sats: _ }
+            | anvil_wasm::build::FeeFigure::ExactWithTarget {
+                actual_sats: _,
+                target_sats: _,
+            }
+            | anvil_wasm::build::FeeFigure::Absent => format!(
                 "The outputs exceed the inputs by {} sats: the reductions below cover the gap.",
-                anvil_wasm::support::grouped(shortfall_sats)
-            )));
-        }
+                anvil_wasm::support::grouped(*deficit_sats)
+            ),
+        };
+        facts.set_text_content(Some(&sentence));
+    } else {
+        // The over-assigned gap: the payments plus the fee at the
+        // selected rate above the inputs. The fee figure is the
+        // estimate itself (the Estimated figure) or the diverging
+        // target (ExactWithTarget); the exact and absent figures
+        // cannot ride an over-assignment (the exact basis balances
+        // or deficits), so their arm repeats the honest gap wording.
+        let fee_figure = match view.fee {
+            anvil_wasm::build::FeeFigure::Estimated { fee_sats } => fee_sats,
+            anvil_wasm::build::FeeFigure::ExactWithTarget {
+                actual_sats: _,
+                target_sats,
+            } => target_sats,
+            anvil_wasm::build::FeeFigure::Exact { fee_sats: _ }
+            | anvil_wasm::build::FeeFigure::Absent => {
+                facts.set_text_content(Some(&format!(
+                    "The outputs exceed the inputs by {} sats: the reductions below cover the gap.",
+                    anvil_wasm::support::grouped(shortfall_sats)
+                )));
+                return;
+            }
+        };
+        facts.set_text_content(Some(&format!(
+            "The shortfall is {} sats: the payments plus the estimated fee ({} sats at your selected {} sats/vByte rate, {} vbytes) above the inputs.",
+            anvil_wasm::support::grouped(shortfall_sats),
+            anvil_wasm::support::grouped(fee_figure),
+            anvil_wasm::build::canonical_rate_text(selected_rate()),
+            view.vsize_unsigned
+        )));
     }
     // The reduction area: ONE list, one row per Address output, each
     // with its own adjust. The title names the act; the teach line
@@ -2725,9 +3000,10 @@ fn render_suggestions(doc: &Document, view: &anvil_wasm::build::BalanceView) {
         if row.adjustable {
             let delta = crate::dom::el(doc, "span", "suggest-delta");
             delta.set_text_content(Some(&format!(
-                "{} \u{2192} {} sats",
+                "{} \u{2192} {} sats (subtract {} sats)",
                 anvil_wasm::support::grouped(row.current_sats),
-                anvil_wasm::support::grouped(row.proposed_sats)
+                anvil_wasm::support::grouped(row.proposed_sats),
+                anvil_wasm::support::grouped(row.subtract_sats)
             )));
             entry.append_child(&delta).ok();
             let adjust = crate::dom::el_text(doc, "button", "secondary suggest-apply", "Adjust");
@@ -2807,7 +3083,7 @@ fn render_suggestions(doc: &Document, view: &anvil_wasm::build::BalanceView) {
             )));
         }
     };
-    render_last_output(doc, last_output);
+    render_last_output(doc, last_output, &view.state);
 }
 
 /// The last output's end-state surface: the only outcomes the rows
@@ -2819,18 +3095,21 @@ fn render_suggestions(doc: &Document, view: &anvil_wasm::build::BalanceView) {
 fn render_last_output(
     doc: &Document,
     last_output: &Option<anvil_wasm::build::LastOutputAdjustment>,
+    state: &anvil_wasm::build::BalanceState,
 ) {
     let last_box = element::<web_sys::HtmlElement>(doc, SUGGEST_LAST);
     match last_output {
         Some(anvil_wasm::build::LastOutputAdjustment::PaymentsExceedInputs { uncovered_sats }) => {
-            let sentence = crate::dom::el(doc, "p", "hint");
-            sentence.set_text_content(Some(
-                "The payments alone exceed the inputs: add an input or reduce a payment.",
-            ));
-            last_box.append_child(&sentence).ok();
+            if let anvil_wasm::build::BalanceState::Deficit { sats: _ } = state {
+                let sentence = crate::dom::el(doc, "p", "hint");
+                sentence.set_text_content(Some(
+                    "The payments alone exceed the inputs: add an input or reduce a payment.",
+                ));
+                last_box.append_child(&sentence).ok();
+            }
             let add_input = crate::dom::el(doc, "p", "hint");
             add_input.set_text_content(Some(&format!(
-                "Add another input to cover the remaining {} sats and any additional fee.",
+                "If the last payment were removed, the remaining payments and fee would still exceed the inputs by {} sats.",
                 anvil_wasm::support::grouped(*uncovered_sats)
             )));
             last_box.append_child(&add_input).ok();
@@ -2857,34 +3136,53 @@ fn render_last_output(
 fn apply_row_adjustment(doc: &Document, index: u64, proposed_sats: u64) {
     let input_rows = crate::rows::values(doc, INPUT_GROUP.rows_id);
     let output_rows = crate::rows::values(doc, OUTPUT_GROUP.rows_id);
-    let (Ok(inputs), Ok(outputs)) = (
-        parse_balance_inputs(&input_rows),
-        parse_output_rows(&output_rows),
+    let (Ok(mut inputs), Ok(outputs)) = (
+        anvil_wasm::build::parse_balance_inputs(&input_rows),
+        anvil_wasm::build::parse_output_rows(&output_rows),
     ) else {
         return;
     };
+    // The recompute must see what the strip saw: the loaded inputs'
+    // own spend facts ride along, and the basis is the strip's (the
+    // exact size for a loaded unedited draft). Without them the
+    // fresh view diverges and the stale-click guard eats the click.
+    apply_loaded_spend_weights(doc, &mut inputs);
     let fresh = match anvil_wasm::build::balance_view_typed(
         &inputs,
         &outputs,
         &chain_profile_id(doc),
         selected_rate(),
-        anvil_wasm::build::FeeBasis::Estimated,
+        current_fee_basis(doc),
     ) {
         Ok(view) => view,
         Err(_) => return,
     };
-    let anvil_wasm::build::SuggestionSurface::Reduce {
-        rows,
-        route: _,
-        last_output: _,
-    } = fresh.suggestion
-    else {
+    let fresh_row = match &fresh.suggestion {
+        anvil_wasm::build::SuggestionSurface::Reduce {
+            shortfall_sats: _,
+            rows,
+            route: _,
+            last_output: _,
+        } => rows
+            .iter()
+            .find(|row| row.index == index)
+            .map(|row| (row.adjustable, row.proposed_sats)),
+        // A raise never lands below the floor, so every assign row
+        // is applicable.
+        anvil_wasm::build::SuggestionSurface::Assign {
+            remainder_sats: _,
+            rows,
+        } => rows
+            .iter()
+            .find(|row| row.index == index)
+            .map(|row| (true, row.proposed_sats)),
+        anvil_wasm::build::SuggestionSurface::NoReductions
+        | anvil_wasm::build::SuggestionSurface::NotKnown => None,
+    };
+    let Some((adjustable, fresh_proposed)) = fresh_row else {
         return;
     };
-    let Some(fresh_row) = rows.iter().find(|row| row.index == index) else {
-        return;
-    };
-    if !fresh_row.adjustable || fresh_row.proposed_sats != proposed_sats {
+    if !adjustable || fresh_proposed != proposed_sats {
         return;
     }
     let rows_list = element::<Element>(doc, OUTPUT_GROUP.rows_id)
@@ -2915,60 +3213,29 @@ fn render_plan_card(
     shortfall_sats: u64,
     plan: &anvil_wasm::build::ReductionPlan,
 ) -> web_sys::Element {
+    // The card's strings are the engine's pure view (the step cuts,
+    // the total, the Apply label); this only stamps them.
+    let view = anvil_wasm::build::plan_card_view(shortfall_sats, plan);
     let card = crate::dom::el(doc, "div", "suggest-plan");
-    let head = crate::dom::el_text(
-        doc,
-        "p",
-        "suggest-plan-title",
-        &format!("Reduce {} payments", plan.steps.len()),
-    );
+    let head = crate::dom::el_text(doc, "p", "suggest-plan-title", &view.title);
     card.append_child(&head).ok();
-    for step in &plan.steps {
+    for step in &view.steps {
         let line = crate::dom::el(doc, "div", "suggest-step");
-        let label = crate::dom::el_text(
-            doc,
-            "span",
-            "suggest-step-label",
-            &format!("Output #{}", step.index),
-        );
+        let label = crate::dom::el_text(doc, "span", "suggest-step-label", &step.label);
         line.append_child(&label).ok();
         let delta = crate::dom::el(doc, "span", "suggest-delta");
-        delta.set_text_content(Some(&format!(
-            "{} \u{2192} {} sats",
-            anvil_wasm::support::grouped(step.current_sats),
-            anvil_wasm::support::grouped(step.proposed_sats)
-        )));
+        delta.set_text_content(Some(&step.delta));
         line.append_child(&delta).ok();
         let cut = crate::dom::el(doc, "span", "suggest-step-cut");
-        cut.set_text_content(Some(&format!(
-            "-{} sats",
-            anvil_wasm::support::grouped(step.current_sats - step.proposed_sats)
-        )));
+        cut.set_text_content(Some(&step.cut));
         line.append_child(&cut).ok();
         card.append_child(&line).ok();
     }
-    let total = crate::dom::el_text(
-        doc,
-        "p",
-        "suggest-plan-total",
-        &format!(
-            "Total reduction: {} sats",
-            anvil_wasm::support::grouped(shortfall_sats)
-        ),
-    );
+    let total = crate::dom::el_text(doc, "p", "suggest-plan-total", &view.total);
     card.append_child(&total).ok();
     let apply = crate::dom::el_text(doc, "button", "secondary suggest-plan-apply", "Apply plan");
     apply.set_attribute("type", "button").ok();
-    apply
-        .set_attribute(
-            "aria-label",
-            &format!(
-                "Reduce {} payments, covering the full {} sat shortfall",
-                plan.steps.len(),
-                anvil_wasm::support::grouped(shortfall_sats)
-            ),
-        )
-        .ok();
+    apply.set_attribute("aria-label", &view.apply_aria).ok();
     // The atomic apply: the captured plan re-validates against the
     // CURRENT rows at click time (apply_plan), and one click commits
     // every reduction as one batched state transition.
@@ -3002,8 +3269,8 @@ fn apply_plan(doc: &Document, plan: &anvil_wasm::build::ReductionPlan) {
     let input_rows = crate::rows::values(doc, INPUT_GROUP.rows_id);
     let output_rows = crate::rows::values(doc, OUTPUT_GROUP.rows_id);
     let fresh = match (
-        parse_balance_inputs(&input_rows),
-        parse_output_rows(&output_rows),
+        anvil_wasm::build::parse_balance_inputs(&input_rows),
+        anvil_wasm::build::parse_output_rows(&output_rows),
     ) {
         (Ok(inputs), Ok(outputs)) => anvil_wasm::build::balance_view_typed(
             &inputs,
@@ -3019,6 +3286,7 @@ fn apply_plan(doc: &Document, plan: &anvil_wasm::build::ReductionPlan) {
         Err(_) => return,
     };
     let anvil_wasm::build::SuggestionSurface::Reduce {
+        shortfall_sats: _,
         rows: _,
         route,
         last_output: _,
@@ -3069,6 +3337,88 @@ fn apply_plan(doc: &Document, plan: &anvil_wasm::build::ReductionPlan) {
 mod tests {
     use super::*;
     use rstest::rstest;
+
+    /// The captured signed-mainnet fixture's transaction hex, copied
+    /// from demo/fixtures/tx-decode/signed-mainnet.json (the Coinbin
+    /// capture at cda4559): a P2PKH spend of one prevout worth
+    /// 100,000,000 sats (the lane brief's stated prevout; the parent
+    /// carries it) to one output of 99,900,000 sats (the
+    /// transaction's own truth, decoded below). The contains check
+    /// pins the copy to the fixture file.
+    const SIGNED_MAINNET_HEX: &str = "0100000001eccf7e3034189b851985d871f91384b8ee357cd47c3024736e5676eb2debb3f2010000008a4730440220299fffaf20745458111e7826e5c2cca3b78dd27c97e0a513aab807f0d724103402203247498cfb019bbbd3d629814c8703e974f177478f6fde53503a9b1088852fad01410450863ad64a87ae8a2fe83c1af1a8403cb53f53e486d8511dad8a04887e5b23522cd470243453a299fa9e77237716103abc11a1df38855ed6f2ee187e9c582ba6ffffffff01605af405000000001976a914097072524438d003d23a2f23edb65aae1bb3e46988ac00000000";
+
+    /// The strip's exact line over the captured REAL transaction at
+    /// the exact basis: the load view decodes the fixture, the rows
+    /// carry the decoded outpoint plus the fixture's prevout amount,
+    /// and the balance door at Exact reads the signed transaction's
+    /// own fee: balanced, "Fee: 100,000 sats" on the line.
+    #[test]
+    fn the_strip_line_over_the_captured_signed_fixture_is_exact() {
+        let fixture = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../demo/fixtures/tx-decode/signed-mainnet.json"
+        ))
+        .expect("the captured signed-mainnet fixture is readable");
+        assert!(
+            fixture.contains(SIGNED_MAINNET_HEX),
+            "the copied hex is the fixture's own"
+        );
+        let view = anvil_wasm::build::tx_load_view_typed(
+            SIGNED_MAINNET_HEX,
+            anvil_chain::ChainProfile::Mainnet,
+        )
+        .expect("the fixture transaction loads");
+        assert_eq!(view.version, 1);
+        assert_eq!(view.locktime, 0);
+        assert_eq!(view.inputs.len(), 1);
+        assert_eq!(view.outputs.len(), 1);
+        assert_eq!(view.outputs[0].value_sats, 99_900_000);
+        assert_eq!(view.outputs[0].kind, "Address");
+        // The builder rows the load creates: the outpoint and
+        // sequence from the decode, the prevout amount the fixture
+        // brief states, the destination the decode's own address
+        // form.
+        let inputs = vec![anvil_wasm::build::BalanceInput {
+            previous_txid: view.inputs[0].previous_txid.clone(),
+            previous_vout: view.inputs[0].previous_vout,
+            sequence: view.inputs[0].sequence,
+            value_sats: Some(100_000_000),
+            script_pubkey_hex: String::new(),
+            spend_weight_wu: None,
+        }];
+        let outputs = vec![anvil_wasm::build::OutputRow {
+            value_sats: view.outputs[0].value_sats,
+            destination: anvil_wasm::build::DestinationSpec::Address {
+                address: view.outputs[0].destination.clone(),
+            },
+        }];
+        let balance = anvil_wasm::build::balance_view_typed(
+            &inputs,
+            &outputs,
+            "Mainnet",
+            anvil_wasm::build::DUST_POLICY_RATE_MILLI,
+            anvil_wasm::build::FeeBasis::Exact {
+                // The captured fixture's own vsize (the explorer's
+                // 100,000-sat fee over it is the pinned truth).
+                actual_vsize: anvil_wasm::tx::tx_decode_typed(SIGNED_MAINNET_HEX)
+                    .expect("the fixture decodes")
+                    .vsize
+                    .try_into()
+                    .expect("the vsize fits in u64"),
+            },
+        )
+        .expect("the loaded rows balance");
+        assert_eq!(
+            balance_strip_line(&balance, anvil_wasm::build::DUST_POLICY_RATE_MILLI),
+            // The fixture's own vsize (223, its full serialization)
+            // over the pinned 100,000-sat fee: 448.43 effective - the
+            // figure the skeleton math (85 vB) understated to 1,176
+            // vB-worth of wrong rate. The user's rate rides beside
+            // them: the 669-sat target at 3, and the remainder the
+            // planning figure against THAT target.
+            "Remaining: 99,331 sats (unassigned) \u{b7} Fee: 100,000 sats \u{b7} 448.43 sats/vByte effective \u{b7} Target fee at 3 sats/vByte: 669 sats",
+        );
+    }
 
     /// The custom rate field's parse: a decimal string of at most
     /// three fractional digits, positive, capped at the door's own
@@ -3127,10 +3477,13 @@ mod tests {
             total_out_sats: 0,
             fee,
             vsize_unsigned: 0,
+            effective_rate_milli: None,
+            excessive_fee_warning: None,
             checks: anvil_wasm::build::TransactionChecks {
                 input_amounts_known: anvil_wasm::build::CheckState::NotYetKnown,
                 payments_and_fee_covered: anvil_wasm::build::CheckState::NotYetKnown,
                 outputs_meet_dust_limits: anvil_wasm::build::CheckState::NotYetKnown,
+                fee_not_excessive: anvil_wasm::build::CheckState::NotYetKnown,
             },
             suggestion: anvil_wasm::build::SuggestionSurface::NotKnown,
         }
@@ -3192,6 +3545,8 @@ mod tests {
                 previous_vout: 0,
                 value_sats: Some(90_000),
                 sequence: 0xff_ff_ff_ff,
+                script_pubkey_hex: String::new(),
+                spend_weight_wu: None,
             }],
             vec![
                 anvil_wasm::build::OutputRow {
@@ -3231,6 +3586,7 @@ mod tests {
         )
         .expect("the draft is over-assigned at the chosen rate");
         let anvil_wasm::build::SuggestionSurface::Reduce {
+            shortfall_sats: _,
             rows,
             route: _,
             last_output: _,
@@ -3255,13 +3611,15 @@ mod tests {
         )
         .expect("the rows assemble");
         assert_eq!(chosen.state, anvil_wasm::build::BalanceState::Balanced);
+        // The actual fee (inputs minus outputs) IS the chosen target
+        // here: the single "Fee:" figure, no divergence line.
         assert_eq!(
             chosen.fee,
-            anvil_wasm::build::FeeFigure::Estimated { fee_sats: 12 }
+            anvil_wasm::build::FeeFigure::Exact { fee_sats: 12 }
         );
         assert_eq!(
             balance_strip_line(&chosen, CHOSEN_RATE_MILLI),
-            "Remaining: 0 sats (balanced) \u{b7} Estimated fee so far: 12 sats at 0.1 sats/vByte",
+            "Remaining: 0 sats (balanced) \u{b7} Fee: 12 sats",
         );
         // The policy basis is the figure the strip must NOT show
         // after the apply: the stale over-assignment the defect
@@ -3276,11 +3634,14 @@ mod tests {
         .expect("the rows assemble");
         assert_eq!(
             policy.fee,
-            anvil_wasm::build::FeeFigure::Estimated { fee_sats: 357 }
+            anvil_wasm::build::FeeFigure::ExactWithTarget {
+                actual_sats: 12,
+                target_sats: 357
+            }
         );
         assert_eq!(
             balance_strip_line(&policy, anvil_wasm::build::DUST_POLICY_RATE_MILLI),
-            "Remaining: -345 sats (over-assigned) \u{b7} Estimated fee so far: 357 sats",
+            "Remaining: -345 sats (over-assigned) \u{b7} Fee: 12 sats \u{b7} Target fee at 3 sats/vByte: 357 sats",
         );
     }
 

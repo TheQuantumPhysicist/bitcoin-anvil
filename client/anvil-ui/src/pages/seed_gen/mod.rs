@@ -47,7 +47,93 @@ const ARMED_LABEL: &str = "Really clear? Words, keys and children drop. Click ag
 /// The armed state of the clear-session control.
 static CLEAR_ARMED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// The passphrase apply's two labels: the resting control and the
+/// armed confirmation (the same destructive-action rule: the apply
+/// replaces every key derived so far).
+const APPLY_LABEL: &str = "Apply passphrase";
+const APPLY_ARMED_LABEL: &str =
+    "Really apply? Everything derived so far will be replaced. Click again";
+
+/// The armed state of the passphrase apply.
+static APPLY_ARMED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The pre-apply warning's arm: the warning strip shows and the
+/// primary carries the armed label until the second press. Any
+/// passphrase edit disarms (the sync pass).
+fn arm_passphrase_apply(doc: &Document) {
+    APPLY_ARMED.store(true, std::sync::atomic::Ordering::Relaxed);
+    element::<HtmlElement>(doc, "seed-passphrase-apply-warning").set_hidden(false);
+    let button = element::<HtmlButtonElement>(doc, "seed-gen-action");
+    button.set_text_content(Some(APPLY_ARMED_LABEL));
+    button.set_class_name("primary danger-armed");
+}
+
+/// The apply arm's restore: the warning strip hides, the resting
+/// label returns. Returns whether the control WAS armed; idempotent
+/// (the DOM writes only run on a real disarm).
+fn disarm_passphrase_apply(doc: &Document) -> bool {
+    let was_armed = APPLY_ARMED.swap(false, std::sync::atomic::Ordering::Relaxed);
+    if was_armed {
+        element::<HtmlElement>(doc, "seed-passphrase-apply-warning").set_hidden(true);
+        let button = element::<HtmlButtonElement>(doc, "seed-gen-action");
+        button.set_text_content(Some(APPLY_LABEL));
+        button.set_class_name("primary");
+    }
+    was_armed
+}
+
 pub fn wire(doc: &Document) {
+    // Password inputs strip line breaks before the input event fires.
+    for id in [
+        "seed-passphrase",
+        "seed-passphrase-confirm",
+        "seed-qr-import-payload",
+    ] {
+        let field = element::<HtmlInputElement>(doc, id);
+        let doc = doc.clone();
+        listen(&field, "paste", move |event: web_sys::Event| {
+            // An image-only paste can leave the field unchanged and fire no input event.
+            if id == "seed-qr-import-payload" {
+                qr::advance_import();
+            }
+            let text = event
+                .dyn_ref::<web_sys::ClipboardEvent>()
+                .and_then(web_sys::ClipboardEvent::clipboard_data)
+                .and_then(|data| data.get_data("text/plain").ok());
+            if id == "seed-qr-import-payload" {
+                if text.is_some_and(|payload| {
+                    payload.len() <= anvil_wasm::seed::qr::MAX_PASTE_BYTES
+                        && !payload.contains(['\r', '\n'])
+                }) {
+                    return;
+                }
+                event.prevent_default();
+                qr::render_import_refusal(
+                    &doc,
+                    &format!(
+                        "Nothing was pasted. Paste one single-line Seed QR payload of at most {} bytes.",
+                        anvil_wasm::seed::qr::MAX_PASTE_BYTES
+                    ),
+                );
+                return;
+            }
+            let warning = match text {
+                Some(text) if !text.contains(['\r', '\n']) => return,
+                Some(_) => "Passphrases with line breaks cannot be entered here.",
+                None => "The clipboard text could not be checked. Nothing was pasted.",
+            };
+            event.prevent_default();
+            disarm_passphrase_apply(&doc);
+            fail(
+                &doc,
+                "seed-gen",
+                id,
+                "Enter a single-line passphrase only if that is your exact passphrase.",
+                &WasmError::msg(warning),
+            );
+        });
+    }
+
     // The four tabs' own controls.
     entry::wire(doc);
     root_keys::wire(doc);
@@ -125,13 +211,14 @@ pub fn wire_sync(doc: &Document) {
 /// tab's stage swap and primary button, the shared empty states, the
 /// derivation stage's gate, the strip, and the other tabs' surfaces.
 fn sync(doc: &Document) {
+    disarm_passphrase_apply(doc);
     entry::sync_entry(doc);
     let live = session_live(doc);
     sync_empty_states(doc, live);
     element::<HtmlElement>(doc, "seed-derive-stage").set_hidden(!live);
     refresh_session(doc);
     bip85::sync(doc);
-    qr::sync_qr(doc);
+    qr::sync_qr(doc, live);
 }
 
 /// The chain profile changed (D-2-2): the words, the stages, and every
@@ -140,11 +227,6 @@ fn sync(doc: &Document) {
 /// control, and settles the workbench back at its entropy stage.
 pub fn reset_all(doc: &Document) {
     clear_session(doc);
-    re_mask_secrets(doc);
-    let slot = element::<HtmlElement>(doc, "seed-import-verdict");
-    slot.set_text_content(None);
-    slot.set_hidden(true);
-    sync(doc);
 }
 
 /// Re-masks every revealed secret on the page: the words' grid, the
@@ -195,6 +277,7 @@ pub fn re_mask_secrets(doc: &Document) {
         ),
         ("seed-seedhex", "seed-seedhex-reveal", "Reveal seed"),
         ("seed-root-xprv", "seed-root-xprv-reveal", "Reveal xprv"),
+        ("seed-xprv", "seed-xprv-reveal", "Reveal xprv"),
         ("seed-encode-priv", "seed-encode-priv-reveal", "Reveal key"),
         (
             "seed-account-enc-priv",
@@ -288,7 +371,7 @@ fn refresh_session(doc: &Document) {
         let words = current_words(doc).map(|words| words.len()).unwrap_or(0);
         element::<HtmlElement>(doc, "seed-context-words")
             .set_text_content(Some(&format!("{words} words")));
-        let set = !text_of(doc, "seed-passphrase-applied").is_empty();
+        let set = passphrase_of(doc).is_some();
         element::<HtmlElement>(doc, "seed-context-passphrase").set_text_content(Some(if set {
             "Set"
         } else {
@@ -303,14 +386,25 @@ fn refresh_session(doc: &Document) {
         element::<HtmlElement>(doc, "seed-context-fingerprint")
             .set_text_content(Some(&fingerprint));
         element::<HtmlElement>(doc, "seed-context-fingerprint-fact").set_hidden(false);
-        element::<HtmlButtonElement>(doc, "seed-clear-session").set_hidden(false);
     } else {
         element::<HtmlElement>(doc, "seed-context-words")
             .set_text_content(Some("No mnemonic loaded"));
         element::<HtmlElement>(doc, "seed-context-passphrase-fact").set_hidden(true);
         element::<HtmlElement>(doc, "seed-context-fingerprint-fact").set_hidden(true);
-        element::<HtmlButtonElement>(doc, "seed-clear-session").set_hidden(true);
     }
+    let has_secrets = [
+        "seed-hex-paste",
+        "seed-import-words",
+        "seed-qr-import-payload",
+        "seed-qr-import-file",
+        "seed-passphrase",
+        "seed-passphrase-confirm",
+        "seed-passphrase-applied",
+    ]
+    .iter()
+    .any(|id| !super::raw_input(doc, id).is_empty())
+        || grid_words(doc).iter().any(|word| !word.is_empty());
+    element::<HtmlButtonElement>(doc, "seed-clear-session").set_hidden(!has_secrets);
     root_keys::refresh(doc, view.as_ref());
     bip85::refresh(doc, live);
     derivation::sync(doc);
@@ -432,17 +526,42 @@ fn disarm_clear(doc: &Document) {
     button.set_class_name("secondary");
 }
 
+fn invalidate_session_exports(doc: &Document) {
+    crate::pages::sign_clear_session_carry(doc);
+    re_mask_secrets(doc);
+}
+
 /// The session's whole wipe: the words (both sources), the passphrase
 /// pair, the confirmed flag, every derived artifact, and the context.
-/// The entropy stage's observations (the transcript, the hex paste)
-/// stay: they are the recorded randomness, not the seed.
+/// The coin and dice transcript stays. Pasted hex may contain private
+/// material, so it clears with the session.
 fn clear_session(doc: &Document) {
+    let slot = element::<HtmlElement>(doc, "seed-import-verdict");
+    slot.set_text_content(None);
+    slot.set_hidden(true);
+    element::<HtmlInputElement>(doc, "seed-hex-paste").set_value("");
     element::<HtmlInputElement>(doc, "seed-import-words").set_value("");
     element::<HtmlInputElement>(doc, "seed-passphrase").set_value("");
     element::<HtmlInputElement>(doc, "seed-passphrase-confirm").set_value("");
     element::<HtmlInputElement>(doc, "seed-passphrase-applied").set_value("");
     reset_downstream(doc);
     sync(doc);
+}
+
+// Reveal listeners can retain detached inputs. Empty them while still reachable.
+fn clear_secret_rows(container: &HtmlElement) {
+    let inputs = container
+        .query_selector_all("input")
+        .expect("input is a valid selector");
+    for index in 0..inputs.length() {
+        if let Some(input) = inputs
+            .item(index)
+            .and_then(|node| node.dyn_into::<HtmlInputElement>().ok())
+        {
+            input.set_value("");
+        }
+    }
+    container.set_text_content(None);
 }
 
 /// The stages below the words reset: the grid dies with its entropy,
@@ -454,34 +573,55 @@ fn clear_session(doc: &Document) {
 fn reset_downstream(doc: &Document) {
     disarm_clear(doc);
     element::<HtmlElement>(doc, "seed-words-stage").set_hidden(true);
-    element::<HtmlElement>(doc, "seed-words-grid").set_text_content(None);
+    clear_secret_rows(&element::<HtmlElement>(doc, "seed-words-grid"));
     element::<HtmlInputElement>(doc, "seed-recorded").set_checked(false);
     element::<HtmlButtonElement>(doc, "seed-reveal").set_text_content(Some("Reveal mnemonic"));
     entry::clear_entropy_reveal(doc);
     // The import review's rows hold the words too: they die with
     // them, and the offer resets with the verdict it belongs to.
     let review = element::<HtmlElement>(doc, "seed-word-review");
-    review.set_text_content(None);
+    clear_secret_rows(&review);
     review.set_hidden(true);
     let offer = element::<HtmlButtonElement>(doc, "seed-review-words");
     offer.set_hidden(true);
     offer.set_text_content(Some("Review words"));
-    element::<HtmlElement>(doc, "seed-passphrase-notice").set_hidden(true);
-    derivation::clear_derive_artifacts(doc);
-    // The Seed QR's figure and the import's fields hold the words
-    // (or their encoding): they die with the words, every reset.
-    qr::clear_reveal(doc);
+    invalidate_word_outputs(doc);
+}
+
+// Review edits must preserve the active row and its caret.
+fn invalidate_word_outputs(doc: &Document) {
+    invalidate_wallet_outputs(doc);
     qr::clear_import(doc);
     refresh_session(doc);
+}
+
+fn invalidate_wallet_outputs(doc: &Document) {
+    invalidate_session_exports(doc);
+    let panel = element::<HtmlElement>(doc, "seed-gen-result");
+    panel.set_text_content(None);
+    panel.set_hidden(true);
+    root_keys::refresh(doc, None);
+    element::<HtmlElement>(doc, "seed-context-fingerprint").set_text_content(None);
+    element::<HtmlElement>(doc, "seed-passphrase-notice").set_hidden(true);
+    bip85::clear_output(doc);
+    derivation::clear_derive_artifacts(doc);
 }
 
 /// The passphrase editor's Apply commit: the draft pair must agree
 /// (or both be empty), the draft becomes the APPLIED passphrase, and
 /// an actual change re-derives every rendered artifact (the
 /// derivation rows and the BIP 85 child -- the parameters stay, the
-/// values replace) and raises the amber notice beneath the strip. An
-/// unchanged apply (empty over empty, the same value over itself)
-/// commits nothing and stays silent: no keys changed.
+/// values replace) and raises the amber notice beneath the strip.
+/// The change runs behind the PRE-apply warning's armed confirm:
+/// the first press arms (the warning strip shows, the label names
+/// the replacement), the second applies. An apply that changes
+/// nothing after normalization records the raw draft silently.
+///
+/// On a real change every stale derived artifact invalidates: the
+/// derived keys and the BIP 85 child re-derive, the key sent to the
+/// Sign page's session carry died with the old passphrase (the carry
+/// clears), and every reveal indicator re-masks (the export views
+/// and the copied-state indicators go back behind their masks).
 fn apply_passphrase(doc: &Document) {
     if let Some(error) = passphrase_mismatch(doc) {
         fail(
@@ -493,25 +633,44 @@ fn apply_passphrase(doc: &Document) {
         );
         return;
     }
-    let draft = text_of(doc, "seed-passphrase");
-    let previous = text_of(doc, "seed-passphrase-applied");
+    let draft = super::raw_input(doc, "seed-passphrase");
+    let previous = super::raw_input(doc, "seed-passphrase-applied");
+    let was_armed = disarm_passphrase_apply(doc);
+    let changed = anvil_wasm::seed::passphrase_changes_wallet(&previous, &draft);
+    if changed && !was_armed {
+        arm_passphrase_apply(doc);
+        return;
+    }
     element::<HtmlInputElement>(doc, "seed-passphrase-applied").set_value(&draft);
-    if draft != previous {
-        re_derive_artifacts(doc);
-        element::<HtmlElement>(doc, "seed-passphrase-notice").set_hidden(false);
+    if changed {
+        match re_derive_artifacts(doc) {
+            Ok(()) => element::<HtmlElement>(doc, "seed-passphrase-notice").set_hidden(false),
+            Err(refusal) => fail(
+                doc,
+                "seed-gen",
+                refusal.field,
+                refusal.corrective,
+                &refusal.error,
+            ),
+        }
     }
     sync(doc);
 }
 
 /// The apply's re-derive: only the artifacts the page currently
 /// renders replace (nothing appears that the user had not derived).
-fn re_derive_artifacts(doc: &Document) {
-    if !element::<HtmlElement>(doc, "seed-keys").hidden() {
-        derivation::re_derive(doc);
+fn re_derive_artifacts(doc: &Document) -> Result<(), ClassifiedRefusal> {
+    let keys = !element::<HtmlElement>(doc, "seed-keys").hidden();
+    let child = !element::<HtmlElement>(doc, "seed-bip85-out-block").hidden();
+    invalidate_wallet_outputs(doc);
+    if keys {
+        // Restart at one address. Show more pages only the new wallet.
+        derivation::derive_view(doc)?;
     }
-    if !element::<HtmlElement>(doc, "seed-bip85-out-block").hidden() {
-        bip85::re_derive(doc);
+    if child {
+        bip85::re_derive(doc)?;
     }
+    Ok(())
 }
 
 // --- shared reads and mappings --------------------------------------------------
@@ -555,7 +714,7 @@ fn grid_words(doc: &Document) -> Vec<String> {
 /// editor's draft pair reads the draft fields instead -- the two are
 /// distinct until the apply converges them.
 fn passphrase_of(doc: &Document) -> Option<String> {
-    let passphrase = text_of(doc, "seed-passphrase-applied");
+    let passphrase = super::raw_input(doc, "seed-passphrase-applied");
     (!passphrase.is_empty()).then_some(passphrase)
 }
 
@@ -563,8 +722,8 @@ fn passphrase_of(doc: &Document) -> Option<String> {
 /// happens (D-2-6: the refusal focuses the confirmation and preserves
 /// both fields).
 fn passphrase_mismatch(doc: &Document) -> Option<WasmError> {
-    let passphrase = text_of(doc, "seed-passphrase");
-    let confirm = text_of(doc, "seed-passphrase-confirm");
+    let passphrase = super::raw_input(doc, "seed-passphrase");
+    let confirm = super::raw_input(doc, "seed-passphrase-confirm");
     (passphrase != confirm)
         .then(|| WasmError::msg("The passphrase and its confirmation do not match."))
 }

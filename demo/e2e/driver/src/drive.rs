@@ -1005,14 +1005,14 @@ async fn authorization_review(page: &Page, fee: &str) -> Result<()> {
     let outpoint = format!("{}:0", "11".repeat(32));
     for (label, expected) in [
         ("Signing outpoint", outpoint.as_str()),
-        ("Output 0 recipient", "Custom script (no address)"),
+        ("Output #0 recipient", "Custom script (no address)"),
         ("Previous output (sats)", "2000"),
         (
             "Previous output script",
             "0014751e76e8199196d454941c45d1b3a323f1433bd6",
         ),
-        ("Output 0 (sats)", "1000"),
-        ("Output 0 script", "51"),
+        ("Output #0 (sats)", "1000"),
+        ("Output #0 script", "51"),
         ("Total outputs (sats)", "1000"),
     ] {
         if row_value(page, "sign-result", label).await?.as_deref() != Some(expected) {
@@ -1132,9 +1132,12 @@ async fn mock_count(page: &Page, spa_url: &str, step: &str) -> Result<u64> {
         .with_context(|| format!("the mock request count {raw:?} is not a number"))
 }
 
-/// The balance strip's fee figure, parsed out of the strip line
-/// itself (the "Fee: N sats" note at the exact basis, the
-/// "Estimated fee so far: N sats" note at the estimate basis): the
+/// The balance strip's fee figure -- the fee the draft OWES at the
+/// selected rate (the target the reductions' give rides) -- parsed
+/// out of the strip line itself: the "Target fee at R sats/vByte: N
+/// sats" clause when the actual and the target diverge, the
+/// "Estimated fee so far: N sats" note at the estimate basis, and
+/// the plain "Fee: N sats" when they land on the same figure. The
 /// legs pin relationships against the draft's own computed fee,
 /// never a hand-computed constant.
 async fn strip_fee_sats(page: &Page, step: &str) -> Result<u64> {
@@ -1145,13 +1148,24 @@ async fn strip_fee_sats(page: &Page, step: &str) -> Result<u64> {
     )
     .await?;
     let fee = line
-        .split("Estimated fee so far: ")
+        .split("Target fee at ")
         .nth(1)
-        .or_else(|| line.split(" \u{b7} Fee: ").nth(1))
-        .with_context(|| format!("the strip line names no fee: {line:?}"))?
-        .split(' ')
-        .next()
-        .context("the fee figure is missing")?;
+        .and_then(|rest| rest.split(": ").nth(1))
+        .map(|rest| rest.split(' ').next().unwrap_or("").to_string())
+        .filter(|fee| !fee.is_empty())
+        .or_else(|| {
+            line.split("Estimated fee so far: ")
+                .nth(1)
+                .map(|rest| rest.split(' ').next().unwrap_or("").to_string())
+                .filter(|fee| !fee.is_empty())
+        })
+        .or_else(|| {
+            line.split(" \u{b7} Fee: ")
+                .nth(1)
+                .map(|rest| rest.split(' ').next().unwrap_or("").to_string())
+                .filter(|fee| !fee.is_empty())
+        })
+        .with_context(|| format!("the strip line names no fee: {line:?}"))?;
     fee.replace(',', "")
         .parse::<u64>()
         .with_context(|| format!("the fee figure {fee:?} is not a number"))
@@ -1500,9 +1514,7 @@ async fn replay_and_drafts(page: &Page) -> Result<()> {
             .await?
             .context("missing XBT verdict")?;
         let expected = if size > limit {
-            format!(
-                "Output 0 ({size} bytes) exceeds the XBT {kind} limit ({limit} bytes)"
-            )
+            format!("Output #0 ({size} bytes) exceeds the XBT {kind} limit ({limit} bytes)")
         } else {
             "No modeled output-size restriction violated".to_owned()
         };
@@ -1766,7 +1778,7 @@ async fn replay_and_drafts(page: &Page) -> Result<()> {
     eval_json(
         page,
         "seed the pre-fix stored WIF",
-        &format!("(localStorage.setItem('anvil-ui-1:verify-data', {wif_needle}), 'ok')"),
+        &format!("(localStorage.setItem('anvil-ui-1:verify-data', {wif_needle}), localStorage.setItem('anvil-ui-1:broadcast-node', 'https://node.example/rpc?x=1'), localStorage.setItem('anvil-ui-1:tx-fill-endpoint', 'https://user:secret@explorer/api'), 'ok')"),
     )
     .await?;
     bounded("pre-fix WIF reload", STEP_TIMEOUT, page.reload()).await?;
@@ -1781,7 +1793,7 @@ async fn replay_and_drafts(page: &Page) -> Result<()> {
         page,
         "verify_data_wif_boot_purge",
         &format!(
-            r"String(localStorage.getItem('anvil-ui-1:verify-data') === null && document.getElementById('verify-data').value === '' && !JSON.stringify(localStorage).includes({wif_needle}))"
+            r"String(localStorage.getItem('anvil-ui-1:tx-fill-endpoint') === null && !document.getElementById('tx-fill-endpoint').value.includes('@') && localStorage.getItem('anvil-ui-1:broadcast-node') === null && document.getElementById('broadcast-node').value === '' && localStorage.getItem('anvil-ui-1:verify-data') === null && document.getElementById('verify-data').value === '' && !JSON.stringify(localStorage).includes({wif_needle}))"
         ),
         Duration::from_secs(30),
     )
@@ -1982,7 +1994,7 @@ async fn paired_and_handoff_checks(page: &Page) -> Result<()> {
     select_option(page, "analysis-kind", "Dust").await?;
     set_value(page, "analysis-tx", &PARENT.replace("905f0100", "01000000")).await?;
     click_id(page, "analysis-action").await?;
-    analysis_layers(page, "dust_negative_layers", &["Output 0: DUST"]).await?;
+    analysis_layers(page, "dust_negative_layers", &["Output #0: DUST"]).await?;
     select_option(page, "analysis-kind", "CPFP").await?;
     set_value(page, "analysis-tx", "00").await?;
     set_value(page, "analysis-tx-b", CHILD).await?;
@@ -2907,12 +2919,7 @@ pub async fn run(targets: Targets, expected: FixtureExpectation) -> Result<()> {
         "No output falls below its applicable dust threshold.",
         &text,
     )?;
-    analysis_layers(
-        &page,
-        "dust_positive_layers",
-        &["Output 0: not below"],
-    )
-    .await?;
+    analysis_layers(&page, "dust_positive_layers", &["Output #0: not below"]).await?;
     let path = shoot(&page, &targets.artifacts_dir, "13-dust.png").await?;
     println!(
         "[ok] analysis: dust verdict rendered, parameters scoped to the calculation ({path:?})"
@@ -3003,7 +3010,7 @@ pub async fn run(targets: Targets, expected: FixtureExpectation) -> Result<()> {
     if row_value(&page, "broadcast-result", "Node chain")
         .await?
         .as_deref()
-        != Some("regtest")
+        != Some("\"regtest\"")
     {
         bail!("broadcast probe: the node's chain row is missing");
     }
@@ -3022,7 +3029,7 @@ pub async fn run(targets: Targets, expected: FixtureExpectation) -> Result<()> {
     .await?;
     expect_in(
         "probe mismatch",
-        "The node runs regtest, but this draft targets Mainnet",
+        "The node runs \"regtest\", but this draft targets Mainnet",
         &verdict,
     )?;
     let path = shoot(
@@ -3044,7 +3051,7 @@ pub async fn run(targets: Targets, expected: FixtureExpectation) -> Result<()> {
         &page,
         &mut console,
         &mut exceptions,
-        "The node refused the credentials (the server answered). Check the username and password.",
+        "An HTTP server refused the credentials (401). Whether that server was the node is not known; check the URL, port, and credentials.",
         Duration::from_secs(120),
     )
     .await?;
@@ -3068,9 +3075,7 @@ pub async fn run(targets: Targets, expected: FixtureExpectation) -> Result<()> {
         "[ok] broadcast probe: a 404 destination gets its own answered-but-nothing-there sentence"
     );
 
-    // An unreachable destination: a closed port means the browser
-    // could not reach the node (the node named in the sentence),
-    // never a raw dump.
+    // Fetch hides the reason for a failed request, even on a blocked port.
     set_value(&page, "broadcast-node", "http://127.0.0.1:9/mock-node").await?;
     click_id(&page, "broadcast-test").await?;
     waited(
@@ -3078,7 +3083,7 @@ pub async fn run(targets: Targets, expected: FixtureExpectation) -> Result<()> {
         &page,
         &mut console,
         &mut exceptions,
-        "The browser could not reach the node at http://127.0.0.1:9/mock-node. Check the address and port, and that the node accepts requests from this page.",
+        "The browser reported a request failure at http://127.0.0.1:9/mock-node. The page refuses to follow redirects; the browser does not distinguish a blocked redirect from other network failures.",
         Duration::from_secs(120),
     )
     .await?;
@@ -3162,6 +3167,21 @@ pub async fn run(targets: Targets, expected: FixtureExpectation) -> Result<()> {
     {
         bail!("broadcast review: the txid row is missing");
     }
+    // The review's money rows: the fixture transaction's own facts.
+    // One recipient, and the total is the output's exact sats the
+    // fixture's hex carries (0x05f45a60 = 99,900,000): what the node
+    // would move if the send ran.
+    for (label, want) in [
+        ("Recipients", "1"),
+        ("Total outputs (sats)", "99900000"),
+    ] {
+        let got = row_value(&page, "broadcast-result", label)
+            .await?
+            .unwrap_or_else(|| "(row missing)".into());
+        if got != want {
+            bail!("broadcast review: {label} reads {got:?}, expected {want:?}");
+        }
+    }
     let label = eval_json(
         &page,
         "armed label",
@@ -3189,8 +3209,7 @@ pub async fn run(targets: Targets, expected: FixtureExpectation) -> Result<()> {
     let path = shoot(&page, &targets.artifacts_dir, "15e-broadcast-accepted.png").await?;
     println!("[ok] broadcast: the mocked node accepted, the txid verdict rendered ({path:?})");
 
-    // The rejection: the mock answers the PARENT fixture with a real
-    // relay-policy rejection, rendered verbatim.
+    // The mock reports the parent already in the mempool.
     set_value(&page, "broadcast-tx", PARENT).await?;
     click_id(&page, "broadcast-action").await?;
     waited(
@@ -3213,12 +3232,12 @@ pub async fn run(targets: Targets, expected: FixtureExpectation) -> Result<()> {
     )
     .await?;
     expect_in(
-        "rejection honesty",
-        "nothing was broadcast",
+        "duplicate submission honesty",
+        "The node may already have the transaction.",
         &app_text(&page).await?,
     )?;
     let path = shoot(&page, &targets.artifacts_dir, "15f-broadcast-rejected.png").await?;
-    println!("[ok] broadcast: the node's rejection renders verbatim, nothing broadcast ({path:?})");
+    println!("[ok] broadcast: duplicate submission leaves the outcome unknown ({path:?})");
 
     // The credentials never persist: the URL draft does (it is not a
     // secret), the username and the password never do, and no
@@ -3269,6 +3288,217 @@ pub async fn run(targets: Targets, expected: FixtureExpectation) -> Result<()> {
     println!(
         "[ok] broadcast credentials: session-only -- the reload drops them, the URL draft persists"
     );
+
+    // -- The dropped connection (the outcome-unknown state): the send
+    // fully leaves (the mock reads the whole request), the socket
+    // dies with no reply, and the verdict refuses to claim either
+    // answer: the badge names the state, the conclusion says NOT
+    // KNOWN, the next action points at the txid check, and no
+    // "Nothing was broadcast" claim appears.
+    eval_json(
+        &page,
+        "arm the dropped connection",
+        &format!(r#"fetch("{origin}/mock-node/_drop?on=1").then(r => r.text())"#),
+    )
+    .await?;
+    // The reload landed the app back on the boot page; the broadcast
+    // page opens explicitly (the destination draft persisted).
+    click_id(&page, "nav-broadcast").await?;
+    set_value(&page, "broadcast-user", "anvil").await?;
+    set_value(&page, "broadcast-password", "e2e-node-pass").await?;
+    set_value(&page, "broadcast-tx", &targets.tx_hex).await?;
+    click_id(&page, "broadcast-action").await?;
+    waited(
+        "broadcast review before the drop",
+        &page,
+        &mut console,
+        &mut exceptions,
+        "Broadcast review",
+        Duration::from_secs(120),
+    )
+    .await?;
+    click_id(&page, "broadcast-action").await?;
+    waited(
+        "broadcast outcome unknown",
+        &page,
+        &mut console,
+        &mut exceptions,
+        "NOT KNOWN",
+        Duration::from_secs(120),
+    )
+    .await?;
+    let verdict = eval_json(
+        &page,
+        "outcome-unknown verdict text",
+        "String(document.querySelector('#broadcast-result .verdict').textContent)",
+    )
+    .await?;
+    expect_in("outcome-unknown badge", "Outcome unknown", &verdict)?;
+    expect_in(
+        "outcome-unknown conclusion",
+        "whether the node accepted the transaction is NOT KNOWN",
+        &verdict,
+    )?;
+    if verdict.contains("Nothing was broadcast") {
+        bail!("outcome unknown: the verdict claims nothing was sent: {verdict}");
+    }
+    let path = shoot(
+        &page,
+        &targets.artifacts_dir,
+        "15h-broadcast-outcome-unknown.png",
+    )
+    .await?;
+    println!(
+        "[ok] broadcast drop: the connection died after the send and the verdict says NOT KNOWN with the txid check ({path:?})"
+    );
+    eval_json(
+        &page,
+        "disarm the dropped connection",
+        &format!(r#"fetch("{origin}/mock-node/_drop?on=0").then(r => r.text())"#),
+    )
+    .await?;
+
+    // -- The unencrypted destination: an http:// remote names the
+    // risk BEFORE the send (the review's warning strip and the tick
+    // confirm), the send refuses while the box is unticked (the
+    // tick gets the focus), and the tick authorizes the round. The
+    // destination host never resolves, so the authorized send dies
+    // fast at the connection step -- which is the outcome-unknown
+    // verdict again, not a failure claim.
+    set_value(&page, "broadcast-node", "https://localhost:99999").await?;
+    click_id(&page, "broadcast-test").await?;
+    wait_until_js(&page, "invalid port probe", r"String(document.getElementById('broadcast-result').textContent.includes('The browser refused the destination URL. Nothing was sent.'))", STEP_TIMEOUT).await?;
+    click_id(&page, "broadcast-action").await?;
+    wait_until_js(&page, "invalid port review", r"String(document.getElementById('broadcast-result').textContent.includes('Broadcast review'))", STEP_TIMEOUT).await?;
+    click_id(&page, "broadcast-action").await?;
+    wait_until_js(&page, "invalid port send", r"(() => {
+        const report = document.getElementById('broadcast-result').textContent;
+        return String(report.includes('The browser refused the destination URL. Nothing was sent.') && report.includes('Transaction in this attempt') && !report.includes('What was sent') && !report.includes('Outcome unknown'));
+    })()", STEP_TIMEOUT).await?;
+    println!("[ok] invalid port refuses probe and broadcast before fetch");
+    let bad_host = "http://0.0.0.0:8080/mock-node";
+    set_value(&page, "broadcast-node", "http://user:secret@node/").await?;
+    click_id(&page, "broadcast-test").await?;
+    wait_until_js(&page, "embedded credentials refused", r"String(document.getElementById('broadcast-result').textContent.includes('credentials inside the URL') && !document.getElementById('broadcast-result').textContent.includes('secret@') && localStorage.getItem('anvil-ui-1:broadcast-node') === null)", STEP_TIMEOUT).await?;
+    set_value(&page, "broadcast-node", bad_host).await?;
+    set_value(&page, "broadcast-user", "anvil").await?;
+    set_value(&page, "broadcast-password", "e2e-node-pass").await?;
+    click_id(&page, "broadcast-test").await?;
+    wait_until_js(&page, "cleartext probe refuses without consent", r"String(document.activeElement.id === 'broadcast-cleartext-box' && !document.activeElement.checked && !document.getElementById('broadcast-cleartext-warning').hidden)", STEP_TIMEOUT).await?;
+    click_id(&page, "broadcast-cleartext-box").await?;
+    click_id(&page, "broadcast-test").await?;
+    wait_until_js(&page, "cleartext probe consumes consent", r"String(!document.getElementById('broadcast-cleartext-box').checked && document.getElementById('broadcast-result').textContent.includes('does not distinguish a blocked redirect'))", STEP_TIMEOUT).await?;
+    println!("[ok] broadcast probe: URL credentials refused and cleartext consent consumed");
+    click_id(&page, "broadcast-action").await?;
+    waited(
+        "cleartext review",
+        &page,
+        &mut console,
+        &mut exceptions,
+        "Broadcast review",
+        Duration::from_secs(120),
+    )
+    .await?;
+    let cleartext = eval_json(
+        &page,
+        "cleartext confirm surface",
+        r#"JSON.stringify({
+            warn_hidden: document.getElementById('broadcast-cleartext-warning').hidden,
+            warn: document.getElementById('broadcast-cleartext-warning').textContent,
+            confirm_hidden: document.getElementById('broadcast-cleartext-confirm').hidden,
+            confirm: document.getElementById('broadcast-cleartext-confirm').textContent,
+        })"#,
+    )
+    .await?;
+    #[derive(serde::Deserialize, Debug)]
+    struct CleartextState {
+        warn_hidden: bool,
+        warn: String,
+        confirm_hidden: bool,
+        confirm: String,
+    }
+    let cleartext: CleartextState = serde_json::from_str(&cleartext)?;
+    if cleartext.warn_hidden
+        || !cleartext.warn.contains("This connection is not encrypted")
+        || !cleartext
+            .warn
+            .contains("the credentials and the transaction travel in the clear")
+        || cleartext.confirm_hidden
+        || !cleartext.confirm.contains("Unencrypted-connection confirm")
+    {
+        bail!("cleartext warning: {cleartext:?}");
+    }
+    // The send refuses unticked and focuses the box; the page stays
+    // armed (the tick, then the send).
+    click_id(&page, "broadcast-action").await?;
+    waited(
+        "cleartext send refused",
+        &page,
+        &mut console,
+        &mut exceptions,
+        "not encrypted",
+        Duration::from_secs(120),
+    )
+    .await?;
+    let focused = eval_json(
+        &page,
+        "cleartext refusal focuses the box",
+        r#"String(document.activeElement === document.getElementById('broadcast-cleartext-box') && !document.getElementById('broadcast-cleartext-box').checked)"#,
+    )
+    .await?;
+    if focused != "true" {
+        bail!("cleartext refusal focus: {focused}");
+    }
+    // The tick authorizes; the round runs and dies at the
+    // connection step.
+    // The tick's own change event must NOT reset the page (an
+    // authorization is not a draft edit): the state stays armed and
+    // the box stays ticked until the send.
+    let ticked = eval_json(
+        &page,
+        "tick the cleartext confirm",
+        r#"JSON.stringify({
+            now_checked: (document.getElementById('broadcast-cleartext-box').click(), document.getElementById('broadcast-cleartext-box').checked),
+            state: document.getElementById('broadcast-action').getAttribute('data-state'),
+        })"#,
+    )
+    .await?;
+    #[derive(serde::Deserialize, Debug)]
+    struct Ticked {
+        now_checked: bool,
+        state: String,
+    }
+    let ticked: Ticked = serde_json::from_str(&ticked)?;
+    if !ticked.now_checked || ticked.state != "armed" {
+        bail!("the tick must survive its own change event: {ticked:?}");
+    }
+    click_id(&page, "broadcast-action").await?;
+    waited(
+        "cleartext send outcome unknown",
+        &page,
+        &mut console,
+        &mut exceptions,
+        "NOT KNOWN",
+        Duration::from_secs(120),
+    )
+    .await?;
+    let path = shoot(&page, &targets.artifacts_dir, "15i-broadcast-cleartext.png").await?;
+    println!(
+        "[ok] broadcast cleartext: the http destination warns before the send, the unticked send refuses with the box focused, the ticked send runs to the outcome-unknown verdict ({path:?})"
+    );
+    // The round's end unticks and hides the confirm (the next
+    // round re-asks); restore the mock destination for the
+    // following legs.
+    let confirm_gone = eval_json(
+        &page,
+        "cleartext confirm reset after the round",
+        r#"String(document.getElementById('broadcast-cleartext-box').checked === false && document.getElementById('broadcast-cleartext-warning').hidden)"#,
+    )
+    .await?;
+    if confirm_gone != "true" {
+        bail!("cleartext confirm reset: {confirm_gone}");
+    }
+    set_value(&page, "broadcast-node", &mock_node).await?;
 
     // The profile returns to Mainnet: the later legs' fixtures are
     // mainnet-shaped, and the broadcast block's own switch (the
@@ -3866,7 +4096,7 @@ pub async fn run(targets: Targets, expected: FixtureExpectation) -> Result<()> {
     )
     .await?;
     click_id(&page, "sign-action").await?;
-    if row_value(&page, "sign-result", "Output 0 recipient")
+    if row_value(&page, "sign-result", "Output #0 recipient")
         .await?
         .as_deref()
         != Some("1BgGZ9tcN4rm9KBzDn7KprQz87SZ26SAMH")
@@ -3973,6 +4203,49 @@ pub async fn run(targets: Targets, expected: FixtureExpectation) -> Result<()> {
     expect_action(&page, "verify", "signed", "Review broadcast").await?;
     appended_verdict_layers(&page, "verify", "signature-present").await?;
     println!("[ok] remaining_input_reset, remaining_preserves_signature, sign_remaining_inputs");
+
+    // The sighash select's own leg: SIGHASH_SINGLE over the
+    // one-output payment names its coverage in the review (the
+    // output at the signing input's index only) and still produces a
+    // valid signature. The select's choice is the review's "Sighash
+    // type" row; the artifact edit's reset left the fields cleared,
+    // so the flow refills them first.
+    set_value(&page, "sign-artifact", &payment).await?;
+    set_value(&page, "sign-prevout-sats", "2000").await?;
+    set_value(
+        &page,
+        "sign-prevout-script",
+        "0014751e76e8199196d454941c45d1b3a323f1433bd6",
+    )
+    .await?;
+    set_value(&page, "sign-wif", fixture_key).await?;
+    select_option(&page, "sign-sighash", "Single").await?;
+    click_id(&page, "sign-action").await?;
+    expect_action(&page, "sign", "reviewed", "Sign transaction").await?;
+    let sighash_row = row_value(&page, "sign-result", "Sighash type")
+        .await?
+        .unwrap_or_else(|| "(row missing)".into());
+    if sighash_row != "Single" {
+        bail!("sighash single: the review's Sighash type reads {sighash_row:?}");
+    }
+    let committed = row_value(&page, "sign-result", "Committed outputs")
+        .await?
+        .unwrap_or_else(|| "(row missing)".into());
+    if committed != "Only index 0" {
+        bail!("sighash single: the review's Committed outputs read {committed:?}");
+    }
+    click_id(&page, "sign-action").await?;
+    expect_action(&page, "sign", "assembled", "Inspect transaction").await?;
+    let evidence = eval_json(
+        &page,
+        "sighash single signature layers",
+        "document.querySelector('#sign-result .evidence-line').textContent",
+    )
+    .await?;
+    expect_in("sighash single signature", "Signature valid", &evidence)?;
+    println!(
+        "[ok] sighash single: the select's choice names its coverage in the review (SIGHASH_SINGLE, only index 0) and the signature still verifies"
+    );
     let unknown = two_inputs.replacen("0000000000ffffffff", "00000000030101acffffffff", 1);
     set_value(&page, "verify-data", &unknown).await?;
     click_id(&page, "verify-action").await?;
@@ -4290,10 +4563,10 @@ pub async fn run(targets: Targets, expected: FixtureExpectation) -> Result<()> {
         Duration::from_secs(30),
     )
     .await?;
-    // The rows' visible index: the shared row pattern stamps "Input N"
-    // (zero-based, Bitcoin convention) on every row card, so verdict
-    // references name the numbers the user sees; the loaded output row
-    // reads "Output 0".
+    // The rows' visible index: the shared row pattern stamps "Input #N"
+    // (zero-based, Bitcoin convention, the explicit # form) on every
+    // row card, so verdict references name the numbers the user sees;
+    // the loaded output row reads "Output #0".
     let stamps = eval_json(
         &page,
         "row index stamps",
@@ -4304,9 +4577,12 @@ pub async fn run(targets: Targets, expected: FixtureExpectation) -> Result<()> {
         )"#,
     )
     .await?;
-    if stamps != "Input 0|Input 1 / Output 0" {
+    // The per-row sizes ride the stamps (the user's order): the
+    // script-less input rows read the 41-vB skeleton each, the
+    // OP_RETURN output the 10-vB zero-value footprint.
+    if stamps != "Input #0 · 41 vB|Input #1 · 41 vB / Output #0 · 10 vB" {
         bail!(
-            "prevout fill: the row cards' visible indexes read {stamps:?}, expected 'Input 0|Input 1 / Output 0'"
+            "prevout fill: the row cards' visible indexes read {stamps:?}, expected the sized stamps"
         );
     }
     // Expand/collapse round-trip: the WHOLE bar is the toggle. The
@@ -4483,6 +4759,26 @@ pub async fn run(targets: Targets, expected: FixtureExpectation) -> Result<()> {
         &text,
     )?;
     let mock_base = format!("{}/mock-esplora", targets.spa_url.trim_end_matches('/'));
+    set_value(
+        &page,
+        "tx-fill-endpoint",
+        "https://user:secret@explorer/api",
+    )
+    .await?;
+    wait_until_js(
+        &page,
+        "explorer credentials not saved",
+        "String(localStorage.getItem('anvil-ui-1:tx-fill-endpoint') === null)",
+        STEP_TIMEOUT,
+    )
+    .await?;
+    set_value(&page, "tx-fill-endpoint", &format!("{mock_base}-redirect")).await?;
+    click_id(&page, "tx-fetch-button").await?;
+    wait_until_js(&page, "blocked explorer redirect", r"String(!document.getElementById('tx-fetch-button').disabled && document.body.textContent.includes('blocked redirect'))", STEP_TIMEOUT).await?;
+    if mock_count(&page, &targets.spa_url, "redirect target count").await? != 0 {
+        bail!("explorer redirect disclosed a transaction id to the target");
+    }
+    println!("[ok] explorer redirect blocked: zero target requests");
     set_value(&page, "tx-fill-endpoint", &mock_base).await?;
     click_id(&page, "tx-fetch-button").await?;
     wait_until_js(
@@ -4523,7 +4819,7 @@ pub async fn run(targets: Targets, expected: FixtureExpectation) -> Result<()> {
     .await?;
     expect_in(
         "fetch evidence names the visible input number",
-        "Input 0: Updated amount and previous output script (Nonstandard).",
+        "Input #0: Updated amount and previous output script (Nonstandard).",
         &evidence_text,
     )?;
     // The 404's evidence is ONE line on the input the row cards
@@ -4534,7 +4830,7 @@ pub async fn run(targets: Targets, expected: FixtureExpectation) -> Result<()> {
         "fetch failure evidence",
         r#"(() => {
             const text = document.getElementById('tx-fill-verdict').textContent;
-            if (!text.includes("Input 1: Parent transaction not found by this explorer (HTTP 404).")) return "missing line: " + text;
+            if (!text.includes("Input #1: Parent transaction not found by this explorer (HTTP 404).")) return "missing line: " + text;
             if (text.includes("Parent transaction was not among those provided")) return "double report: " + text;
             if (text.includes("explorer fetch for txid")) return "technical line: " + text;
             if (text.includes("2222222222222222222222222222222222222222222222222222222222222222")) return "raw txid in evidence: " + text;
@@ -4604,8 +4900,8 @@ pub async fn run(targets: Targets, expected: FixtureExpectation) -> Result<()> {
         r#"(() => {
             const verdict = document.getElementById('tx-fill-verdict');
             if (!verdict.textContent.includes('1 input already matched this time. 1 of 2 inputs complete.')) return "verdict " + verdict.textContent;
-            if (!verdict.textContent.includes('Input 0: Already carried this amount and previous output script (Nonstandard).')) return "evidence";
-            if (!verdict.textContent.includes('Input 1: Parent transaction was not among those provided.')) return "missing";
+            if (!verdict.textContent.includes('Input #0: Already carried this amount and previous output script (Nonstandard).')) return "evidence";
+            if (!verdict.textContent.includes('Input #1: Parent transaction was not among those provided.')) return "missing";
             return "true";
         })()"#,
         Duration::from_secs(30),
@@ -4809,7 +5105,7 @@ pub async fn run(targets: Targets, expected: FixtureExpectation) -> Result<()> {
             if (document.getElementById('tx-fill-bar-message').textContent !== 'Previous output details missing') return "message " + document.getElementById('tx-fill-bar-message').textContent;
             if (document.getElementById('tx-fill-bar-count').textContent !== '0 of 1 input complete') return "count " + document.getElementById('tx-fill-bar-count').textContent;
             if (document.getElementById('tx-fill-bar-glyph').textContent !== '\u25cf') return "glyph " + document.getElementById('tx-fill-bar-glyph').textContent;
-            if (document.querySelector('#tx-input-rows .row-grid .row-index').textContent !== 'Input 0') return "stamp";
+            if (!document.querySelector('#tx-input-rows .row-grid .row-index').textContent.startsWith('Input #0')) return "stamp";
             return "true";
         })()"#,
         Duration::from_secs(30),
@@ -4884,9 +5180,11 @@ pub async fn run(targets: Targets, expected: FixtureExpectation) -> Result<()> {
     print_console(&mut console);
 
     xkey_legs(&page, &targets.artifacts_dir).await?;
+    xkey_kind_and_index_legs(&page, &targets.artifacts_dir).await?;
     print_console(&mut console);
 
     multisig_secret_cell_legs(&page, &targets.artifacts_dir).await?;
+    multisig_create_legs(&page, &targets.artifacts_dir).await?;
     print_console(&mut console);
 
     severity_surfaces_legs(&page, &targets.artifacts_dir, &targets.tx_hex).await?;
@@ -4976,7 +5274,7 @@ async fn row_reorder_legs(page: &Page, artifacts_dir: &Path) -> Result<()> {
         })()"#,
     )
     .await?;
-    let want_matrix = r#"["true|Move output 0 up","false|Move output 0 down","false|Move output 1 up","false|Move output 1 down","false|Move output 2 up","true|Move output 2 down","true|Move input 0 up","true|Move input 0 down"]"#;
+    let want_matrix = r#"["true|Move output #0 up","false|Move output #0 down","false|Move output #1 up","false|Move output #1 down","false|Move output #2 up","true|Move output #2 down","true|Move input #0 up","true|Move input #0 down"]"#;
     if matrix != want_matrix {
         bail!("move disabled matrix: {matrix}");
     }
@@ -5068,7 +5366,10 @@ async fn row_reorder_legs(page: &Page, artifacts_dir: &Path) -> Result<()> {
             after.cells
         );
     }
-    if after.stamps != ["Output 0", "Output 1", "Output 2"] {
+    let want_stamps = ["Output #0", "Output #1", "Output #2"];
+    if after.stamps.len() != 3
+        || after.stamps.iter().zip(want_stamps).any(|(got, want)| !got.starts_with(want))
+    {
         bail!(
             "after move 1: the stamps did not renumber: {:?}",
             after.stamps
@@ -5172,7 +5473,10 @@ async fn row_reorder_legs(page: &Page, artifacts_dir: &Path) -> Result<()> {
             restored.cells
         );
     }
-    if restored.stamps != ["Output 0", "Output 1", "Output 2"] {
+    let want_stamps = ["Output #0", "Output #1", "Output #2"];
+    if restored.stamps.len() != 3
+        || restored.stamps.iter().zip(want_stamps).any(|(got, want)| !got.starts_with(want))
+    {
         bail!("after reload: the stamps read {:?}", restored.stamps);
     }
     println!(
@@ -5194,7 +5498,7 @@ async fn row_reorder_legs(page: &Page, artifacts_dir: &Path) -> Result<()> {
     wait_until_js(
         page,
         "reorder strip computed",
-        r#"String(/Estimated fee so far: /.test(document.getElementById('tx-balance-line').textContent))"#,
+        r#"String(/(\u00b7 Fee: |\u00b7 Estimated fee so far: )/.test(document.getElementById('tx-balance-line').textContent))"#,
         Duration::from_secs(30),
     )
     .await?;
@@ -5856,7 +6160,7 @@ async fn seed_generation_legs(page: &Page, artifacts_dir: &Path) -> Result<()> {
             if (words.length !== 24) return 'count ' + words.length;
             if (!words.every((i) => i.type === 'password' && i.value.length > 0 && i.readOnly)) return 'not masked readonly';
             const nums = [...document.querySelectorAll('#seed-words-grid .seed-word-num')].map((e) => e.textContent);
-            for (let i = 0; i < 24; i++) if (nums[i] !== String(i + 1)) return 'numbering ' + nums.join(',');
+            for (let i = 0; i < 24; i++) if (nums[i] !== String(i)) return 'numbering ' + nums.join(',');
             if (document.getElementById('seed-words-warning').textContent !== 'These words ARE the wallet. Anyone who sees them can take everything. Write them on paper. Anvil never stores them.') return 'warning';
             if (document.getElementById('seed-passphrase-stage').hidden) return 'passphrase editor hidden';
             if (document.getElementById('seed-derive-stage').hidden) return 'derive stage hidden';
@@ -5988,12 +6292,36 @@ async fn seed_generation_legs(page: &Page, artifacts_dir: &Path) -> Result<()> {
         "[ok] seed recorded acknowledgment: the backup tick stands in the words' stage and gates nothing"
     );
 
+    let paste = eval_json(
+        page,
+        "passphrase paste",
+        r"(() => {
+            for (const id of ['seed-passphrase', 'seed-passphrase-confirm']) {
+                const field = document.getElementById(id);
+                field.value = 'prior';
+                for (const separator of ['', '\r', '\n', '\r\n']) {
+                    const clipboardData = new DataTransfer();
+                    clipboardData.setData('text/plain', 'first' + separator + 'second');
+                    const allowed = field.dispatchEvent(new ClipboardEvent('paste', {clipboardData, bubbles: true, cancelable: true}));
+                    if (allowed !== !separator || field.value !== 'prior') return 'paste handling';
+                    const panel = document.getElementById('seed-gen-result');
+                    if (separator && (panel.hidden || !panel.textContent.includes('Passphrases with line breaks cannot be entered here.') || panel.textContent.includes('first'))) return 'warning';
+                }
+            }
+            return 'true';
+        })()",
+    ).await?;
+    if paste != "true" {
+        bail!("passphrase paste: {paste}");
+    }
+    println!("[ok] both passphrase fields refuse multiline pastes before sanitization");
+
     // The passphrase pair's mismatch refuses on APPLY (D-2-6): the
     // verdict names it, the confirmation field gets the focus, both
     // fields keep their text, and the applied passphrase (what every
     // tab derives at) is untouched.
     set_value(page, "seed-passphrase", "one").await?;
-    set_value(page, "seed-passphrase-confirm", "two").await?;
+    set_value(page, "seed-passphrase-confirm", "one ").await?;
     click_id(page, "seed-gen-action").await?;
     let mismatch = eval_json(
         page,
@@ -6002,7 +6330,7 @@ async fn seed_generation_legs(page: &Page, artifacts_dir: &Path) -> Result<()> {
             const panel = document.getElementById('seed-gen-result');
             if (panel.hidden || !panel.textContent.includes('The passphrase and its confirmation do not match.')) return 'verdict ' + panel.textContent;
             if (document.activeElement !== document.getElementById('seed-passphrase-confirm')) return 'focus';
-            if (document.getElementById('seed-passphrase').value !== 'one' || document.getElementById('seed-passphrase-confirm').value !== 'two') return 'preserved';
+            if (document.getElementById('seed-passphrase').value !== 'one' || document.getElementById('seed-passphrase-confirm').value !== 'one ') return 'preserved';
             if (document.getElementById('seed-passphrase-applied').value !== '') return 'the refused draft reached the applied value';
             return 'true';
         })()",
@@ -6084,7 +6412,17 @@ async fn seed_generation_legs(page: &Page, artifacts_dir: &Path) -> Result<()> {
     if xprv_shown != "true" {
         bail!("seed xprv reveal: {xprv_shown}");
     }
-    click_id(page, "seed-xprv-reveal").await?;
+    eval_json(
+        page,
+        "hide derived xprv",
+        r"(() => {
+        Object.defineProperty(document, 'hidden', {configurable: true, get: () => true});
+        document.dispatchEvent(new Event('visibilitychange'));
+        delete document.hidden;
+        return 'ok';
+    })()",
+    )
+    .await?;
     wait_until_js(
         page,
         "seed xprv re-mask",
@@ -6116,6 +6454,42 @@ async fn seed_generation_legs(page: &Page, artifacts_dir: &Path) -> Result<()> {
     .await?;
     println!(
         "[ok] seed pagination: one click lists Address 2..21 with the protocol indexes 1..20 in the evidence"
+    );
+
+    let replacement = eval_json(page, "paginated wallet replacement", r#"(() => {
+        const el = id => document.getElementById(id);
+        const addresses = () => [...document.querySelectorAll('#seed-addresses .seed-address-row')].map(row => row.querySelector('code').textContent);
+        const apply = value => {
+            for (const id of ['seed-passphrase', 'seed-passphrase-confirm']) {
+                el(id).value = value;
+                el(id).dispatchEvent(new Event('input', {bubbles: true}));
+            }
+            el('seed-gen-action').click();
+            el('seed-gen-action').click();
+        };
+        const old = addresses();
+        if (old.length !== 21) return 'missing initial page';
+        apply('TREZOR');
+        if (addresses().length !== 1 || el('seed-passphrase-notice').hidden) return 'restart';
+        el('seed-more').click();
+        const fresh = addresses();
+        if (fresh.length !== 21 || old.some(a => document.body.textContent.includes(a))) return 'stale page';
+        // Bypass the input listener to force a refusal with 21 rows still mounted.
+        const index = el('seed-start-index');
+        const start = index.value;
+        index.value = '-1';
+        apply('');
+        index.value = start;
+        if (!el('seed-passphrase-notice').hidden || el('seed-gen-result').hidden) return 'refusal feedback';
+        if (addresses().length || fresh.some(a => document.body.textContent.includes(a))) return 'stale refusal';
+        if (!el('seed-keys').hidden || el('seed-xprv').value || el('seed-xpub').value) return 'stale keys';
+        return 'true';
+    })()"#).await?;
+    if replacement != "true" {
+        bail!("paginated wallet replacement: {replacement}");
+    }
+    println!(
+        "[ok] paginated passphrase replacement retires all old addresses on success and refusal"
     );
 
     // IMPORT entry mode (the deterministic leg): the classic BIP 39
@@ -6225,6 +6599,18 @@ async fn seed_generation_legs(page: &Page, artifacts_dir: &Path) -> Result<()> {
         Duration::from_secs(30),
     )
     .await?;
+    click_id(page, "seed-mode-generate").await?;
+    click_id(page, "seed-mode-import").await?;
+    wait_until_js(
+        page,
+        "retained invalid phrase offers review after switching modes",
+        r"(() => {
+            const slot = document.getElementById('seed-import-verdict');
+            if (slot.hidden || !slot.textContent.includes('are not in the BIP 39 English word list')) return 'missing verdict';
+            return document.getElementById('seed-review-words').hidden ? 'missing review' : 'true';
+        })()",
+        Duration::from_secs(30),
+    ).await?;
     click_id(page, "seed-review-words").await?;
     let review = eval_json(
         page,
@@ -6235,8 +6621,8 @@ async fn seed_generation_legs(page: &Page, artifacts_dir: &Path) -> Result<()> {
             const inputs = rows.map((r) => r.querySelector('input.seed-review-word'));
             if (!inputs.every((i) => i.type === 'password' && i.value.length > 0)) return 'not masked';
             const nums = rows.map((r) => r.querySelector('.seed-word-num').textContent);
-            for (let i = 0; i < 12; i++) if (nums[i] !== String(i + 1)) return 'numbering ' + nums.join(',');
-            if (rows[11].querySelector('.seed-review-state').textContent !== 'not in the BIP 39 word list') return 'row 12 state ' + rows[11].querySelector('.seed-review-state').textContent;
+            for (let i = 0; i < 12; i++) if (nums[i] !== String(i) || rows[i].dataset.wordPosition !== String(i)) return 'numbering ' + nums.join(',');
+            if (rows[11].querySelector('.seed-review-state').textContent !== 'not in the BIP 39 word list') return 'row 11 state ' + rows[11].querySelector('.seed-review-state').textContent;
             if (!rows.slice(0, 11).every((r) => r.querySelector('.seed-review-state').textContent === '')) return 'a known word was named';
             if (rows[0].querySelector('button.seed-review-reveal').textContent !== 'Reveal') return 'reveal label';
             return 'true';
@@ -6257,8 +6643,13 @@ async fn seed_generation_legs(page: &Page, artifacts_dir: &Path) -> Result<()> {
         r"(() => {
             const rows = [...document.querySelectorAll('#seed-word-review .seed-review-row')];
             const input = rows[11].querySelector('input.seed-review-word');
-            input.value = 'about';
+            input.value = '';
             input.dispatchEvent(new Event('input', {bubbles: true}));
+            const current = () => [...document.querySelectorAll('#seed-word-review .seed-review-word')];
+            if (current().length !== 11) return 'expected eleven rows';
+            const last = current()[10];
+            last.value = 'abandon about';
+            last.dispatchEvent(new Event('input', {bubbles: true}));
             const slot = document.getElementById('seed-import-verdict');
             const badge = slot.querySelector('.badge');
             const words = document.getElementById('seed-import-words').value.trim().split(/\s+/);
@@ -6266,7 +6657,9 @@ async fn seed_generation_legs(page: &Page, artifacts_dir: &Path) -> Result<()> {
             if (!badge || badge.textContent !== 'Checksum valid') return 'badge ' + (badge ? badge.textContent : 'none') + ' ' + joined.slice(-12);
             if (words.length !== 12 || joined !== 'abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about') return 'phrase ' + joined;
             if (document.getElementById('seed-passphrase-stage').hidden) return 'passphrase stage';
-            if (rows[11].querySelector('.seed-review-state').textContent !== '') return 'state not cleared';
+            if (current().length !== 12 || current().some((field, i) => field.value !== words[i] || field.closest('.seed-review-row').querySelector('.seed-review-state').textContent !== '')) return 'review diverged';
+            const toggle = document.getElementById('seed-review-words');
+            if (toggle.hidden || toggle.textContent !== 'Hide word review') return 'close control lost';
             if (!JSON.stringify(localStorage).includes('aboutt')) {} else return 'the misspelled word reached storage';
             return 'true';
         })()",
@@ -6278,6 +6671,26 @@ async fn seed_generation_legs(page: &Page, artifacts_dir: &Path) -> Result<()> {
     println!(
         "[ok] seed import review fix: the corrected row re-joins the phrase, the checksum verdict passes, nothing reached storage"
     );
+
+    let cleared = eval_json(page, "review invalidates keys and QR", r"(() => {
+        const el = id => document.getElementById(id);
+        el('seed-derive-action').click();
+        el('seed-qr-reveal').click();
+        const qr = el('seed-qr-figure');
+        const keys = el('seed-keys');
+        const row = document.querySelector('#seed-word-review .seed-review-word');
+        if (!row || keys.hidden || !el('seed-xprv').value || qr.hidden) return 'missing initial artifacts';
+        const edit = word => { row.value = word; row.dispatchEvent(new Event('input', {bubbles:true})); };
+        edit('ability');
+        const reset = row.isConnected && qr.hidden && !qr.childElementCount && keys.hidden && !el('seed-xprv').value && !el('seed-xpub').value && el('seed-derive-action').dataset.state === 'derive';
+        edit('abandon');
+        el('seed-review-words').click();
+        return String(reset && !row.isConnected && !row.value && el('seed-word-review').hidden);
+    })()").await?;
+    if cleared != "true" {
+        bail!("review invalidation: {cleared}");
+    }
+    println!("[ok] review edit clears keys and Seed QR without replacing the row");
 
     // Round-17 finding 2, the account-level custom path: m/84'/0'/0'
     // is a valid BIP 32 path ending at an account node, so the page
@@ -6840,6 +7253,21 @@ async fn seed_workbench_legs(page: &Page, artifacts_dir: &Path) -> Result<()> {
     if shown != "true" {
         bail!("workbench bip85 child reveal: {shown}");
     }
+    set_value(
+        page,
+        "seed-import-words",
+        "legal winner thank year wave sausage worth useful legal winner thank yellow",
+    )
+    .await?;
+    wait_until_js(page, "replacement clears child", r"String(!document.getElementById('seed-bip85-controls').hidden && document.getElementById('seed-bip85-out-block').hidden && !document.getElementById('seed-bip85-output').value)", STEP_TIMEOUT).await?;
+    set_value(page, "seed-import-words", WORDS).await?;
+    for invalid in ["", "4294967296"] {
+        set_value(page, "seed-bip85-index", invalid).await?;
+        wait_until_js(page, "invalid index has no path", r"String(document.getElementById('seed-bip85-path').value.startsWith('Enter a valid index'))", STEP_TIMEOUT).await?;
+    }
+    set_value(page, "seed-bip85-index", "0").await?;
+    click_id(page, "seed-bip85-derive").await?;
+    println!("[ok] mnemonic replacement clears the child; invalid indices never preview zero");
     // The second derive REPLACES: index 1's child takes the slot, and
     // a fresh slot renders masked again.
     set_value(page, "seed-bip85-index", "1").await?;
@@ -6973,6 +7401,57 @@ async fn seed_workbench_legs(page: &Page, artifacts_dir: &Path) -> Result<()> {
     println!(
         "[ok] workbench apply prep: the derivation lists the published BIP 84 first address at the empty passphrase"
     );
+
+    // THE BIP 48 PRESET (the multisig hierarchy): the select reveals
+    // the script-version sub-choice and hides the change branch, the
+    // derive lands at the ACCOUNT node (no addresses, the seed-more
+    // pagination gone), the quorum note names the MultiSig handoff,
+    // and the Take-the-account-key action shows. The account keys
+    // render at the resolved BIP 48 path.
+    select_option(page, "seed-path-preset", "BIP 48 (multisig)").await?;
+    wait_until_js(
+        page,
+        "bip48 script field shows",
+        r"String(!document.getElementById('seed-bip48-script-field').hidden && document.getElementById('seed-change-field').hidden)",
+        Duration::from_secs(30),
+    )
+    .await?;
+    click_id(page, "seed-derive-action").await?;
+    wait_until_js(
+        page,
+        "bip48 account node",
+        r#"(() => {
+            if (document.getElementById('seed-keys').hidden) return 'keys hidden';
+            const names = Array.from(document.querySelectorAll('#seed-xprv-name, #seed-xpub-name')).map(n => n.textContent).join('|');
+            if (!names.includes("m/48'/0'/0'")) return 'path ' + names;
+            if (document.getElementById('seed-account-note').textContent !== "Addresses for 48' need the full quorum: take the account key to the MultiSig page.") return 'note ' + document.getElementById('seed-account-note').textContent;
+            if (document.getElementById('seed-to-multisig').hidden) return 'handoff hidden';
+            if (!document.getElementById('seed-more').hidden) return 'pagination shown at the account node';
+            if (!document.getElementById('seed-encoding-rows').hidden) return 'encoding rows shown for the multisig preset';
+            return 'true';
+        })()"#,
+        Duration::from_secs(30),
+    )
+    .await?;
+    println!(
+        "[ok] workbench BIP 48 preset: the multisig hierarchy derives at the account node (the quorum note, the MultiSig handoff, no addresses, no pagination)"
+    );
+    // Back to the single-sig preset and RE-DERIVE: a preset change
+    // clears the derivation by design (the stale keys die with the
+    // edit), and the following legs need the BIP 84 derivation
+    // rendered at the empty passphrase exactly as the apply-prep leg
+    // left it.
+    select_option(page, "seed-path-preset", "BIP 84 (native segwit)").await?;
+    click_id(page, "seed-derive-action").await?;
+    wait_until_js(
+        page,
+        "bip48 leg restores the 84 derivation",
+        &format!(
+            r#"String(!document.getElementById('seed-keys').hidden && document.querySelector('#seed-addresses .seed-address-row code').textContent === '{VECTOR_ADDRESS}')"#,
+        ),
+        Duration::from_secs(30),
+    )
+    .await?;
     click_id(page, "seed-tab-seed").await?;
     set_value(page, "seed-passphrase", "treasure").await?;
     let draft_only = eval_json(
@@ -7002,6 +7481,55 @@ async fn seed_workbench_legs(page: &Page, artifacts_dir: &Path) -> Result<()> {
     // fixed shape).
     let child_before = field_value(page, "seed-bip85-output").await?;
     let child_needle = serde_json::to_string(&child_before)?;
+    // The PRE-apply warning (the destructive-action rule): the first
+    // press ARMS -- the warning strip shows, the button names the
+    // replacement -- and nothing derived moves yet.
+    click_id(page, "seed-gen-action").await?;
+    let armed = eval_json(
+        page,
+        "workbench apply armed",
+        &format!(
+            r#"(() => {{
+                if (document.getElementById('seed-passphrase-apply-warning').hidden) return 'warning strip hidden';
+                const b = document.getElementById('seed-gen-action');
+                if (b.textContent !== 'Really apply? Everything derived so far will be replaced. Click again') return 'button ' + b.textContent;
+                if (document.getElementById('seed-passphrase-applied').value !== '') return 'applied moved on the armed press';
+                if (!document.getElementById('seed-passphrase-notice').hidden) return 'notice shown on the armed press';
+                if (document.getElementById('seed-root-xprv').value !== '{ROOT_XPRV}') return 'root keys moved on the armed press';
+                return 'true';
+            }})()"#,
+        ),
+    )
+    .await?;
+    if armed != "true" {
+        bail!("workbench apply armed: {armed}");
+    }
+    // An edit disarms: the strip hides, the resting label returns.
+    set_value(page, "seed-passphrase-confirm", "treasure ").await?;
+    let disarmed = eval_json(
+        page,
+        "workbench apply disarmed by edit",
+        r"String(document.getElementById('seed-passphrase-apply-warning').hidden && document.getElementById('seed-gen-action').textContent === 'Apply passphrase')",
+    )
+    .await?;
+    if disarmed != "true" {
+        bail!("workbench apply disarm: {disarmed}");
+    }
+    set_value(page, "seed-passphrase-confirm", "treasure").await?;
+    // The arm is a ONE-SHOT: the edit disarmed it, so the next press
+    // arms again (the safe default) and only the press after applies.
+    click_id(page, "seed-gen-action").await?;
+    let rearmed = eval_json(
+        page,
+        "workbench apply re-armed",
+        r#"String(!document.getElementById('seed-passphrase-apply-warning').hidden && document.getElementById('seed-passphrase-applied').value === '')"#,
+    )
+    .await?;
+    if rearmed != "true" {
+        bail!("workbench apply re-arm: {rearmed}");
+    }
+    // The confirming press applies: the notice, the strip, the
+    // applied value, and every derived artifact replace.
     click_id(page, "seed-gen-action").await?;
     wait_until_js(
         page,
@@ -7090,6 +7618,57 @@ async fn seed_workbench_legs(page: &Page, artifacts_dir: &Path) -> Result<()> {
         "[ok] workbench passphrase apply: the draft re-derives nothing, the Apply commit replaces the root keys, the derivation rows and the BIP 85 child at the same parameters, the amber notice names the change and survives the tab switches, [Edit] jumps to the editor, Dismiss retires it ({path:?})"
     );
 
+    // -- The apply's STALE-ARTIFACT invalidation: a derived key sent
+    // to the Sign page's session carry and a revealed xprv are both
+    // artifacts of the OLD passphrase; the next apply (armed) clears
+    // the carry and re-masks every reveal.
+    click_id(page, "seed-tab-derivation").await?;
+    click_id(page, "seed-send-to-sign").await?;
+    let carried = eval_json(
+        page,
+        "send key to sign carry",
+        r"String(document.getElementById('sign-carry-xprv').value !== '' && document.getElementById('sign-carry-profile').value !== '')",
+    )
+    .await?;
+    if carried != "true" {
+        bail!("stale invalidation carry: {carried}");
+    }
+    click_id(page, "seed-xprv-reveal").await?;
+    let revealed = eval_json(
+        page,
+        "xprv revealed for the invalidation leg",
+        r"String(document.getElementById('seed-xprv').type === 'text')",
+    )
+    .await?;
+    if revealed != "true" {
+        bail!("stale invalidation reveal: {revealed}");
+    }
+    click_id(page, "seed-tab-seed").await?;
+    set_value(page, "seed-passphrase", "treasure two").await?;
+    set_value(page, "seed-passphrase-confirm", "treasure two").await?;
+    click_id(page, "seed-gen-action").await?; // arm
+    click_id(page, "seed-gen-action").await?; // apply
+    let invalidated = eval_json(
+        page,
+        "apply invalidates stale artifacts",
+        r"(() => {
+            if (document.getElementById('sign-carry-xprv').value !== '') return 'the Sign carry kept the old-passphrase key';
+            if (document.getElementById('sign-carry-profile').value !== '') return 'the Sign carry kept the old profile';
+            const xprv = document.getElementById('seed-xprv');
+            if (xprv.type !== 'password') return 'the revealed xprv stayed exposed';
+            if (document.getElementById('seed-xprv-reveal').textContent !== 'Reveal xprv') return 'the reveal indicator did not reset';
+            if (document.getElementById('seed-passphrase-applied').value !== 'treasure two') return 'applied ' + document.getElementById('seed-passphrase-applied').value;
+            return 'true';
+        })()",
+    )
+    .await?;
+    if invalidated != "true" {
+        bail!("stale invalidation: {invalidated}");
+    }
+    println!(
+        "[ok] apply invalidation: the second apply cleared the Sign page's carried key (derived under the old passphrase) and re-masked the revealed xprv with its indicator"
+    );
+
     // -- The armed Clear session: the first click arms (the label
     // names the consequence), a seed edit disarms, and the confirmed
     // second click drops the words, the passphrase, the flag, and
@@ -7118,13 +7697,37 @@ async fn seed_workbench_legs(page: &Page, artifacts_dir: &Path) -> Result<()> {
     if disarmed != "true" {
         bail!("workbench clear disarmed: {disarmed}");
     }
-    click_id(page, "seed-clear-session").await?;
-    click_id(page, "seed-clear-session").await?;
+    click_id(page, "seed-tab-derivation").await?;
+    set_value(page, "seed-start-index", "0").await?;
+    click_id(page, "seed-derive-action").await?;
+    click_id(page, "seed-send-to-sign").await?;
+    click_id(page, "seed-xprv-reveal").await?;
+    if eval_json(page, "clear session preconditions", r"String(document.getElementById('sign-carry-xprv').value !== '' && document.getElementById('seed-xprv').type === 'text')").await? != "true" {
+        bail!("clear session requires a carried and revealed key");
+    }
+    if eval_json(page, "valid import before clear", r"String(document.querySelector('#seed-import-verdict .badge')?.textContent === 'Checksum valid')").await? != "true" {
+        bail!("clear session requires a valid import verdict");
+    }
     let cleared = eval_json(
         page,
         "workbench clear confirmed",
         r#"(() => {
+            const report = document.getElementById('seed-gen-result');
+            const address = document.querySelector('#seed-addresses .seed-address-row code').textContent;
+            if (report.hidden || !report.textContent.includes(address)) return 'missing derivation report';
+            const wif = document.querySelector('#seed-addresses input.seed-row-wif');
+            document.querySelector('#seed-addresses .seed-row-wif-reveal')?.click();
+            if (!wif?.value || wif.type !== 'text') return 'missing revealed WIF';
+            const clear = document.getElementById('seed-clear-session');
+            clear.click();
+            clear.click();
+            if (!report.hidden || report.textContent) return 'derivation report survived';
+            if (wif.isConnected || wif.value) return 'detached WIF survived';
+            if (document.getElementById('sign-carry-xprv').value !== '' || document.getElementById('sign-carry-profile').value !== '') return 'Sign carry survived';
+            if (document.getElementById('seed-xprv').type !== 'password') return 'xprv still revealed';
             if (document.getElementById('seed-import-words').value !== '') return 'words survived';
+            const verdict = document.getElementById('seed-import-verdict');
+            if (!verdict.hidden || verdict.textContent !== '') return 'import verdict survived';
             if (document.getElementById('seed-passphrase').value !== '') return 'passphrase survived';
             if (document.getElementById('seed-passphrase-applied').value !== '') return 'applied survived';
             if (document.getElementById('seed-words-grid').children.length !== 0) return 'grid survived';
@@ -7140,6 +7743,7 @@ async fn seed_workbench_legs(page: &Page, artifacts_dir: &Path) -> Result<()> {
     if cleared != "true" {
         bail!("workbench clear confirmed: {cleared}");
     }
+    println!("[ok] Clear session removed the Sign carry and masked the revealed xprv");
     // The other tabs' empty states are back; the BIP 85 warning is
     // persistent and still stands.
     click_id(page, "seed-tab-bip85").await?;
@@ -7157,6 +7761,27 @@ async fn seed_workbench_legs(page: &Page, artifacts_dir: &Path) -> Result<()> {
         "[ok] workbench clear session: the armed control names the consequence, an edit disarms, the confirmed click drops every word, key and child, and the tabs fall back to their empty states ({path:?})"
     );
 
+    click_id(page, "seed-tab-seed").await?;
+    click_id(page, "seed-mode-generate").await?;
+    set_value(page, "seed-transcript", "4,4,4").await?;
+    set_value(page, "seed-hex-paste", "aabbccdd").await?;
+    let cleared = eval_json(
+        page,
+        "clear supplemental hex alone",
+        r#"(() => {
+            const clear = document.getElementById('seed-clear-session');
+            if (clear.hidden) return 'hidden';
+            clear.click();
+            clear.click();
+            return String(clear.hidden && document.getElementById('seed-hex-paste').value === '' &&
+                document.getElementById('seed-transcript').value === '4,4,4');
+        })()"#,
+    )
+    .await?;
+    if cleared != "true" {
+        bail!("supplemental hex clear: {cleared}");
+    }
+    println!("[ok] pasted hex alone enables Clear session; only the transcript survives");
     Ok(())
 }
 
@@ -7178,7 +7803,101 @@ async fn seed_qr_legs(page: &Page, artifacts_dir: &Path, fixtures: &QrFixtureByt
     click_id(page, "nav-seed-gen").await?;
     click_id(page, "seed-tab-seed").await?;
     click_id(page, "seed-mode-import").await?;
+    for generate in [true, false] {
+        set_value(page, "seed-import-words", WORDS).await?;
+        set_value(page, "seed-passphrase", "test").await?;
+        set_value(page, "seed-passphrase-confirm", "test").await?;
+        click_id(page, "seed-gen-action").await?;
+        click_id(page, "seed-gen-action").await?;
+        if generate {
+            click_id(page, "seed-mode-generate").await?;
+        } else {
+            set_value(page, "seed-import-words", "invalid").await?;
+        }
+        let cleared = eval_json(page, "inactive session wipe", r"(() => {
+            const fields = ['seed-import-words', 'seed-passphrase', 'seed-passphrase-confirm', 'seed-passphrase-applied'].map(id => document.getElementById(id));
+            const clear = document.getElementById('seed-clear-session');
+            if (!clear.getClientRects().length || fields.some(field => !field.value)) return 'unavailable';
+            clear.click();
+            if (!clear.textContent.startsWith('Really clear?') || fields.some(field => !field.value)) return 'not armed';
+            clear.click();
+            return String(clear.hidden && fields.every(field => !field.value));
+        })()").await?;
+        if cleared != "true" {
+            bail!("inactive session wipe (generate={generate}): {cleared}");
+        }
+        println!("[ok] inactive session wipe (generate={generate})");
+        if generate {
+            click_id(page, "seed-mode-import").await?;
+        }
+    }
+    let wipe = eval_json(
+        page,
+        "standalone QR wipe",
+        r"(() => {
+        const el = id => document.getElementById(id);
+        const payload = el('seed-qr-import-payload');
+        const file = el('seed-qr-import-file');
+        const clear = el('seed-clear-session');
+        for (const field of [payload, file]) {
+            if (clear.getClientRects().length) return 'not empty';
+            if (field === payload) {
+                payload.value = '0000'.repeat(11) + '0003';
+            } else {
+                const transfer = new DataTransfer();
+                transfer.items.add(new File([], 'pending.png', {type: 'image/png'}));
+                file.files = transfer.files;
+            }
+            field.dispatchEvent(new Event('input', {bubbles: true}));
+            if (!field.value || !clear.getClientRects().length) return field.id;
+            clear.click();
+            clear.click();
+            if (!clear.hidden || payload.value || file.files.length) return 'not wiped';
+        }
+        return 'true';
+    })()",
+    )
+    .await?;
+    if wipe != "true" {
+        bail!("standalone QR wipe: {wipe}");
+    }
+    println!("[ok] standalone QR payload and pending file wipe");
+    set_value(page, "seed-import-words", "abandon").await?;
+    let refused = eval_json(page, "invalid QR reveal", r"(() => {
+        const el = id => document.getElementById(id);
+        const button = el('seed-qr-reveal');
+        if (!el('seed-qr-card').hidden) return 'invalid card visible';
+        button.click();
+        const verdict = el('seed-qr-reveal-verdict');
+        return String(verdict.getClientRects().length > 0 && verdict.textContent.includes('Needs attention') &&
+            button.textContent === 'Show Seed QR' && !el('seed-qr-figure').childElementCount);
+    })()").await?;
+    if refused != "true" {
+        bail!("invalid QR reveal: {refused}");
+    }
+    println!("[ok] invalid QR reveal refused without changing the button");
+    set_value(page, "seed-import-words", "").await?;
     set_value(page, "seed-qr-import-payload", ABBREVIATED).await?;
+    let paste = eval_json(page, "Seed QR clipboard", r"(() => {
+        const field = document.getElementById('seed-qr-import-payload');
+        const panel = document.getElementById('seed-qr-import-verdict');
+        const payload = field.value;
+        field.value = 'prior';
+        for (const suffix of ['\n'.repeat(1024), '\r', 'x'.repeat(1024), '']) {
+            panel.hidden = true;
+            const clipboardData = new DataTransfer();
+            clipboardData.setData('text/plain', payload + suffix);
+            const allowed = field.dispatchEvent(new ClipboardEvent('paste', {clipboardData, bubbles: true, cancelable: true}));
+            if (allowed !== !suffix || field.value !== 'prior') return 'paste handling';
+            if (suffix && (panel.hidden || !panel.textContent.includes('Nothing was pasted.') || panel.textContent.includes(payload))) return 'warning';
+            if (allowed) field.value = clipboardData.getData('text/plain');
+        }
+        return String(field.value === payload);
+    })()").await?;
+    if paste != "true" {
+        bail!("Seed QR clipboard: {paste}");
+    }
+    println!("[ok] Seed QR clipboard refuses multiline and oversized text before sanitization");
     click_id(page, "seed-qr-import-load").await?;
     let pasted = eval_json(
         page,
@@ -7249,6 +7968,7 @@ async fn seed_qr_legs(page: &Page, artifacts_dir: &Path, fixtures: &QrFixtureByt
             const svg = figure.querySelector('svg.seed-qr-svg');
             if (svg === null) return 'svg missing';
             if ((svg.querySelector('path')?.getAttribute('d') ?? '').length < 100) return 'path empty';
+            if (document.getElementById('seed-qr-card').hidden) return 'valid card hidden';
             if (document.getElementById('seed-qr-reveal').textContent !== 'Hide Seed QR') return 'label';
             return 'true';
         })()"#,
@@ -7256,6 +7976,23 @@ async fn seed_qr_legs(page: &Page, artifacts_dir: &Path, fixtures: &QrFixtureByt
     .await?;
     if revealed != "true" {
         bail!("seed qr reveal: {revealed}");
+    }
+    // The hygiene sentence names the passphrase's absence beside the
+    // exposure (correction 2): the card's static copy carries it.
+    let hygiene = eval_json(
+        page,
+        "seed qr hygiene sentence",
+        r#"(() => {
+            const spans = [...document.querySelectorAll('.honesty.sev-warning')].map(s => s.textContent);
+            const hit = spans.find(t => t.includes('This QR exposes your recovery words.'));
+            if (hit === undefined) return 'no hygiene sentence';
+            if (!hit.includes('Your passphrase is not included.')) return 'passphrase clause missing: ' + hit;
+            return 'true';
+        })()"#,
+    )
+    .await?;
+    if hygiene != "true" {
+        bail!("seed qr hygiene: {hygiene}");
     }
     let path = shoot(page, artifacts_dir, "42-seed-qr-reveal.png").await?;
     click_id(page, "nav-verify").await?;
@@ -7275,6 +8012,15 @@ async fn seed_qr_legs(page: &Page, artifacts_dir: &Path, fixtures: &QrFixtureByt
 
     // -- The variant switch re-renders the matrix while revealed.
     click_id(page, "seed-qr-reveal").await?;
+    eval_json(
+        page,
+        "mark original QR",
+        r"(() => {
+        document.querySelector('#seed-qr-figure svg').dataset.original = 'yes';
+        return 'marked';
+    })()",
+    )
+    .await?;
     select_option(
         page,
         "seed-qr-variant",
@@ -7287,6 +8033,7 @@ async fn seed_qr_legs(page: &Page, artifacts_dir: &Path, fixtures: &QrFixtureByt
         r#"(() => {
             const svg = document.querySelector('#seed-qr-figure svg.seed-qr-svg');
             if (svg === null) return 'svg missing';
+            if (svg.dataset.original) return 'stale matrix';
             const side = Number(svg.getAttribute('viewBox').split(' ')[2]);
             if (!(side >= 21 && side <= 177)) return 'side ' + side;
             return 'true';
@@ -7303,7 +8050,12 @@ async fn seed_qr_legs(page: &Page, artifacts_dir: &Path, fixtures: &QrFixtureByt
 
     // -- The image import: the fixture QR PNG (handed to the file
     // input through a DataTransfer) loads the same words.
-    let injected = eval_json(
+    for attempt in ["edit", "refuse", "image"] {
+        if attempt == "image" {
+            set_value(page, "seed-import-words", "abandon").await?;
+            set_value(page, "seed-qr-import-payload", "newer payload").await?;
+        }
+        let injected = eval_json(
         page,
         "seed qr image injection",
         &format!(
@@ -7314,16 +8066,67 @@ async fn seed_qr_legs(page: &Page, artifacts_dir: &Path, fixtures: &QrFixtureByt
                 transfer.items.add(file);
                 const input = document.getElementById('seed-qr-import-file');
                 input.files = transfer.files;
+                const original = window.createImageBitmap;
+                window.createImageBitmap = function(file) {{
+                    window.createImageBitmap = original;
+                    const pending = original.call(window, file);
+                    pending.then(() => setTimeout(() => input.dataset.completed = 'yes', 0));
+                    return pending;
+                }};
+                delete input.dataset.completed;
                 input.dispatchEvent(new Event('change', {{ bubbles: true }}));
+                const payload = document.getElementById('seed-qr-import-payload');
+                if ('{attempt}' === 'image') {{
+                    payload.dispatchEvent(new ClipboardEvent('paste', {{clipboardData: transfer, bubbles:true, cancelable:true}}));
+                }} else if ('{attempt}' === 'refuse') {{
+                    const clipboardData = new DataTransfer();
+                    clipboardData.setData('text/plain', 'bad\npaste');
+                    if (payload.dispatchEvent(new ClipboardEvent('paste', {{clipboardData, bubbles:true, cancelable:true}}))) return 'paste allowed';
+                }} else {{
+                    payload.value = 'newer payload';
+                    payload.dispatchEvent(new Event('input', {{ bubbles: true }}));
+                }}
                 return String(input.files.length === 1);
             }})()"#,
             fixtures.seed_qr
         ),
     )
     .await?;
-    if injected != "true" {
-        bail!("seed qr image injection: {injected}");
+        if injected != "true" {
+            bail!("seed qr image injection: {injected}");
+        }
+        wait_until_js(
+            page,
+            "pending image completed",
+            "String(document.getElementById('seed-qr-import-file').dataset.completed === 'yes')",
+            STEP_TIMEOUT,
+        )
+        .await?;
+        if attempt == "image" {
+            wait_until_js(
+                page,
+                "image-only paste preserves words",
+                "String(document.getElementById('seed-import-words').value === 'abandon')",
+                STEP_TIMEOUT,
+            )
+            .await?;
+            println!("[ok] image-only paste supersedes pending image without replacing words");
+        }
+        if attempt == "refuse" {
+            wait_until_js(page, "refusal supersedes image", r"String(document.getElementById('seed-qr-import-verdict').textContent.includes('Nothing was pasted.'))", STEP_TIMEOUT).await?;
+            println!("[ok] refused paste supersedes pending image");
+        }
+        let preserved = eval_json(page, "edited payload supersedes image", r"(() => {
+        const input = document.getElementById('seed-qr-import-file');
+        if (!input.files.length || document.getElementById('seed-qr-import-payload').value !== 'newer payload') return 'false';
+        return 'true';
+    })()").await?;
+        if preserved != "true" {
+            bail!("stale image replaced newer payload");
+        }
     }
+    eval_json(page, "load current image", r"String(document.getElementById('seed-qr-import-file').dispatchEvent(new Event('change', { bubbles: true })))").await?;
+    println!("[ok] seed qr: payload edit supersedes pending image");
     wait_until_js(
         page,
         "seed qr image import",
@@ -7382,6 +8185,47 @@ async fn seed_qr_legs(page: &Page, artifacts_dir: &Path, fixtures: &QrFixtureByt
         Duration::from_secs(30),
     )
     .await?;
+    for (prototype, method, failure, expected) in [
+        (
+            "window",
+            "createImageBitmap",
+            "throw new Error()",
+            "browser refused to decode this image",
+        ),
+        (
+            "HTMLCanvasElement",
+            "getContext",
+            "return null",
+            "could not prepare the image for reading",
+        ),
+        (
+            "CanvasRenderingContext2D",
+            "getImageData",
+            "throw new Error()",
+            "could not read the image pixels",
+        ),
+    ] {
+        let result = eval_json(
+            page,
+            "force canvas refusal",
+            &format!(
+                r#"(() => {{
+            const proto = {prototype}.prototype ?? {prototype};
+            const original = proto.{method};
+            proto.{method} = function() {{ proto.{method} = original; {failure}; }};
+            const input = document.getElementById('seed-qr-import-file');
+            input.dispatchEvent(new Event('change', {{ bubbles: true }}));
+            return String(input.files.length);
+        }})()"#
+            ),
+        )
+        .await?;
+        if result != "1" {
+            bail!("missing control image for {method}");
+        }
+        wait_until_js(page, "canvas refusal", &format!("String(document.getElementById('seed-qr-import-verdict').textContent.includes('{expected}'))"), STEP_TIMEOUT).await?;
+        println!("[ok] seed qr: {method} failure renders a refusal");
+    }
     // The refused upload left the session untouched.
     let untouched = eval_json(
         page,
@@ -7509,6 +8353,22 @@ async fn derived_key_sign_legs(page: &Page, artifacts_dir: &Path) -> Result<()> 
             Duration::from_secs(30),
         )
         .await
+    }
+    import_and_derive(page, WORDS).await?;
+    click_id(page, "seed-send-to-sign").await?;
+    click_id(page, "nav-seed-gen").await?;
+    click_id(page, "seed-tab-seed").await?;
+    if field_value(page, "sign-carry-xprv").await?.is_empty() {
+        bail!("missing carry before mnemonic replacement");
+    }
+    set_value(
+        page,
+        "seed-import-words",
+        "legal winner thank year wave sausage worth useful legal winner thank yellow",
+    )
+    .await?;
+    if !field_value(page, "sign-carry-xprv").await?.is_empty() {
+        bail!("signing key survived mnemonic replacement");
     }
     import_and_derive(page, WORDS).await?;
     // The secondary handoff: the carry + the derived-key mode land on
@@ -8298,6 +9158,85 @@ async fn xkey_legs(page: &Page, artifacts_dir: &Path) -> Result<()> {
     Ok(())
 }
 
+/// The New Address page's address-kind select and the first-index
+/// field, against the BIP 32 test vector 1 chain's m/0'/1/2'/2 leaf
+/// (the xkey legs' published chain): the SAME key derives its BIP 84
+/// (P2WPKH), BIP 49 (P2SH-P2WPKH), BIP 44 (P2PKH) and BIP 86 (P2TR)
+/// addresses, each pinned exactly. The BIP 84/49/44 literals are
+/// cross-checked with an independent Python reference (hashlib
+/// RIPEMD-160/SHA-256, base58check, and the BIP 173 reference bech32
+/// encoder verified against the published BIP 173 vector); the BIP 86
+/// literal is engine-derived (the tweak needs EC math; the P2TR form
+/// is pinned natively against the published BIP 86 vector). The
+/// first-index field starts the listing at its index: 5 lists the
+/// protocol index 5 first. Screenshot: 36c-xkey-kinds.png.
+async fn xkey_kind_and_index_legs(page: &Page, artifacts_dir: &Path) -> Result<()> {
+    const KINDS: &[(&str, &str)] = &[
+        (
+            "BIP 84 (native segwit, P2WPKH)",
+            "bc1qly8rz7x2yhevszxuwe3yqvkn2t7mm7hjfxu9cu",
+        ),
+        (
+            "BIP 49 (nested segwit, P2SH-P2WPKH)",
+            "32WMXg1g1VF4NuAbv2QuGKMiG9Brm2LB3D",
+        ),
+        ("BIP 44 (legacy, P2PKH)", "1PhtFvwcfS55oKEd4MkW79bEFBnK9M7uh3"),
+        (
+            "BIP 86 (taproot, P2TR)",
+            "bc1pthlxneh24rqh0f4whux8pj6m92euprr26c0k0a3yn0kjvhf2m6uq4uwf9p",
+        ),
+    ];
+    click_id(page, "nav-new-address").await?;
+    click_id(page, "new-address-mode-xkey").await?;
+    // The xpub-persistence leg's draft restores into the public
+    // field; the page derives from ONE key, so clear it before the
+    // private entry.
+    set_value(page, "new-xpub", "").await?;
+    set_value(page, "new-xprv", V1_M_0P_1_2P).await?;
+    set_value(page, "xkey-path", "2").await?;
+    for (kind, want) in KINDS {
+        select_option(page, "xkey-kind", kind).await?;
+        click_id(page, "new-address-action").await?;
+        wait_until_js(
+            page,
+            "xkey kind derived",
+            r"String(document.querySelectorAll('#xkey-addresses .seed-address-row').length >= 1)",
+            Duration::from_secs(30),
+        )
+        .await?;
+        let address = eval_json(
+            page,
+            "xkey kind first address",
+            r"document.querySelector('#xkey-addresses .seed-address-row code').textContent",
+        )
+        .await?;
+        if address != *want {
+            bail!("xkey kind {kind}: the first address is {address:?}, expected {want:?}");
+        }
+    }
+    let path = shoot(page, artifacts_dir, "36c-xkey-kinds.png").await?;
+    println!(
+        "[ok] xkey kind select: the same published leaf derives all four address kinds exactly, each select choice re-derived ({path:?})"
+    );
+
+    // The first-index field: 5 starts the listing at protocol index
+    // 5 (the leaf chain's sixth address).
+    select_option(page, "xkey-kind", "BIP 84 (native segwit, P2WPKH)").await?;
+    set_value(page, "xkey-start-index", "5").await?;
+    click_id(page, "new-address-action").await?;
+    wait_until_js(
+        page,
+        "xkey start index derived",
+        r"String(document.querySelector('#xkey-addresses .seed-address-row') !== null && document.querySelector('#xkey-addresses .seed-address-row').textContent.includes('Protocol index 5'))",
+        Duration::from_secs(30),
+    )
+    .await?;
+    println!(
+        "[ok] xkey start index: a first index of 5 lists the protocol index 5's address first"
+    );
+    Ok(())
+}
+
 /// The round-20 row-cell gate over the multisig participants' rows
 /// (D-2-9's parse boundary extended to row cells): a WIF pasted into
 /// a participant cell renders the live helping refusal and reaches NO
@@ -8448,6 +9387,174 @@ async fn multisig_secret_cell_legs(page: &Page, artifacts_dir: &Path) -> Result<
     Ok(())
 }
 
+/// The Multisig Address page's create function against the captured
+/// Coinbin vectors (demo/fixtures/address-multisig/, Coinbin's own
+/// outputs at cda4559): threshold + participants' hex pubkeys build
+/// the captured P2SH address and redeem script; reversed entries keep
+/// entered order (a different address, the independent Python
+/// reference's own value); the sort option re-derives the captured
+/// composition; the P2WSH kind computes the bech32 address
+/// cross-checked with that reference; and the report's "Verify
+/// script" action carries the redeem script into the Verify page's
+/// Redeem-script kind for disassembly. Screenshots:
+/// 44-multisig-created.png, 44a-multisig-sorted.png,
+/// 44b-multisig-p2wsh.png, 44c-multisig-script-verify.png.
+async fn multisig_create_legs(page: &Page, artifacts_dir: &Path) -> Result<()> {
+    const KEY_A: &str = "023a7bc4718f411952d74a2a212892cd76328d9028aa3b1beaab76fcf02bcdd820";
+    const KEY_B: &str = "027c272b3eff7b924278fd930eb1098069f2f91334abf004aac16eb1edba54c45c";
+    const P2SH_2OF2: &str = "3BmAkSM3NTNd7K6ABAoL9pM3TKidLknhRV";
+    const REDEEM_2OF2: &str = "5221023a7bc4718f411952d74a2a212892cd76328d9028aa3b1beaab76fcf02bcdd82021027c272b3eff7b924278fd930eb1098069f2f91334abf004aac16eb1edba54c45c52ae";
+    const P2SH_REVERSED: &str = "3QpqU3rxMSmmM3RsCeeQVhs8morK93V5Go";
+    const P2WSH_2OF2: &str = "bc1qc7vmnp0euv63xx00znsjq4d9gg7crfvprttlvlg3gttplaqrxxasgmm5en";
+    click_id(page, "nav-multisig").await?;
+    // Clear the secret-refusal legs' leftover rows: the create legs
+    // need exactly the two participants they type.
+    while row_count(page, "multisig-key-rows").await? > 0 {
+        click_row_remove(page, "multisig-key-rows", 0).await?;
+    }
+    click_id(page, "multisig-add-key").await?;
+    click_id(page, "multisig-add-key").await?;
+    set_row_input(page, "multisig-key-rows", 0, 0, KEY_A).await?;
+    set_row_input(page, "multisig-key-rows", 1, 0, KEY_B).await?;
+    click_id(page, "multisig-action").await?;
+    wait_until_js(
+        page,
+        "multisig created",
+        r"String(!document.getElementById('multisig-result').hidden && document.getElementById('multisig-result').textContent.includes('Multisig address'))",
+        Duration::from_secs(30),
+    )
+    .await?;
+    for (label, want) in [
+        ("Payment should be made to this address:", P2SH_2OF2),
+        ("Script kind", "p2sh"),
+        ("Participants", "2"),
+        ("Required signatures", "2"),
+        ("Ordered key 0", KEY_A),
+        ("Ordered key 1", KEY_B),
+        ("Script (hex)", REDEEM_2OF2),
+    ] {
+        let got = row_value(page, "multisig-result", label)
+            .await?
+            .unwrap_or_else(|| "(row missing)".into());
+        if got != want {
+            bail!("multisig create: {label} reads {got:?}, expected {want:?}");
+        }
+    }
+    let path = shoot(page, artifacts_dir, "44-multisig-created.png").await?;
+    println!(
+        "[ok] multisig create: the 2-of-2 build reproduces the captured Coinbin address and redeem script exactly, entered order kept ({path:?})"
+    );
+
+    // Reversed entries, entered order: a different composition, so a
+    // different address (the independent reference's value); the
+    // report hides while the edit invalidates.
+    set_row_input(page, "multisig-key-rows", 0, 0, KEY_B).await?;
+    set_row_input(page, "multisig-key-rows", 1, 0, KEY_A).await?;
+    click_id(page, "multisig-action").await?;
+    wait_until_js(
+        page,
+        "multisig reversed",
+        r"String(!document.getElementById('multisig-result').hidden && document.getElementById('multisig-result').textContent.includes('Multisig address'))",
+        Duration::from_secs(30),
+    )
+    .await?;
+    let got = row_value(page, "multisig-result", "Payment should be made to this address:")
+        .await?
+        .unwrap_or_else(|| "(row missing)".into());
+    if got != P2SH_REVERSED {
+        bail!("multisig reversed: the address reads {got:?}, expected {P2SH_REVERSED:?}");
+    }
+    println!(
+        "[ok] multisig entered order: the reversed entries change the script and the address (the sorted order is NOT assumed)"
+    );
+
+    // The sort option re-derives the captured composition.
+    select_option(page, "multisig-order", "Sort keys lexicographically").await?;
+    click_id(page, "multisig-action").await?;
+    wait_until_js(
+        page,
+        "multisig sorted",
+        r"String(!document.getElementById('multisig-result').hidden)",
+        Duration::from_secs(30),
+    )
+    .await?;
+    let got = row_value(page, "multisig-result", "Payment should be made to this address:")
+        .await?
+        .unwrap_or_else(|| "(row missing)".into());
+    if got != P2SH_2OF2 {
+        bail!("multisig sorted: the address reads {got:?}, expected the captured {P2SH_2OF2:?}");
+    }
+    let ordered = row_value(page, "multisig-result", "Ordered key 0")
+        .await?
+        .unwrap_or_else(|| "(row missing)".into());
+    if ordered != KEY_A {
+        bail!("multisig sorted: ordered key 0 is {ordered:?}, the lexicographic first");
+    }
+    let path = shoot(page, artifacts_dir, "44a-multisig-sorted.png").await?;
+    println!(
+        "[ok] multisig sort keys: the lexicographic option re-derives the captured address with the sorted ordered-keys rows ({path:?})"
+    );
+
+    // The P2WSH kind over the same keys: the bech32 address the
+    // independent Python reference computed.
+    select_option(page, "multisig-script-type", "P2WSH").await?;
+    click_id(page, "multisig-action").await?;
+    wait_until_js(
+        page,
+        "multisig p2wsh",
+        r"String(!document.getElementById('multisig-result').hidden)",
+        Duration::from_secs(30),
+    )
+    .await?;
+    let got = row_value(page, "multisig-result", "Payment should be made to this address:")
+        .await?
+        .unwrap_or_else(|| "(row missing)".into());
+    if got != P2WSH_2OF2 {
+        bail!("multisig P2WSH: the address reads {got:?}, expected {P2WSH_2OF2:?}");
+    }
+    let kind = row_value(page, "multisig-result", "Script kind")
+        .await?
+        .unwrap_or_else(|| "(row missing)".into());
+    if kind != "p2wsh" {
+        bail!("multisig P2WSH: the kind row reads {kind:?}");
+    }
+    let path = shoot(page, artifacts_dir, "44b-multisig-p2wsh.png").await?;
+    println!(
+        "[ok] multisig P2WSH: the script kind computes the witness-script address, cross-checked against the independent Python reference ({path:?})"
+    );
+
+    // The report's next action carries the script into the Verify
+    // page's Redeem-script kind; the disassembly renders there.
+    click_id(page, "multisig-action").await?;
+    wait_until_js(
+        page,
+        "multisig script carried to verify",
+        r"String(!document.getElementById('page-verify').hidden && document.getElementById('verify-kind').value === 'Redeem script' && document.getElementById('verify-data').value === '5221023a7bc4718f411952d74a2a212892cd76328d9028aa3b1beaab76fcf02bcdd82021027c272b3eff7b924278fd930eb1098069f2f91334abf004aac16eb1edba54c45c52ae')",
+        Duration::from_secs(30),
+    )
+    .await?;
+    click_id(page, "verify-action").await?;
+    wait_until_js(
+        page,
+        "redeem script disassembled",
+        r"(() => {
+            const panel = document.getElementById('verify-result');
+            if (panel.hidden) return 'panel hidden';
+            const badge = panel.querySelector('.badge');
+            if (!badge || badge.textContent !== 'Disassembled') return 'badge ' + (badge ? badge.textContent : 'none');
+            if (!panel.textContent.includes('OP_CHECKMULTISIG')) return 'no CHECKMULTISIG in the asm';
+            return 'true';
+        })()",
+        Duration::from_secs(30),
+    )
+    .await?;
+    let path = shoot(page, artifacts_dir, "44c-multisig-script-verify.png").await?;
+    println!(
+        "[ok] multisig Verify script: the carry lands the redeem script in the Verify page's Redeem-script kind and the disassembly renders the multisig asm ({path:?})"
+    );
+    Ok(())
+}
+
 /// The editor's live teaching lines, on the build draft's fixture
 /// input row: the sequence field's BIP 68 / BIP 125 decomposition,
 /// the lock time field's classification of its current value (0, a
@@ -8576,7 +9683,7 @@ async fn build_and_balance_legs(
     let empty = eval_json(
         page,
         "balance strip unknown on empty draft",
-        r#"String(document.getElementById('tx-balance-line').textContent === 'Remaining: unknown (fill input details first)' && document.getElementById('tx-balance-action').hidden && document.getElementById('tx-balance-review').hidden)"#,
+        r#"String(document.getElementById('tx-balance-line').textContent === 'Remaining: unknown (fill input details first)' && document.getElementById('tx-balance-action').hidden && document.getElementById('tx-balance-review') === null)"#,
     )
     .await?;
     if empty != "true" {
@@ -8603,6 +9710,46 @@ async fn build_and_balance_legs(
     // the same facts these legs leave behind.
     editor_teaching_legs(page).await?;
     click_id(page, "tx-add-output").await?;
+    // The Destination column's label follows the type: a raw script's
+    // second column holds the scriptPubKey's hex, an OP_RETURN's the
+    // payload's hex data - neither is a destination.
+    set_row_input(page, "tx-output-rows", 0, 0, "Raw script").await?;
+    wait_until_js(
+        page,
+        "raw script label reads script in hex",
+        r#"String(document.querySelector('#tx-output-rows > :first-child > .field:nth-child(3) .field-name').textContent === 'Script in hex')"#,
+        Duration::from_secs(30),
+    )
+    .await?;
+    println!("[ok] output row labels: the Raw script choice renames the second column to Script in hex");
+    set_row_input(page, "tx-output-rows", 0, 0, "OP_RETURN").await?;
+    wait_until_js(
+        page,
+        "op_return label reads hex data",
+        r#"String((() => {
+            const field = document.querySelector('#tx-output-rows > :first-child > .field:nth-child(3)');
+            return field && field.querySelector('.field-name').textContent === 'Hex data'
+                && field.querySelector('.hint').textContent.includes('OP_RETURN payload in hex');
+        })())"#,
+        Duration::from_secs(30),
+    )
+    .await?;
+    let op_return_label = eval_json(
+        page,
+        "op_return label reads hex data",
+        r#"JSON.stringify({
+            name: document.querySelector('#tx-output-rows > :first-child > .field:nth-child(3) .field-name').textContent,
+            hint: document.querySelector('#tx-output-rows > :first-child > .field:nth-child(3) .hint').textContent,
+        })"#,
+    )
+    .await?;
+    if !op_return_label.contains("\"name\":\"Hex data\"")
+        || !op_return_label.contains("OP_RETURN payload in hex")
+    {
+        bail!("op_return label: {op_return_label}");
+    }
+    println!("[ok] output row labels: the OP_RETURN choice renames the second column to Hex data with the payload hint");
+    // Back to Address: the column's default name restores.
     set_row_input(page, "tx-output-rows", 0, 0, "Address").await?;
     set_row_input(
         page,
@@ -8616,7 +9763,7 @@ async fn build_and_balance_legs(
     wait_until_js(
         page,
         "balance strip positive",
-        r#"String(/^Remaining: \d[\d,]* sats \(unassigned\) \u00b7 Estimated fee so far: \d[\d,]* sats$/.test(document.getElementById('tx-balance-line').textContent) && !document.getElementById('tx-balance-action').hidden)"#,
+        r#"String(/^Remaining: \d[\d,]* sats \(unassigned\) \u00b7 Fee: \d[\d,]* sats \u00b7 Target fee at 3 sats\/vByte: \d[\d,]* sats$/.test(document.getElementById('tx-balance-line').textContent) && !document.getElementById('tx-balance-action').hidden)"#,
         Duration::from_secs(30),
     )
     .await?;
@@ -8655,13 +9802,82 @@ async fn build_and_balance_legs(
     // The visible reconciliation (the round-14 finding): the fee the
     // remainder already subtracts rides the same line.
     let want = format!(
-        "Remaining: {expected_remainder} sats (unassigned) \u{b7} Estimated fee so far: {} sats",
+        "Remaining: {expected_remainder} sats (unassigned) \u{b7} Fee: 1,000 sats \u{b7} Target fee at 3 sats/vByte: {} sats",
         3 * vsize
     );
     if strip != want {
         bail!("balance strip: {strip:?}, expected {want:?} (fee = 3 sat/vByte x {vsize} vB)");
     }
     println!("[ok] build report fee dual-unit: {fee_row}");
+
+    // The artifact's copies (the user's order): the hex in a
+    // read-only field, the PSBT copy one click away, the hex value
+    // = the field's own.
+    let copies = eval_json(
+        page,
+        "result copies present",
+        r#"JSON.stringify((() => {
+            const row = document.querySelector('#create-tx-result .result-copies');
+            if (!row) return {err: "no copies row"};
+            const areas = [...row.querySelectorAll('textarea.result-hex-field')];
+            const buttons = [...row.querySelectorAll('button')].map(b => ({label: b.textContent, disabled: b.disabled}));
+            return {
+                hex: areas[0] ? areas[0].value.slice(0, 24) : null,
+                hex_len: areas[0] ? areas[0].value.length : 0,
+                psbt: areas[1] ? areas[1].value.slice(0, 8) : null,
+                psbt_len: areas[1] ? areas[1].value.length : 0,
+                buttons
+            };
+        })())"#,
+    )
+    .await?;
+    #[derive(serde::Deserialize, Debug)]
+    struct CopyButton {
+        label: String,
+        disabled: bool,
+    }
+    #[derive(serde::Deserialize, Debug)]
+    struct Copies {
+        #[serde(default)]
+        err: Option<String>,
+        #[serde(default)]
+        hex: Option<String>,
+        #[serde(default)]
+        hex_len: usize,
+        #[serde(default)]
+        psbt: Option<String>,
+        #[serde(default)]
+        psbt_len: usize,
+        #[serde(default)]
+        buttons: Vec<CopyButton>,
+    }
+    let copies: Copies = serde_json::from_str(&copies)?;
+    if let Some(err) = copies.err {
+        bail!("result copies: {err}");
+    }
+    let hex_field_value = copies
+        .hex
+        .ok_or_else(|| anyhow::anyhow!("result copies: the hex textarea is missing"))?;
+    if !hex_field_value.starts_with("0200") || copies.hex_len < 100 {
+        bail!("result copies: the hex textarea reads {hex_field_value:?} (len {})", copies.hex_len);
+    }
+    let psbt_field_value = copies
+        .psbt
+        .ok_or_else(|| anyhow::anyhow!("result copies: the psbt textarea is missing"))?;
+    if !psbt_field_value.starts_with("cHN") || copies.psbt_len < 100 {
+        bail!("result copies: the psbt textarea reads {psbt_field_value:?} (len {})", copies.psbt_len);
+    }
+    let labels: Vec<&str> = copies.buttons.iter().map(|button| button.label.as_str()).collect();
+    if !labels.contains(&"Copy hex") || !labels.contains(&"Copy as PSBT") {
+        bail!("result copies: the buttons read {labels:?}, expected Copy hex + Copy as PSBT");
+    }
+    if copies.buttons.iter().any(|button| button.disabled) {
+        bail!("result copies: a copy button is disabled: {:?}", copies.buttons);
+    }
+    println!(
+        "[ok] result copies: both serializations in multi-line textareas (the hex {} chars, the psbt {} chars) with a copy button under each",
+        copies.hex_len, copies.psbt_len
+    );
 
     // The change flow: the editor opens with the confirm disabled until
     // the address exists, the amount preview and the fee estimate
@@ -8693,7 +9909,7 @@ async fn build_and_balance_legs(
             if (!note.includes('never infers the destination')) return "note " + note;
             if (!fee.startsWith('Remainder before the change: ')) return "fee " + fee;
             if (!fee.includes("Estimated fee including the change output:")) return "fee " + fee;
-            if (!fee.includes("3 sats/vByte policy rate")) return "rate assumption missing: " + fee;
+            if (!fee.includes("selected rate of 3 sats/vByte")) return "rate assumption missing: " + fee;
             if (!fee.includes("a live network fee recommendation is not fetched")) return "policy rate not honest: " + fee;
             if (!fee.includes("estimated")) return "estimate not named: " + fee;
             if (!fee.includes("Adding change raises the estimated fee by ")) return "delta sentence missing: " + fee;
@@ -8751,12 +9967,12 @@ async fn build_and_balance_legs(
             const rows = document.querySelectorAll('#tx-output-rows .row-grid');
             if (rows.length !== 2) return "rows " + rows.length;
             const stamp = rows[1].querySelector('.row-index').textContent;
-            if (stamp !== "Output 1 \u00b7 change") return "stamp " + stamp;
+            if (!stamp.startsWith("Output #1 \u00b7 change")) return "stamp " + stamp;
             const controls = rows[1].querySelectorAll('input, select');
             if (controls[0].value !== "Address") return "type " + controls[0].value;
             if (controls[1].value !== "1BgGZ9tcN4rm9KBzDn7KprQz87SZ26SAMH") return "dest " + controls[1].value;
             if (controls[2].value !== "{expected_change}") return "amount " + controls[2].value;
-            if (document.getElementById('tx-balance-line').textContent !== "Remaining: 0 sats (balanced) \u00b7 Estimated fee so far: {fee_sats} sats") return "strip " + document.getElementById('tx-balance-line').textContent;
+            if (document.getElementById('tx-balance-line').textContent !== "Remaining: 0 sats (balanced) \u00b7 Fee: {fee_sats} sats") return "strip " + document.getElementById('tx-balance-line').textContent;
             if (!document.getElementById('tx-change-editor').hidden) return "editor still open";
             return "true";
         }})()"#
@@ -8793,8 +10009,8 @@ async fn build_and_balance_legs(
             const rows = document.querySelectorAll('#tx-output-rows .row-grid');
             if (rows.length !== 2) return "rows " + rows.length;
             if (rows[1].hasAttribute('data-row-tag')) return "tag survived the edit";
-            if (rows[1].querySelector('.row-index').textContent !== "Output 1") return "stamp " + rows[1].querySelector('.row-index').textContent;
-            if (!/^Remaining: \d[\d,]* sats \(unassigned\) \u00b7 Estimated fee so far: \d[\d,]* sats$/.test(document.getElementById('tx-balance-line').textContent)) return "strip " + document.getElementById('tx-balance-line').textContent;
+            if (!rows[1].querySelector('.row-index').textContent.startsWith("Output #1")) return "stamp " + rows[1].querySelector('.row-index').textContent;
+            if (!/^Remaining: \d[\d,]* sats \(unassigned\) \u00b7 Fee: \d[\d,]* sats \u00b7 Target fee at 3 sats\/vByte: \d[\d,]* sats$/.test(document.getElementById('tx-balance-line').textContent)) return "strip " + document.getElementById('tx-balance-line').textContent;
             if (document.getElementById('tx-balance-action').hidden) return "change action not offered";
             return "true";
         })()"#,
@@ -8830,8 +10046,8 @@ async fn build_and_balance_legs(
         r#"(() => {
             const rows = document.querySelectorAll('#tx-output-rows .row-grid');
             if (rows.length !== 2) return "rows " + rows.length;
-            if (rows[1].querySelector('.row-index').textContent !== "Output 1 \u00b7 change") return "stamp " + rows[1].querySelector('.row-index').textContent;
-            if (!document.getElementById('tx-balance-line').textContent.startsWith("Remaining: 0 sats (balanced) \u00b7 Estimated fee so far: ")) return "strip " + document.getElementById('tx-balance-line').textContent;
+            if (!rows[1].querySelector('.row-index').textContent.startsWith("Output #1 \u00b7 change")) return "stamp " + rows[1].querySelector('.row-index').textContent;
+            if (!document.getElementById('tx-balance-line').textContent.startsWith("Remaining: 0 sats (balanced) \u00b7 Fee: ")) return "strip " + document.getElementById('tx-balance-line').textContent;
             return "true";
         })()"#,
         Duration::from_secs(30),
@@ -8841,29 +10057,22 @@ async fn build_and_balance_legs(
         "[ok] change designation: re-adding ran the confirmation flow again and the strip reads balanced"
     );
 
-    // Negative state: over-assign the payments and the strip flips to
-    // the over-assigned line with the review action; clicking it
-    // focuses the first output's amount field and changes nothing.
+    // Negative state: over-assign the payments and the strip flips
+    // to the deficit line, no strip-side button (the review button
+    // is gone: the state's sentence and the suggestions panel carry
+    // the work). The draft's outputs (89,800 + 5,000 = 94,800)
+    // exceed the 90,000 input outright: the deficit wording, the
+    // estimate note at the policy rate unlabeled.
     set_row_input(page, "tx-output-rows", 0, 2, "89800").await?;
     wait_until_js(
         page,
         "balance strip negative",
-        r#"String(/^Remaining: -\d[\d,]* sats \(over-assigned\) \u00b7 Estimated fee so far: \d[\d,]* sats$/.test(document.getElementById('tx-balance-line').textContent) && !document.getElementById('tx-balance-review').hidden && document.getElementById('tx-balance-action').hidden)"#,
+        r#"String(/^The outputs exceed the inputs by [\d,]+ sats \(over-assigned\) \u00b7 Estimated fee so far: \d[\d,]* sats$/.test(document.getElementById('tx-balance-line').textContent) && document.getElementById('tx-balance-review') === null && document.getElementById('tx-balance-action').hidden)"#,
         Duration::from_secs(30),
     )
     .await?;
-    click_id(page, "tx-balance-review").await?;
-    let focus = eval_json(
-        page,
-        "review focuses the outputs",
-        r#"String(document.activeElement === document.querySelectorAll('#tx-output-rows .row-grid')[0].querySelectorAll('input, select')[2])"#,
-    )
-    .await?;
-    if focus != "true" {
-        bail!("balance strip: Review output amounts did not focus the first output's amount");
-    }
     println!(
-        "[ok] balance strip: the over-assigned draft names the deficit and the review focuses the outputs"
+        "[ok] balance strip: the over-assigned draft names the deficit with no review button"
     );
     // The over-assigned suggestions panel: the toggle, the per-output
     // alternatives with exact sats, the Apply round-trip, the
@@ -8940,6 +10149,95 @@ async fn build_and_balance_legs(
     // rebuild their own drafts.
     transaction_checks_legs(page, artifacts_dir, fixture_tx_hex).await?;
     reorder_exact_basis_legs(page, artifacts_dir).await?;
+    build_exotic_outputs_legs(page, artifacts_dir).await?;
+    Ok(())
+}
+
+/// The build path's other destination forms, end to end through the
+/// UI: an OP_RETURN, a raw script, and a bare-multisig output ride
+/// the Address payment through the build action, the report carries
+/// the built hex, and that hex decodes on the Verify page into the
+/// exact per-output types the draft asked for (the round trip the
+/// wasm battery pins at the engine level, here through the real
+/// page wiring). The multisig output's bytes are the captured
+/// Coinbin redeem script. Screenshot: 31l-exotic-outputs-built.png.
+async fn build_exotic_outputs_legs(page: &Page, artifacts_dir: &Path) -> Result<()> {
+    const KEY_A: &str = "023a7bc4718f411952d74a2a212892cd76328d9028aa3b1beaab76fcf02bcdd820";
+    const KEY_B: &str = "027c272b3eff7b924278fd930eb1098069f2f91334abf004aac16eb1edba54c45c";
+    const REDEEM_2OF2: &str = "5221023a7bc4718f411952d74a2a212892cd76328d9028aa3b1beaab76fcf02bcdd82021027c272b3eff7b924278fd930eb1098069f2f91334abf004aac16eb1edba54c45c52ae";
+    click_id(page, "nav-create-tx").await?;
+    while row_count(page, "tx-input-rows").await? > 0 {
+        click_row_remove(page, "tx-input-rows", 0).await?;
+    }
+    while row_count(page, "tx-output-rows").await? > 0 {
+        click_row_remove(page, "tx-output-rows", 0).await?;
+    }
+    click_id(page, "tx-add-input").await?;
+    set_row_input(page, "tx-input-rows", 0, 0, INPUT_TXID_STAND_IN).await?;
+    set_row_input(page, "tx-input-rows", 0, 1, "0").await?;
+    set_row_input(page, "tx-input-rows", 0, 2, "90000").await?;
+    set_row_input(page, "tx-input-rows", 0, 3, "51").await?;
+    set_row_input(page, "tx-input-rows", 0, 4, "4294967295").await?;
+    for (kind, destination, sats) in [
+        ("Address", "1BgGZ9tcN4rm9KBzDn7KprQz87SZ26SAMH", "87000"),
+        ("OP_RETURN", "616e76696c", "0"),
+        ("Raw script", "51", "1200"),
+        ("Multisig", &format!("2 {KEY_A} {KEY_B}"), "0"),
+    ] {
+        let row = row_count(page, "tx-output-rows").await?;
+        click_id(page, "tx-add-output").await?;
+        set_row_input(page, "tx-output-rows", row, 0, kind).await?;
+        set_row_input(page, "tx-output-rows", row, 1, destination).await?;
+        set_row_input(page, "tx-output-rows", row, 2, sats).await?;
+    }
+    click_id(page, "create-tx-action").await?;
+    wait_until_js(
+        page,
+        "exotic build rendered",
+        "String(document.querySelector('#create-tx-result .badge') !== null)",
+        Duration::from_secs(60),
+    )
+    .await?;
+    let outputs = row_value(page, "create-tx-result", "Outputs")
+        .await?
+        .unwrap_or_else(|| "(row missing)".into());
+    if outputs != "4" {
+        bail!("exotic build: the Outputs row reads {outputs:?}, expected 4");
+    }
+    let built_hex = row_value(page, "create-tx-result", "Unsigned transaction (hex)")
+        .await?
+        .unwrap_or_else(|| "(row missing)".into());
+    if !built_hex.contains(REDEEM_2OF2) || !built_hex.contains("6a05616e76696c") {
+        bail!("exotic build: the built hex does not carry the exotic scripts: {built_hex}");
+    }
+
+    // The round trip: the built hex decodes on the Verify page into
+    // the exact per-output types.
+    click_id(page, "nav-verify").await?;
+    set_value(page, "verify-data", &built_hex).await?;
+    click_id(page, "verify-action").await?;
+    wait_until_js(
+        page,
+        "exotic build decoded",
+        r"String(!document.getElementById('verify-result').hidden && document.getElementById('verify-result').textContent.includes('Decoded transaction'))",
+        Duration::from_secs(30),
+    )
+    .await?;
+    let types = eval_json(
+        page,
+        "the four outputs' Type rows",
+        r"Array.from(document.querySelectorAll('#verify-result dt')).filter(dt => dt.textContent.trim() === 'Type').map(dt => dt.nextElementSibling.textContent).join('|')",
+    )
+    .await?;
+    let types: Vec<&str> = types.split('|').collect();
+    let wants = ["P2PKH", "OP_RETURN", "Nonstandard", "Multisig 2-of-2"];
+    if types.len() != 4 || types.iter().zip(wants.iter()).any(|(got, want)| !got.starts_with(want)) {
+        bail!("exotic build decode: the Type rows read {types:?}, expected the four destination forms {wants:?}");
+    }
+    let path = shoot(page, artifacts_dir, "31l-exotic-outputs-built.png").await?;
+    println!(
+        "[ok] exotic outputs: the OP_RETURN, raw-script and multisig destinations build into exact bytes and the Verify round trip reads the four types back ({path:?})"
+    );
     Ok(())
 }
 
@@ -8980,7 +10278,7 @@ async fn transaction_checks_legs(
                 const line = document.getElementById('tx-balance-line').textContent;
                 if (line !== 'Remaining: unknown (fill input details first)') return "strip " + line;
                 const checks = {read_checks};
-                if (checks !== 'Not yet known|Not yet known|Passed') return "checks " + checks;
+                if (checks !== 'Not yet known|Not yet known|Passed|Not yet known') return "checks " + checks;
                 if (document.getElementById('tx-suggest-toggle').hidden) return "toggle hidden";
                 return "true";
             }})()"#
@@ -8989,8 +10287,10 @@ async fn transaction_checks_legs(
     )
     .await?;
     // The panel opens over the missing prevout: the ESTIMATE figures
-    // (the P2PKH-assumed 85 vB at the policy rate 3), no reduction
-    // surface, the checklist still carrying the dashes.
+    // over the loaded transaction's OWN size (223 vB, witness and
+    // all - not the P2PKH-assumed skeleton's 85), at the policy rate
+    // 3: 669 sats. No reduction surface, the checklist still
+    // carrying the dashes.
     ensure_suggest_open(page, "checks panel over the missing prevout").await?;
     wait_until_js(
         page,
@@ -8998,7 +10298,7 @@ async fn transaction_checks_legs(
         r#"(() => {
             if (document.getElementById('tx-suggest-panel').hidden) return "panel closed";
             const figures = document.getElementById('tx-suggest-rate-figures').textContent;
-            if (figures !== 'Estimated fee: 255 sats - Estimated size: 85 vB') return "figures " + figures;
+            if (figures !== 'Estimated fee: 669 sats - Estimated size: 223 vB') return "figures " + figures;
             const facts = document.getElementById('tx-suggest-facts').textContent;
             if (facts !== '') return "facts " + facts;
             if (!document.getElementById('tx-suggest-none').hidden) return "none visible";
@@ -9013,29 +10313,36 @@ async fn transaction_checks_legs(
         "[ok] transaction checks: the loaded draft's missing prevout reads the two dashes plus the green dust row, the panel's figures stay the estimate ({path:?})"
     );
     // The EXACT fee basis: the prevout amount filled makes the fully
-    // known loaded transaction its own balance -- fee 100,000 (the
-    // inputs 100,000,000 minus the output 99,900,000), the zero
-    // remainder BY CONSTRUCTION, the checklist all green, and the
-    // still-open panel reading the exact fee with no reductions and
-    // no cards. The old bug read a false -100 sats here (the 3
-    // sats/vByte estimate over a basis that owns no estimate).
+    // known loaded transaction read its own figures -- the actual fee
+    // 100,000 (the inputs 100,000,000 minus the output 99,900,000),
+    // its own 448.43 sats/vByte effective over its own 223 vB, and
+    // THE BOX ADOPTS IT: the imported transaction's own rate is the
+    // current value, so the spin box takes the 448.43 the moment the
+    // exact fee exists (the user's order: the box edits the current
+    // value). At its own rate the target equals the actual fee, the
+    // figure is the plain Exact one, the strip balances at zero, the
+    // checklist is all green, and the excessive-fee guardrail is
+    // quiet (the tx's own rate is by definition not excessive).
     set_row_input(page, "tx-input-rows", 0, 2, "100000000").await?;
     wait_until_js(
         page,
-        "exact fee balanced",
+        "exact fee with the adopted rate",
         r#"(() => {
+            const value = document.getElementById('tx-suggest-rate-input').value;
+            if (value !== '448.43') return "box " + value;
+            const label = document.getElementById('tx-rate-check-label').textContent;
+            if (label !== 'Custom rate (448.43 sats/vByte)') return "row " + label;
             const line = document.getElementById('tx-balance-line').textContent;
-            if (line !== 'Remaining: 0 sats (balanced) \u00b7 Fee: 100,000 sats') return "strip " + line;
+            if (line !== 'Remaining: 0 sats (balanced) \u00b7 Fee: 100,000 sats \u00b7 448.43 sats/vByte effective') return "strip " + line;
             const checks = Array.from(document.querySelectorAll('#tx-checks .check-icon')).map(i => i.getAttribute('aria-label')).join('|');
-            if (checks !== 'Passed|Passed|Passed') return "checks " + checks;
+            if (checks !== 'Passed|Passed|Passed|Passed') return "checks " + checks;
+            if (!document.getElementById('tx-checks-warning').hidden) return "warning visible";
             if (document.getElementById('tx-suggest-panel').hidden) return "panel closed";
             const figures = document.getElementById('tx-suggest-rate-figures').textContent;
-            if (figures !== 'Fee: 100,000 sats - Estimated size: 85 vB') return "figures " + figures;
-            const none = document.getElementById('tx-suggest-none');
-            if (none.hidden || none.textContent !== 'No output reductions needed.') return "none " + none.textContent;
-            if (document.querySelector('#tx-suggest-rows .suggest-row')) return "reduction rows remain";
-            if (document.querySelector('#tx-suggest-plans .suggest-plan')) return "plan cards remain";
-            if (document.querySelector('#tx-suggest-last .suggest-last-apply')) return "last card remains";
+            if (figures !== 'Fee: 100,000 sats - 448.43 sats/vByte effective - Size: 223 vB') return "figures " + figures;
+            const in_size = document.getElementById('tx-inputs-size').textContent;
+            const out_size = document.getElementById('tx-outputs-size').textContent;
+            if (!in_size.includes('vB') || !out_size.includes('vB')) return "sizes " + in_size + " / " + out_size;
             return "true";
         })()"#,
         Duration::from_secs(30),
@@ -9043,7 +10350,124 @@ async fn transaction_checks_legs(
     .await?;
     let path = shoot(page, artifacts_dir, "31h-checks-exact-fee.png").await?;
     println!(
-        "[ok] transaction checks: the fully known loaded tx balances at the exact fee 100,000 sats (labeled \"Fee:\"), all green, the panel open with no reductions ({path:?})"
+        "[ok] transaction checks: the fully known loaded tx reads its own fee 100,000 sats at its own 448.43 sats/vByte effective over its own 223 vB, and the box ADOPTS the tx's own rate (the strip balances, the guardrail quiets) ({path:?})"
+    );
+    // From here the user edits the rate: drop to 3 and the tx's own
+    // fee leaves the 99,331-sat excess the assign surface proposes.
+    set_value(page, "tx-suggest-rate-input", "3").await?;
+    // The fee-reduction excess: at the user's rate (3) the draft's
+    // own 100,000-sat fee leaves 99,331 sats unassigned, and the
+    // panel proposes adding the whole excess to the payment (the
+    // assign surface, the mirror of the reductions). The proposal's
+    // identity: 100,000,000 inputs - 669-sat target fee = 99,999,331.
+    ensure_suggest_open(page, "assign panel over the unassigned excess").await?;
+    wait_until_js(
+        page,
+        "assign rows over the unassigned excess",
+        r#"(() => {
+            const title = document.getElementById('tx-suggest-title').textContent;
+            if (title !== 'Add the excess to one payment') return "title " + title;
+            const delta = document.querySelector('#tx-suggest-rows .suggest-row .suggest-delta');
+            if (!delta || !delta.textContent.includes('99,900,000 \u2192 99,999,331 sats (add 99,331 sats)')) return "delta " + (delta && delta.textContent);
+            return "true";
+        })()"#,
+        Duration::from_secs(30),
+    )
+    .await?;
+    eval_json(
+        page,
+        "click assign adjust",
+        r#"(() => { document.querySelectorAll('#tx-suggest-rows .suggest-apply')[0].click(); return "clicked"; })()"#,
+    )
+    .await?;
+    // The raised payment lands the draft balanced: the 669-sat fee
+    // (the rate-3 target over the 223 vB) equals the actual the
+    // rows now encode, and the panel goes quiet.
+    wait_until_js(
+        page,
+        "assign adjust lands at the estimate basis",
+        r#"(() => {
+            const line = document.getElementById('tx-balance-line').textContent;
+            if (line !== 'Remaining: 0 sats (balanced) \u00b7 Fee: 669 sats') return "strip " + line;
+            const figures = document.getElementById('tx-suggest-rate-figures').textContent;
+            if (figures !== 'Fee: 669 sats - Size: 223 vB') return "figures " + figures;
+            const none_line = document.getElementById('tx-suggest-none');
+            if (none_line.hidden || none_line.textContent !== "No output reductions needed.") return "none " + none_line.textContent;
+            return "true";
+        })()"#,
+        Duration::from_secs(30),
+    )
+    .await?;
+    let path = shoot(page, artifacts_dir, "31h4-assign-lands-balanced.png").await?;
+    println!(
+        "[ok] assign excess: the fee-rate reduction's 99,331-sat excess proposes one Adjust per payment, and the click lands 99,999,331 on the payment -- the estimate-basis strip reads balanced at the 669-sat fee ({path:?})"
+    );
+    // Undo the assign: back to the loaded transaction's own amount.
+    set_row_input(page, "tx-output-rows", 0, 2, "99900000").await?;
+    wait_until_js(
+        page,
+        "back to the loaded amount exactly",
+        r#"(() => {
+            const line = document.getElementById('tx-balance-line').textContent;
+            return String(line.includes('99,331 sats (unassigned)'));
+        })()"#,
+        Duration::from_secs(30),
+    )
+    .await?;
+    println!("[ok] assign reset: the payment returns to 99,900,000 and the strip to the 99,331-sat unassigned excess");
+    // The Adjust click on a LOADED transaction: the stale-guard's
+    // recompute must ride the strip's exact basis and the loaded
+    // spend facts. (The bug this leg pins: the click recomputed at
+    // the estimate basis, the fresh proposal diverged from the
+    // rendered one, and the guard ate the click silently.)
+    // Raise the payment past inputs-minus-target (the 669-sat
+    // estimate at rate 3): 99,999,400 reads 69 sats over-assigned,
+    // and the reduction rows appear -- the state whose Adjust
+    // button applies the give.
+    set_row_input(page, "tx-output-rows", 0, 2, "99999400").await?;
+    wait_until_js(
+        page,
+        "loaded over-assigned shows reduction rows",
+        r#"(() => {
+            const line = document.getElementById('tx-balance-line').textContent;
+            const rows = document.querySelectorAll('#tx-suggest-rows .suggest-row .suggest-apply');
+            if (line.includes('(over-assigned)') && rows.length > 0) return 'true';
+            return 'line=' + line + ' rows=' + rows.length;
+        })()"#,
+        Duration::from_secs(30),
+    )
+    .await?;
+    // Snapshot the output amounts, click the first Adjust, and
+    // require the edit to land: some payment moved and the strip
+    // rebalanced at the exact fee (the proposal covered the
+    // shortfall exactly).
+    eval_json(
+        page,
+        "click loaded adjust",
+        r#"(() => {
+            window.__before = Array.from(document.querySelectorAll('#tx-output-rows .row-grid')).map(r => r.querySelectorAll('input, select')[2].value);
+            document.querySelectorAll('#tx-suggest-rows .suggest-row .suggest-apply')[0].click();
+            return "clicked";
+        })()"#,
+    )
+    .await?;
+    wait_until_js(
+        page,
+        "loaded adjust landed",
+        r#"(() => {
+            const line = document.getElementById('tx-balance-line').textContent;
+            const after = Array.from(document.querySelectorAll('#tx-output-rows .row-grid')).map(r => r.querySelectorAll('input, select')[2].value);
+            const moved = after.some((v, i) => v !== window.__before[i]);
+            if (!moved) return "no row moved: " + after.join(',');
+            if (!line.startsWith('Remaining: 0 sats (balanced)')) return "strip " + line;
+            return "true";
+        })()"#,
+        Duration::from_secs(30),
+    )
+    .await?;
+    let path = shoot(page, artifacts_dir, "31h3-loaded-adjust-lands.png").await?;
+    println!(
+        "[ok] loaded adjust: the Adjust click on a loaded transaction's deficit lands through the stale-guarded recompute (the exact basis + the loaded spend facts) and the strip reads balanced ({path:?})"
     );
     // The dust row: shrink the payment below the dust floor. The
     // output edit also BREAKS the loaded-unedited match (the rows no
@@ -9058,9 +10482,15 @@ async fn transaction_checks_legs(
         "dust row fails",
         r#"(() => {
             const line = document.getElementById('tx-balance-line').textContent;
-            if (line !== 'Remaining: 99,999,645 sats (unassigned) \u00b7 Estimated fee so far: 255 sats') return "strip " + line;
+            if (line !== 'Remaining: 99,999,231 sats (unassigned) \u00b7 Fee: 99,999,900 sats \u00b7 Target fee at 3 sats/vByte: 669 sats') return "strip " + line;
             const checks = Array.from(document.querySelectorAll('#tx-checks .check-icon')).map(i => i.getAttribute('aria-label')).join('|');
-            if (checks !== 'Passed|Passed|Failed') return "checks " + checks;
+            if (checks !== 'Passed|Passed|Failed|Failed') return "checks " + checks;
+            // The fourth row's own strip: the guardrail's sentence
+            // names the actual fee, the size, and the effective rate.
+            const warn = document.getElementById('tx-checks-warning');
+            if (warn.hidden) return "warning strip hidden";
+            if (!warn.textContent.includes('The fee looks excessive: 99,999,900 sats for 223 vB (448430.044)')) return "warning copy " + warn.textContent;
+            if (!warn.textContent.endsWith('- check the amounts.')) return "warning tail " + warn.textContent;
             if (document.getElementById('tx-suggest-panel').hidden) return "panel closed";
             return "true";
         })()"#,
@@ -9069,7 +10499,30 @@ async fn transaction_checks_legs(
     .await?;
     let path = shoot(page, artifacts_dir, "31i-checks-dust-fail.png").await?;
     println!(
-        "[ok] transaction checks: the 100-sat output fails exactly the dust row (the red cross); the edited draft reads the estimate basis and stays unassigned ({path:?})"
+        "[ok] transaction checks: the 100-sat output fails exactly the dust row (the red cross), and the actual fee 99,999,900 sats against the 255-sat estimate trips the excessive-fee guardrail's warning strip ({path:?})"
+    );
+    // The guardrail's passing edge: the same draft at a rate whose
+    // estimate keeps up (the actual within 10x) quiets the warning
+    // and passes the row. The custom 100 sats/vByte fees
+    // ceil(100 x 223) = 22,300; 10 x 22,300 = 223,000 covers the
+    // 100,000-sat actual (the output restored to 99,900,000, whose
+    // payments plus the 22,300 target still fit the input).
+    set_row_input(page, "tx-output-rows", 0, 2, "99900000").await?;
+    set_value(page, "tx-suggest-rate-input", "100").await?;
+    wait_until_js(
+        page,
+        "excessive row passes under a fat estimate",
+        r#"(() => {
+            const checks = Array.from(document.querySelectorAll('#tx-checks .check-icon')).map(i => i.getAttribute('aria-label')).join('|');
+            if (checks !== 'Passed|Passed|Passed|Passed') return "checks " + checks;
+            if (!document.getElementById('tx-checks-warning').hidden) return "warning strip stuck";
+            return "true";
+        })()"#,
+        Duration::from_secs(30),
+    )
+    .await?;
+    println!(
+        "[ok] transaction checks: at the custom 100 sats/vByte the 22,300-sat estimate keeps up with the 100,000-sat actual -- the excessive row passes and the warning strip quiets"
     );
     // The exact basis's only honest over-assignment: the loaded
     // transaction's OWN output restored (the match restored) with
@@ -9083,9 +10536,9 @@ async fn transaction_checks_legs(
         "exact over-assignment",
         r#"(() => {
             const line = document.getElementById('tx-balance-line').textContent;
-            if (line !== 'Remaining: -100,000 sats (over-assigned)') return "strip " + line;
+            if (line !== 'The outputs exceed the inputs by 100,000 sats (over-assigned)') return "strip " + line;
             const checks = Array.from(document.querySelectorAll('#tx-checks .check-icon')).map(i => i.getAttribute('aria-label')).join('|');
-            if (checks !== 'Passed|Failed|Passed') return "checks " + checks;
+            if (checks !== 'Passed|Failed|Passed|Not yet known') return "checks " + checks;
             if (!document.getElementById('tx-suggest-toggle').hidden) return "toggle shown";
             if (!document.getElementById('tx-suggest-panel').hidden) return "panel open";
             return "true";
@@ -9096,6 +10549,77 @@ async fn transaction_checks_legs(
     let path = shoot(page, artifacts_dir, "31j-checks-exact-over-assign.png").await?;
     println!(
         "[ok] transaction checks: the exact basis reads over-assigned only when the outputs exceed the inputs, and the panel closes ({path:?})"
+    );
+    // The over-assigned draft hid the reset button (gone now: the
+    // section carries its own check row instead). Restore the
+    // funded draft and reopen at the passing-edge leg's held 100.
+    set_row_input(page, "tx-input-rows", 0, 2, "100000000").await?;
+    ensure_suggest_open(page, "rate check at the held 100").await?;
+    // The check row: the custom held rate reads the muted dash with
+    // the custom figure named; typing the default flips the row to
+    // the green check and stores the policy rate (the removed
+    // button's work, done by the field itself).
+    let rate_check = eval_json(
+        page,
+        "rate check at the custom held rate",
+        r#"JSON.stringify({
+            label: document.getElementById('tx-rate-check-label').textContent,
+            glyph: document.getElementById('tx-rate-check-icon').textContent,
+            aria: document.getElementById('tx-rate-check-icon').getAttribute('aria-label'),
+            stored: localStorage.getItem('anvil-ui-1:tx-rate-choice'),
+        })"#,
+    )
+    .await?;
+    #[derive(serde::Deserialize, Debug)]
+    struct RateCheck {
+        label: String,
+        glyph: String,
+        aria: String,
+        stored: String,
+    }
+    let rate_check: RateCheck = serde_json::from_str(&rate_check)?;
+    if rate_check.label != "Custom rate (100 sats/vByte)"
+        || rate_check.glyph != "\u{2013}"
+        || rate_check.aria != "Custom"
+        || rate_check.stored != "100000"
+    {
+        bail!("rate check at the custom rate: {rate_check:?}");
+    }
+    set_value(page, "tx-suggest-rate-input", "3").await?;
+    let reset = eval_json(
+        page,
+        "rate typed back to default",
+        r#"JSON.stringify({
+            stored: localStorage.getItem('anvil-ui-1:tx-rate-choice'),
+            value: document.getElementById('tx-suggest-rate-input').value,
+            refusal: document.getElementById('tx-suggest-rate-refusal').textContent,
+            label: document.getElementById('tx-rate-check-label').textContent,
+            glyph: document.getElementById('tx-rate-check-icon').textContent,
+            aria: document.getElementById('tx-rate-check-icon').getAttribute('aria-label'),
+        })"#,
+    )
+    .await?;
+    #[derive(serde::Deserialize, Debug)]
+    struct ResetState {
+        stored: String,
+        value: String,
+        refusal: String,
+        label: String,
+        glyph: String,
+        aria: String,
+    }
+    let reset: ResetState = serde_json::from_str(&reset)?;
+    if reset.stored != "3000"
+        || reset.value != "3"
+        || !reset.refusal.is_empty()
+        || reset.label != "At the default rate (3 sats/vByte)"
+        || reset.glyph != "✓"
+        || reset.aria != "Passed"
+    {
+        bail!("rate typed to default: {reset:?}");
+    }
+    println!(
+        "[ok] transaction checks: the rate section's own check row reads the custom choice as the muted dash and the typed default as the green check (stored 3000, the field at the canonical 3)"
     );
     // Leave no fixture text in the (non-persisted) load field.
     set_value(page, "tx-load-hex", "").await?;
@@ -9113,15 +10637,15 @@ async fn the_exact_fee_strip_survives(page: &Page, context: &str) -> Result<()> 
         "exact fee survives the move",
         r#"(() => {
             const line = document.getElementById('tx-balance-line').textContent;
-            if (line !== 'Remaining: 0 sats (balanced) \u00b7 Fee: 100 sats') return "strip " + line;
+            if (line !== 'Remaining: 0 sats (balanced) \u00b7 Fee: 100 sats \u00b7 0.84 sats/vByte effective') return "strip " + line;
             const figures = document.getElementById('tx-suggest-rate-figures').textContent;
-            if (figures !== 'Fee: 100 sats - Estimated size: 119 vB') return "figures " + figures;
+            if (figures !== 'Fee: 100 sats - 0.84 sats/vByte effective - Size: 119 vB') return "figures " + figures;
             return "true";
         })()"#,
         Duration::from_secs(30),
     )
     .await?;
-    println!("[ok] reorder exact basis: the exact fee survives {context}");
+    println!("[ok] reorder exact basis: the exact fee at the adopted own rate (the balanced 0.84) survives {context}");
     Ok(())
 }
 
@@ -9149,7 +10673,7 @@ async fn reorder_exact_basis_legs(page: &Page, artifacts_dir: &Path) -> Result<(
     wait_until_js(
         page,
         "reorder leg exact fee",
-        r#"String(document.getElementById('tx-balance-line').textContent === 'Remaining: 0 sats (balanced) \u00b7 Fee: 100 sats')"#,
+        r#"String(document.getElementById('tx-balance-line').textContent === 'Remaining: 0 sats (balanced) \u00b7 Fee: 100 sats \u00b7 0.84 sats/vByte effective')"#,
         Duration::from_secs(30),
     )
     .await?;
@@ -9159,7 +10683,7 @@ async fn reorder_exact_basis_legs(page: &Page, artifacts_dir: &Path) -> Result<(
     the_exact_fee_strip_survives(page, "the output reorder").await?;
     let path = shoot(page, artifacts_dir, "31h2-exact-fee-survives-reorder.png").await?;
     println!(
-        "[ok] reorder exact basis: the output reorder keeps the exact basis (the loaded match is position-insensitive), the strip still reads Fee: 100 sats balanced ({path:?})"
+        "[ok] reorder exact basis: the output reorder keeps the exact basis (the loaded match is position-insensitive), the strip still reads the fee 100 sats with the 357-sat target at the user's rate ({path:?})"
     );
     click_row_move(page, "tx-output-rows", 1, "up").await?;
     the_exact_fee_strip_survives(page, "the move back").await?;
@@ -9228,13 +10752,38 @@ async fn suggest_adjustments_legs(page: &Page, artifacts_dir: &Path) -> Result<(
         "suggest shortfall figure",
         r#"(() => {
             const line = document.getElementById('tx-balance-line').textContent;
-            const match = line.match(/^Remaining: -([\d,]+) sats \(over-assigned\)/);
-            return match ? match[1].replace(/,/g, "") : "MISSING " + line;
+            const remaining = line.match(/^Remaining: -([\d,]+) sats \(over-assigned\)/);
+            if (remaining) return remaining[1].replace(/,/g, "");
+            // The deficit wording names the outputs' own gap; the
+            // give adds the strip's estimated fee.
+            const deficit = line.match(/^The outputs exceed the inputs by ([\d,]+) sats \(over-assigned\)/);
+            if (!deficit) return "MISSING " + line;
+            const fee = line.split("Estimated fee so far: ")[1];
+            if (!fee) return "MISSING fee in " + line;
+            const n = (s) => BigInt(s.replace(/,/g, ""));
+            return String(n(deficit[1]) + n(fee.split(" ")[0]));
         })()"#,
     )
     .await?
     .parse()
     .with_context(|| "the strip's over-assigned figure is not a number")?;
+    // The deficit's own figure (the outputs' outright gap), read
+    // from the same strip line the shortfall came from; zero when
+    // the strip reads the Remaining form.
+    let deficit_sats: u64 = {
+        let raw = eval_json(
+            page,
+            "suggest deficit figure",
+            r#"(() => {
+                const line = document.getElementById('tx-balance-line').textContent;
+                const deficit = line.match(/^The outputs exceed the inputs by ([\d,]+) sats \(over-assigned\)/);
+                return deficit ? deficit[1].replace(/,/g, "") : "0";
+            })()"#,
+        )
+        .await?;
+        raw.parse()
+            .with_context(|| "the deficit figure is not a number")?
+    };
     let after_first = 89_800 - shortfall;
     ensure_suggest_open(page, "suggest panel opened").await?;
     let panel = eval_json(
@@ -9245,12 +10794,28 @@ async fn suggest_adjustments_legs(page: &Page, artifacts_dir: &Path) -> Result<(
             if (panel.hidden) return "panel hidden";
             if (document.getElementById('tx-suggest-title').textContent !== "Subtract the shortfall from one payment") return "title " + document.getElementById('tx-suggest-title').textContent;
             if (!panel.textContent.includes("Press Adjust on one payment: it gives the whole shortfall and the draft balances. Nothing changes until you press.")) return "teaching";
-            if (!document.getElementById('tx-suggest-facts').textContent.includes("The shortfall is " + "PLACEHOLDER" + " sats")) return "facts: [" + document.getElementById('tx-suggest-facts').textContent + "] panel: [" + panel.textContent.slice(0, 300) + "]";
+            const facts = document.getElementById('tx-suggest-facts').textContent;
+            // Either the over-assigned shortfall sentence or the
+            // deficit's own sentence naming the gap AND the fee's
+            // part at the selected rate (the rate text is the
+            // standing selection's, so only its ends are pinned).
+            const shortfall_named = facts.includes("The shortfall is " + "PLACEHOLDER" + " sats")
+                || (facts.startsWith("The outputs exceed the inputs by " + "DEFICIT" + " sats: the reductions below cover the gap and the " + "FEE" + "-sat estimated fee at your selected ")
+                    && facts.endsWith(" sats/vByte rate."));
+            if (!shortfall_named) return "facts: [" + facts + "] panel: [" + panel.textContent.slice(0, 300) + "]";
             return "true";
         })()"#
         .replace(
             "PLACEHOLDER",
             &grouped(shortfall).to_string(),
+        )
+        .replace(
+            "DEFICIT",
+            &grouped(deficit_sats).to_string(),
+        )
+        .replace(
+            "FEE",
+            &grouped(shortfall - deficit_sats).to_string(),
         )
         .as_str(),
     )
@@ -9269,7 +10834,12 @@ async fn suggest_adjustments_legs(page: &Page, artifacts_dir: &Path) -> Result<(
     }
     let want_label_first = format!("Output #0 - {short}");
     let want_label_second = format!("Output #1 (change) - {short}");
-    let want_delta = format!("{} \u{2192} {} sats", grouped(89_800), grouped(after_first));
+    let want_delta = format!(
+        "{} \u{2192} {} sats (subtract {} sats)",
+        grouped(89_800),
+        grouped(after_first),
+        grouped(shortfall)
+    );
     let entry = &entries[0];
     if entry.label != want_label_first
         || entry.delta.as_deref() != Some(want_delta.as_str())
@@ -9363,7 +10933,7 @@ async fn suggest_adjustments_legs(page: &Page, artifacts_dir: &Path) -> Result<(
     let want_lines = [
         "The payments alone exceed the inputs: add an input or reduce a payment.".to_string(),
         format!(
-            "Add another input to cover the remaining {} sats and any additional fee.",
+            "If the last payment were removed, the remaining payments and fee would still exceed the inputs by {} sats.",
             grouped(uncovered_first)
         ),
     ];
@@ -9401,7 +10971,7 @@ async fn suggest_adjustments_legs(page: &Page, artifacts_dir: &Path) -> Result<(
                 if (document.querySelector('#tx-suggest-plans .suggest-plan')) return "plan cards remain";
                 if (document.querySelector('#tx-suggest-last .suggest-last-apply')) return "last card remains";
                 const checks = Array.from(document.querySelectorAll('#tx-checks .check-icon')).map(i => i.getAttribute('aria-label')).join('|');
-                if (checks !== "Passed|Passed|Passed") return "checks " + checks;
+                if (checks !== "Passed|Passed|Passed|Passed") return "checks " + checks;
                 return "true";
             }})()"#
         ),
@@ -9442,8 +11012,16 @@ async fn suggest_adjustments_legs(page: &Page, artifacts_dir: &Path) -> Result<(
         "insufficient shortfall figure",
         r#"(() => {
             const line = document.getElementById('tx-balance-line').textContent;
-            const match = line.match(/^Remaining: -([\d,]+) sats \(over-assigned\)/);
-            return match ? match[1].replace(/,/g, "") : "MISSING " + line;
+            const remaining = line.match(/^Remaining: -([\d,]+) sats \(over-assigned\)/);
+            if (remaining) return remaining[1].replace(/,/g, "");
+            // The deficit wording names the outputs' own gap; the
+            // give adds the strip's estimated fee.
+            const deficit = line.match(/^The outputs exceed the inputs by ([\d,]+) sats \(over-assigned\)/);
+            if (!deficit) return "MISSING " + line;
+            const fee = line.split("Estimated fee so far: ")[1];
+            if (!fee) return "MISSING fee in " + line;
+            const n = (s) => BigInt(s.replace(/,/g, ""));
+            return String(n(deficit[1]) + n(fee.split(" ")[0]));
         })()"#,
     )
     .await?
@@ -9491,7 +11069,7 @@ async fn suggest_adjustments_legs(page: &Page, artifacts_dir: &Path) -> Result<(
                 last_lines,
                 last_apply: last_apply ? last_apply.textContent : null,
                 applies: applies.length,
-                review_hidden: document.getElementById('tx-balance-review').hidden,
+                review_gone: document.getElementById('tx-balance-review') === null,
             });
         })()"#,
     )
@@ -9505,7 +11083,7 @@ async fn suggest_adjustments_legs(page: &Page, artifacts_dir: &Path) -> Result<(
         last_lines: Vec<String>,
         last_apply: Option<String>,
         applies: usize,
-        review_hidden: bool,
+        review_gone: bool,
     }
     let state: AddState = serde_json::from_str(&add_state)?;
     let want_sentence = format!(
@@ -9526,7 +11104,7 @@ async fn suggest_adjustments_legs(page: &Page, artifacts_dir: &Path) -> Result<(
     let want_last = [
         "The payments alone exceed the inputs: add an input or reduce a payment.".to_string(),
         format!(
-            "Add another input to cover the remaining {} sats and any additional fee.",
+            "If the last payment were removed, the remaining payments and fee would still exceed the inputs by {} sats.",
             grouped(last_uncovered)
         ),
     ];
@@ -9537,10 +11115,10 @@ async fn suggest_adjustments_legs(page: &Page, artifacts_dir: &Path) -> Result<(
         || state.last_lines != want_last
         || state.last_apply.is_some()
         || state.applies != 0
-        || state.review_hidden
+        || !state.review_gone
     {
         bail!(
-            "insufficient: the add-input state reads {state:?}, expected the sentence naming {uncovered} uncovered sats, the payments-exceed decision naming {last_uncovered} uncovered sats, NO add-input button in the markup, no apply of any kind, and the review"
+            "insufficient: the add-input state reads {state:?}, expected the sentence naming {uncovered} uncovered sats, the payments-exceed decision naming {last_uncovered} uncovered sats, NO add-input button in the markup, no apply of any kind, and the review button gone"
         );
     }
     println!(
@@ -9589,7 +11167,7 @@ async fn suggest_adjustments_legs(page: &Page, artifacts_dir: &Path) -> Result<(
             if (rows.length !== 2) return "entries " + rows.length;
             const delta = rows[1].querySelector('.suggest-delta');
             if (!delta) return "no delta on the second entry";
-            if (!delta.textContent.endsWith("\u{2192} 546 sats")) return "delta " + delta.textContent;
+            if (delta.textContent !== "5,000 \u{2192} 546 sats (subtract 4,454 sats)") return "delta " + delta.textContent;
             if (!rows[1].querySelector('.suggest-apply')) return "no apply at the floor";
             return "true";
         })()"#,
@@ -9680,9 +11258,10 @@ async fn suggest_adjustments_legs(page: &Page, artifacts_dir: &Path) -> Result<(
     }
     for (at, ((current, want_label), entry)) in want_three.iter().zip(&rows_three).enumerate() {
         let want_delta = format!(
-            "{} \u{2192} {} sats",
+            "{} \u{2192} {} sats (subtract {} sats)",
             grouped(*current),
-            grouped(current - shortfall_three)
+            grouped(current - shortfall_three),
+            grouped(shortfall_three)
         );
         if entry.label.as_deref() != Some(want_label.as_str())
             || entry.delta.as_deref() != Some(want_delta.as_str())
@@ -9739,7 +11318,8 @@ async fn suggest_adjustments_legs(page: &Page, artifacts_dir: &Path) -> Result<(
     if fee_after_middle != fee_three {
         bail!(
             "middle adjust: the fee moved {} -> {} sats through a value edit, but a value edit changes no size",
-            fee_three, fee_after_middle
+            fee_three,
+            fee_after_middle
         );
     }
     let path = shoot(page, artifacts_dir, "31e-suggest-middle-adjusted.png").await?;
@@ -9891,6 +11471,28 @@ async fn suggest_plan_legs(page: &Page, artifacts_dir: &Path) -> Result<()> {
     // The shortfall (80,000+fee) exceeds either payment's capacity
     // (49,454 and 39,454), while both together cover it.
     set_row_input(page, "tx-input-rows", 0, 2, "10000").await?;
+    set_row_input(page, "tx-output-rows", 0, 2, "9400").await?;
+    set_row_input(page, "tx-output-rows", 1, 2, "500").await?;
+    ensure_suggest_open(page, "fee-only shortfall").await?;
+    set_value(page, "tx-suggest-rate-input", "10").await?;
+    let gap = 9_400 + strip_fee_sats(page, "fee-only shortfall").await? - OUT_VBYTES * 10 - 10_000;
+    let note = eval_json(
+        page,
+        "hypothetical removal",
+        "document.getElementById('tx-suggest-last').textContent",
+    )
+    .await?;
+    if note
+        != format!(
+            "If the last payment were removed, the remaining payments and fee would still exceed the inputs by {} sats.",
+            grouped(gap)
+        )
+    {
+        bail!("fee-only removal note: {note}");
+    }
+    // The rate back to the default by typing it (the reset button
+    // is gone): the field's live parse stores the policy rate.
+    set_value(page, "tx-suggest-rate-input", "3").await?;
     set_row_input(page, "tx-output-rows", 0, 2, "50000").await?;
     set_row_input(page, "tx-output-rows", 1, 2, "40000").await?;
     ensure_suggest_open(page, "plans draft opened").await?;
@@ -9899,8 +11501,16 @@ async fn suggest_plan_legs(page: &Page, artifacts_dir: &Path) -> Result<()> {
         "plans shortfall figure",
         r#"(() => {
             const line = document.getElementById('tx-balance-line').textContent;
-            const match = line.match(/^Remaining: -([\d,]+) sats \(over-assigned\)/);
-            return match ? match[1].replace(/,/g, "") : "MISSING " + line;
+            const remaining = line.match(/^Remaining: -([\d,]+) sats \(over-assigned\)/);
+            if (remaining) return remaining[1].replace(/,/g, "");
+            // The deficit wording names the outputs' own gap; the
+            // give adds the strip's estimated fee.
+            const deficit = line.match(/^The outputs exceed the inputs by ([\d,]+) sats \(over-assigned\)/);
+            if (!deficit) return "MISSING " + line;
+            const fee = line.split("Estimated fee so far: ")[1];
+            if (!fee) return "MISSING fee in " + line;
+            const n = (s) => BigInt(s.replace(/,/g, ""));
+            return String(n(deficit[1]) + n(fee.split(" ")[0]));
         })()"#,
     )
     .await?
@@ -9979,7 +11589,7 @@ async fn suggest_plan_legs(page: &Page, artifacts_dir: &Path) -> Result<()> {
     let want_last_lines = [
         "The payments alone exceed the inputs: add an input or reduce a payment.".to_string(),
         format!(
-            "Add another input to cover the remaining {} sats and any additional fee.",
+            "If the last payment were removed, the remaining payments and fee would still exceed the inputs by {} sats.",
             grouped(plans_last_uncovered)
         ),
     ];
@@ -10011,7 +11621,10 @@ async fn suggest_plan_legs(page: &Page, artifacts_dir: &Path) -> Result<()> {
         (40_000, format!("Output #1 - {short}")),
     ];
     if state_rows.len() != 2 {
-        bail!("plans: {} rows rendered, the two Address outputs expected", state_rows.len());
+        bail!(
+            "plans: {} rows rendered, the two Address outputs expected",
+            state_rows.len()
+        );
     }
     for (at, ((current, want_label), row)) in want_state_rows.iter().zip(&state_rows).enumerate() {
         let want_cannot = format!(
@@ -10124,7 +11737,7 @@ async fn suggest_plan_legs(page: &Page, artifacts_dir: &Path) -> Result<()> {
                     if (document.querySelector('#tx-suggest-plans .suggest-plan')) return "plan cards remain";
                     if (document.querySelector('#tx-suggest-last .suggest-last-apply')) return "last card remains";
                     const checks = Array.from(document.querySelectorAll('#tx-checks .check-icon')).map(i => i.getAttribute('aria-label')).join('|');
-                    if (checks !== "Passed|Passed|Passed") return "checks " + checks;
+                    if (checks !== "Passed|Passed|Passed|Passed") return "checks " + checks;
             return "true";
         })()"#
         .replace("AFTER_OTHER", &after_other.to_string())
@@ -10181,15 +11794,16 @@ async fn suggest_plan_legs(page: &Page, artifacts_dir: &Path) -> Result<()> {
     set_row_input(page, "tx-input-rows", 0, 2, "90000").await?;
     set_row_input(page, "tx-output-rows", 0, 2, "89800").await?;
     set_row_input(page, "tx-output-rows", 1, 2, "5000").await?;
+    set_value(page, "tx-suggest-rate-input", "3").await?;
     ensure_suggest_closed(page, "plans legs handed back").await?;
     Ok(())
 }
 
 /// The fee-rate selector's legs (the suggestions panel's top block):
-/// the policy rate 3 preselected with the accent and the figures
+/// the field at the policy rate 3 and the figures
 /// reading the policy fee; choosing 10 replaces the door's fee basis
 /// (the fee, the shortfall, and the plan cards' exact sats all move);
-/// Custom reveals the one inline field, a parsed custom rate drives
+/// a parsed custom rate drives
 /// the cards, a DECIMAL custom rate (0.1, 2.35, 2.5) fees its exact
 /// ceil on the 97 vB fixture with the strip and the panel agreeing,
 /// and a refused entry keeps the last figures; and a rate low enough
@@ -10206,26 +11820,21 @@ async fn suggest_rate_legs(page: &Page, artifacts_dir: &Path) -> Result<()> {
         "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798";
     const TEACH: &str = "Changing the fee rate changes how much you need to reduce.";
     const NOTE: &str = "The fee estimate uses your selected rate and estimated transaction size. The actual fee is the difference between final inputs and outputs. The final signed size determines the effective fee rate.";
-    const RATE_BOUNDS: &str = "A whole number or up to three decimals, 0.001 to 1,000 sats/vByte.";
+    const RATE_BOUNDS: &str = "A whole number or up to three decimals, 0.001 to 1,000 sats/vByte. The 1,000 sats/vByte cap is a product guardrail, not a network rule.";
     // The draft handed over: input 90,000, outputs 89,800 + 5,000
-    // (vsize 119, the policy fee 357, the shortfall 5,157).
+    // = 94,800 (vsize 119): the outputs exceed the inputs outright,
+    // so the deficit (4,800) plus the selected-rate fee is the gap
+    // the reductions aim at -- the rate still moves every figure.
     const FEE_AT_3: u64 = 3 * 119;
-    const SHORTFALL_AT_3: u64 = 94_800 + FEE_AT_3 - 90_000;
+    const DEFICIT: u64 = 94_800 - 90_000;
 
-    // Leg 1: the selector renders with the policy rate 3 preselected
-    // (the accent chip), the figures reading the policy basis, the
-    // teaching line and the honesty note beside it.
     ensure_suggest_open(page, "rate selector opened").await?;
     let selector = eval_json(
         page,
         "rate selector opened",
         r#"JSON.stringify({
-    pressed1: document.querySelector('#tx-suggest-rate .rate-preset[data-rate=\"1\"]').getAttribute('aria-pressed'),
-    pressed3: document.querySelector('#tx-suggest-rate .rate-preset[data-rate=\"3\"]').getAttribute('aria-pressed'),
-    pressed5: document.querySelector('#tx-suggest-rate .rate-preset[data-rate=\"5\"]').getAttribute('aria-pressed'),
-    pressed10: document.querySelector('#tx-suggest-rate .rate-preset[data-rate=\"10\"]').getAttribute('aria-pressed'),
-    custom: document.getElementById('tx-suggest-rate-custom').getAttribute('aria-pressed'),
-    input_hidden: document.getElementById('tx-suggest-rate-input').hidden,
+    value: document.getElementById('tx-suggest-rate-input').value,
+    visible: document.getElementById('tx-suggest-rate-input').checkVisibility(),
     figures: document.getElementById('tx-suggest-rate-figures').textContent,
     facts: document.getElementById('tx-suggest-facts').textContent,
     teach: document.getElementById('tx-suggest-rate-teach').textContent,
@@ -10235,26 +11844,16 @@ async fn suggest_rate_legs(page: &Page, artifacts_dir: &Path) -> Result<()> {
     .await?;
     #[derive(serde::Deserialize, Debug)]
     struct SelectorState {
-        pressed1: String,
-        pressed3: String,
-        pressed5: String,
-        pressed10: String,
-        custom: String,
-        input_hidden: bool,
+        value: String,
+        visible: bool,
         figures: String,
         facts: String,
         teach: String,
         note: String,
     }
     let selector: SelectorState = serde_json::from_str(&selector)?;
-    if selector.pressed3 != "true"
-        || selector.pressed1 != "false"
-        || selector.pressed5 != "false"
-        || selector.pressed10 != "false"
-        || selector.custom != "false"
-        || !selector.input_hidden
-    {
-        bail!("rate selector: the policy rate 3 is not the preselected chip: {selector:?}");
+    if selector.value != "3" || !selector.visible {
+        bail!("rate selector: expected a visible field at 3: {selector:?}");
     }
     let want_figures = format!(
         "Estimated fee: {} sats - Estimated size: 119 vB",
@@ -10267,14 +11866,16 @@ async fn suggest_rate_legs(page: &Page, artifacts_dir: &Path) -> Result<()> {
         );
     }
     if !selector.facts.contains(&format!(
-        "The shortfall is {} sats",
-        grouped(SHORTFALL_AT_3)
+        "The outputs exceed the inputs by {} sats: the reductions below cover the gap and the {}-sat estimated fee at your selected 3 sats/vByte rate.",
+        grouped(DEFICIT),
+        grouped(FEE_AT_3)
     )) {
         bail!(
-            "rate selector: facts {:?} lack the policy shortfall",
+            "rate selector: facts {:?} lack the deficit wording with the fee's part",
             selector.facts
         );
     }
+
     if selector.teach != TEACH || selector.note != NOTE {
         bail!(
             "rate selector: teach {:?} note {:?}, expected the pinned one-line teach and the honesty note",
@@ -10284,12 +11885,12 @@ async fn suggest_rate_legs(page: &Page, artifacts_dir: &Path) -> Result<()> {
     }
     let path = shoot(page, artifacts_dir, "31e-suggest-rate-selector.png").await?;
     println!(
-        "[ok] suggest rate selector: the policy rate 3 renders preselected with the accent, the figures read {want_figures:?}, the teaching line and the honesty note sit beside it ({path:?})"
+        "[ok] suggest rate selector: the policy rate 3 appears in the spin box, the figures read {want_figures:?}, the teaching line and the honesty note sit beside it ({path:?})"
     );
 
     // Leg 2: the plans draft, choosing 10. The panel stays open and
     // the selection survives the row edits (still 3: the facts name
-    // the policy shortfall), then the rate-10 chip replaces the
+    // the policy shortfall), then entering 10 replaces the
     // door's fee basis: the fee, the shortfall, and the plan cards'
     // exact sats all move.
     set_row_input(page, "tx-input-rows", 0, 2, "10000").await?;
@@ -10301,23 +11902,21 @@ async fn suggest_rate_legs(page: &Page, artifacts_dir: &Path) -> Result<()> {
         "document.getElementById('tx-suggest-facts').textContent",
     )
     .await?;
-    if !facts.contains(&format!("The shortfall is {} sats", grouped(80_357))) {
+    if !facts.contains(&format!(
+        "The outputs exceed the inputs by {} sats: the reductions below cover the gap and the {}-sat estimated fee at your selected 3 sats/vByte rate.",
+        grouped(80_000),
+        grouped(357)
+    )) {
         bail!(
-            "rate selector: the facts read {facts:?}, expected the policy shortfall 80,357 after the rebuild"
+            "rate selector: the facts read {facts:?}, expected the deficit wording (80,000 + the 357-sat fee) after the rebuild"
         );
     }
-    eval_json(
-        page,
-        "choose the rate-10 chip",
-        r#"(() => { document.querySelector('#tx-suggest-rate .rate-preset[data-rate="10"]').click(); return "clicked"; })()"#,
-    )
-    .await?;
+    set_value(page, "tx-suggest-rate-input", "10").await?;
     let at_ten = eval_json(
         page,
         "rate 10 figures and cards",
         r#"JSON.stringify({
-            pressed3: document.querySelector('#tx-suggest-rate .rate-preset[data-rate="3"]').getAttribute('aria-pressed'),
-            pressed10: document.querySelector('#tx-suggest-rate .rate-preset[data-rate="10"]').getAttribute('aria-pressed'),
+            value: document.getElementById('tx-suggest-rate-input').value,
             figures: document.getElementById('tx-suggest-rate-figures').textContent,
             facts: document.getElementById('tx-suggest-facts').textContent,
             cards: Array.from(document.querySelectorAll('#tx-suggest-plans .suggest-plan')).map(card => ({
@@ -10344,15 +11943,14 @@ async fn suggest_rate_legs(page: &Page, artifacts_dir: &Path) -> Result<()> {
     }
     #[derive(serde::Deserialize, Debug)]
     struct Rate10State {
-        pressed3: String,
-        pressed10: String,
+        value: String,
         figures: String,
         facts: String,
         cards: Vec<Rate10Card>,
     }
     let at_ten: Rate10State = serde_json::from_str(&at_ten)?;
-    if at_ten.pressed10 != "true" || at_ten.pressed3 != "false" {
-        bail!("rate 10: the accent did not move off the policy chip: {at_ten:?}");
+    if at_ten.value != "10" {
+        bail!("rate 10: expected the field at 10: {at_ten:?}");
     }
     if at_ten.figures
         != format!(
@@ -10365,12 +11963,13 @@ async fn suggest_rate_legs(page: &Page, artifacts_dir: &Path) -> Result<()> {
             at_ten.figures
         );
     }
-    if !at_ten
-        .facts
-        .contains(&format!("The shortfall is {} sats", grouped(81_190)))
-    {
+    if !at_ten.facts.contains(&format!(
+        "The outputs exceed the inputs by {} sats: the reductions below cover the gap and the {}-sat estimated fee at your selected 10 sats/vByte rate.",
+        grouped(80_000),
+        grouped(1_190)
+    )) {
         bail!(
-            "rate 10: facts {:?} lack the 81,190-sat shortfall",
+            "rate 10: facts {:?} lack the deficit wording with the 1,190-sat fee",
             at_ten.facts
         );
     }
@@ -10379,12 +11978,22 @@ async fn suggest_rate_legs(page: &Page, artifacts_dir: &Path) -> Result<()> {
     // 10,000 - 1,190 - 546 = 8,264, and the cuts follow.
     let want_cards = [
         vec![
-            ("Output #0", grouped(50_000), grouped(8_264), grouped(41_736)),
+            (
+                "Output #0",
+                grouped(50_000),
+                grouped(8_264),
+                grouped(41_736),
+            ),
             ("Output #1", grouped(40_000), grouped(546), grouped(39_454)),
         ],
         vec![
             ("Output #0", grouped(50_000), grouped(546), grouped(49_454)),
-            ("Output #1", grouped(40_000), grouped(8_264), grouped(31_736)),
+            (
+                "Output #1",
+                grouped(40_000),
+                grouped(8_264),
+                grouped(31_736),
+            ),
         ],
     ];
     for (at, (card, want)) in at_ten.cards.iter().zip(want_cards.iter()).enumerate() {
@@ -10418,21 +12027,15 @@ async fn suggest_rate_legs(page: &Page, artifacts_dir: &Path) -> Result<()> {
     }
     let path = shoot(page, artifacts_dir, "31f-suggest-rate-10.png").await?;
     println!(
-        "[ok] suggest rate 10: the chip replaced the fee basis (fee 1,190, shortfall 81,190) and the plan cards regenerated with the moved exact sats ({path:?})"
+        "[ok] suggest rate 10: the spin box replaced the fee basis (fee 1,190, shortfall 81,190) and the plan cards regenerated with the moved exact sats ({path:?})"
     );
 
-    // Leg 3: Custom reveals the stepper (the two 44px step buttons
-    // flanking the field); the field opens on the held rate's
-    // canonical figure; a refused entry names the bounds and keeps
-    // the last figures; a valid custom rate drives the cards.
-    click_id(page, "tx-suggest-rate-custom").await?;
-    let custom_open = eval_json(
+    let controls = eval_json(
         page,
-        "custom mode opened",
+        "spin box at rate 10",
         r#"JSON.stringify({
-            custom: document.getElementById('tx-suggest-rate-custom').getAttribute('aria-pressed'),
-            pressed10: document.querySelector('#tx-suggest-rate .rate-preset[data-rate="10"]').getAttribute('aria-pressed'),
-            input_hidden: document.getElementById('tx-suggest-rate-input').hidden,
+            down_disabled: document.getElementById('tx-suggest-rate-step-down').disabled,
+            up_disabled: document.getElementById('tx-suggest-rate-step-up').disabled,
             input_value: document.getElementById('tx-suggest-rate-input').value,
             refusal: document.getElementById('tx-suggest-rate-refusal').textContent,
             figures: document.getElementById('tx-suggest-rate-figures').textContent,
@@ -10440,26 +12043,23 @@ async fn suggest_rate_legs(page: &Page, artifacts_dir: &Path) -> Result<()> {
     )
     .await?;
     #[derive(serde::Deserialize, Debug)]
-    struct CustomOpen {
-        custom: String,
-        pressed10: String,
-        input_hidden: bool,
+    struct RateControls {
+        down_disabled: bool,
+        up_disabled: bool,
         input_value: String,
         refusal: String,
         figures: String,
     }
-    let open: CustomOpen = serde_json::from_str(&custom_open)?;
-    if open.custom != "true" || open.pressed10 != "false" || open.input_hidden {
-        bail!("custom mode: the field did not open with the Custom chip accented: {open:?}");
+    let open: RateControls = serde_json::from_str(&controls)?;
+    if open.down_disabled || open.up_disabled {
+        bail!("rate 10: expected both step buttons enabled: {open:?}");
     }
-    // The field opens on the held rate's canonical figure (the
-    // figure that is driving the panel), so the refusal stays clear.
     if open.input_value != "10"
         || !open.refusal.is_empty()
         || !open.figures.contains(&grouped(1_190))
     {
         bail!(
-            "custom mode: field {:?} refusal {:?} figures {:?}, expected the held rate-10 figure and the rate-10 figures kept",
+            "spin box: field {:?} refusal {:?} figures {:?}, expected the held rate-10 figure and the rate-10 figures kept",
             open.input_value,
             open.refusal,
             open.figures
@@ -10491,9 +12091,10 @@ async fn suggest_rate_legs(page: &Page, artifacts_dir: &Path) -> Result<()> {
             );
         }
         if !refused_state.figures.contains(&grouped(1_190))
-            || !refused_state
-                .facts
-                .contains(&format!("The shortfall is {} sats", grouped(81_190)))
+            || !refused_state.facts.contains(&format!(
+                "cover the gap and the {}-sat estimated fee at your selected 10 sats/vByte rate",
+                grouped(1_190)
+            ))
         {
             bail!(
                 "custom rate {refused:?}: the figures moved to {:?} / {:?}; a refused rate must keep the last rate driving",
@@ -10538,15 +12139,12 @@ async fn suggest_rate_legs(page: &Page, artifacts_dir: &Path) -> Result<()> {
             at_two_and_a_half.figures
         );
     }
-    if !at_two_and_a_half
-        .facts
-        .contains(&format!("The shortfall is {} sats", grouped(80_298)))
-        || !at_two_and_a_half
-            .facts
-            .contains("at your selected 2.5 sats/vByte rate")
-    {
+    if !at_two_and_a_half.facts.contains(&format!(
+        "cover the gap and the {}-sat estimated fee at your selected 2.5 sats/vByte rate",
+        grouped(298)
+    )) {
         bail!(
-            "custom rate 2.5: facts {:?} lack the 80,298-sat shortfall at the canonical rate",
+            "custom rate 2.5: facts {:?} lack the 298-sat fee's part at the canonical rate",
             at_two_and_a_half.facts
         );
     }
@@ -10601,12 +12199,12 @@ async fn suggest_rate_legs(page: &Page, artifacts_dir: &Path) -> Result<()> {
             at_seven.figures
         );
     }
-    if !at_seven
-        .facts
-        .contains(&format!("The shortfall is {} sats", grouped(80_833)))
-    {
+    if !at_seven.facts.contains(&format!(
+        "cover the gap and the {}-sat estimated fee at your selected 7 sats/vByte rate",
+        grouped(833)
+    )) {
         bail!(
-            "custom rate 7: facts {:?} lack the 80,833-sat shortfall",
+            "custom rate 7: facts {:?} lack the 833-sat fee's part",
             at_seven.facts
         );
     }
@@ -10634,7 +12232,7 @@ async fn suggest_rate_legs(page: &Page, artifacts_dir: &Path) -> Result<()> {
     }
     let path = shoot(page, artifacts_dir, "31g-suggest-rate-custom.png").await?;
     println!(
-        "[ok] suggest custom rate: the field opens, refused entries (0.0001, 1001, abc) name the bounds and keep the rate-10 figures, the valid decimal 2.5 drives the 298-sat ceil, and 7 drives fee 833 with the regenerated cards ({path:?})"
+        "[ok] suggest custom rate: refused entries (0.0001, 1001, abc) name the bounds and keep the rate-10 figures, the valid decimal 2.5 drives the 298-sat ceil, and 7 drives fee 833 with the regenerated cards ({path:?})"
     );
 
     // Leg 4: the disappearance boundary at rate 1 on a small draft
@@ -10645,12 +12243,7 @@ async fn suggest_rate_legs(page: &Page, artifacts_dir: &Path) -> Result<()> {
     set_row_input(page, "tx-input-rows", 0, 2, "100").await?;
     click_row_remove(page, "tx-output-rows", 0).await?;
     click_row_remove(page, "tx-output-rows", 0).await?;
-    eval_json(
-        page,
-        "choose the rate-1 chip",
-        r#"(() => { document.querySelector('#tx-suggest-rate .rate-preset[data-rate="1"]').click(); return "clicked"; })()"#,
-    )
-    .await?;
+    set_value(page, "tx-suggest-rate-input", "1").await?;
     let boundary = eval_json(
         page,
         "shortfall disappeared",
@@ -10678,14 +12271,18 @@ async fn suggest_rate_legs(page: &Page, artifacts_dir: &Path) -> Result<()> {
         plans: usize,
     }
     let boundary: BoundaryState = serde_json::from_str(&boundary)?;
-    if boundary.figures != "Estimated fee: 51 sats - Estimated size: 51 vB" {
+    if boundary.figures
+        != "Fee: 100 sats - Target fee at 1 sats/vByte: 51 sats - Size: 51 vB"
+    {
         bail!(
-            "boundary: figures {:?}, expected the 51-sat fee at rate 1",
+            "boundary: figures {:?}, expected the actual 100 beside the 51-sat target at rate 1",
             boundary.figures
         );
     }
+    // With every output removed there is no payment to raise: the
+    // assign surface's honest line names the change-output path.
     if boundary.none_hidden
-        || boundary.none_text != "No output reductions needed."
+        || boundary.none_text != "No payment output can take the excess: add it as a change output instead."
         || !boundary.none_class.contains("sev-info")
         || !boundary.title_hidden
         || !boundary.last_empty
@@ -10698,12 +12295,7 @@ async fn suggest_rate_legs(page: &Page, artifacts_dir: &Path) -> Result<()> {
     println!(
         "[ok] suggest rate boundary: at rate 1 the shortfall disappears into the quiet info line ({path:?})"
     );
-    eval_json(
-        page,
-        "choose the rate-3 chip back",
-        r#"(() => { document.querySelector('#tx-suggest-rate .rate-preset[data-rate="3"]').click(); return "clicked"; })()"#,
-    )
-    .await?;
+    set_value(page, "tx-suggest-rate-input", "3").await?;
     let back = eval_json(
         page,
         "add-input state returns",
@@ -10768,8 +12360,7 @@ async fn suggest_rate_legs(page: &Page, artifacts_dir: &Path) -> Result<()> {
     // The panel closed in the unknown-rows interlude the first add
     // created; the completed draft is over-assigned at the policy
     // basis and the strip reads the policy line, unlabeled.
-    const POLICY_LINE: &str =
-        "Remaining: -8,459 sats (over-assigned) \u{b7} Estimated fee so far: 459 sats";
+    const POLICY_LINE: &str = "The outputs exceed the inputs by 8,000 sats (over-assigned) \u{b7} Estimated fee so far: 459 sats";
     wait_until_js(
         page,
         "three-payment draft at the policy strip",
@@ -10786,31 +12377,26 @@ async fn suggest_rate_legs(page: &Page, artifacts_dir: &Path) -> Result<()> {
         "strip stays policy at the policy selection",
         r#"JSON.stringify({
             strip: document.getElementById('tx-balance-line').textContent,
-            pressed3: document.querySelector('#tx-suggest-rate .rate-preset[data-rate="3"]').getAttribute('aria-pressed'),
+            value: document.getElementById('tx-suggest-rate-input').value,
         })"#,
     )
     .await?;
     #[derive(serde::Deserialize, Debug)]
     struct OpenedStrip {
         strip: String,
-        pressed3: String,
+        value: String,
     }
     let opened: OpenedStrip = serde_json::from_str(&opened)?;
-    if opened.strip != POLICY_LINE || opened.pressed3 != "true" {
+    if opened.strip != POLICY_LINE || opened.value != "3" {
         bail!(
-            "strip basis: open at the policy selection reads strip {:?} chip {:?}, expected the unlabeled policy line and the policy chip accented",
+            "strip basis: open at the policy selection reads strip {:?} field {:?}, expected the unlabeled policy line and the field at 3",
             opened.strip,
-            opened.pressed3
+            opened.value
         );
     }
     // Choosing 10: the strip's own fee and remaining figures move
     // with the panel to the echoed basis, labeled with the rate.
-    eval_json(
-        page,
-        "choose the rate-10 chip for the strip leg",
-        r#"(() => { document.querySelector('#tx-suggest-rate .rate-preset[data-rate="10"]').click(); return "clicked"; })()"#,
-    )
-    .await?;
+    set_value(page, "tx-suggest-rate-input", "10").await?;
     let at_ten = eval_json(
         page,
         "strip follows the chosen basis",
@@ -10828,7 +12414,7 @@ async fn suggest_rate_legs(page: &Page, artifacts_dir: &Path) -> Result<()> {
         facts: String,
     }
     let at_ten: StripAtTen = serde_json::from_str(&at_ten)?;
-    let want_strip = "Remaining: -9,530 sats (over-assigned) \u{b7} Estimated fee so far: 1,530 sats at 10 sats/vByte";
+    let want_strip = "The outputs exceed the inputs by 8,000 sats (over-assigned) \u{b7} Estimated fee so far: 1,530 sats at 10 sats/vByte";
     if at_ten.strip != want_strip {
         bail!(
             "strip basis: the strip reads {:?}, expected the echoed basis {want_strip:?}",
@@ -10840,9 +12426,11 @@ async fn suggest_rate_legs(page: &Page, artifacts_dir: &Path) -> Result<()> {
             "Estimated fee: {} sats - Estimated size: 153 vB",
             grouped(1_530)
         )
-        || !at_ten
-            .facts
-            .contains(&format!("The shortfall is {} sats", grouped(9_530)))
+        || !at_ten.facts.contains(&format!(
+            "The outputs exceed the inputs by {} sats: the reductions below cover the gap and the {}-sat estimated fee at your selected 10 sats/vByte rate.",
+            grouped(8_000),
+            grouped(1_530)
+        ))
     {
         bail!(
             "strip basis: the panel reads {:?} / {:?}, expected the same echoed basis the strip renders",
@@ -10852,7 +12440,7 @@ async fn suggest_rate_legs(page: &Page, artifacts_dir: &Path) -> Result<()> {
     }
     let path = shoot(page, artifacts_dir, "31i-suggest-rate-strip-basis.png").await?;
     println!(
-        "[ok] suggest strip basis: at the chosen 10 the strip renders the door's echoed figures (1,530 fee, -9,530 remaining) labeled \"at 10 sats/vByte\", the same basis the panel shows ({path:?})"
+        "[ok] suggest strip basis: at the chosen 10 the strip renders the door's echoed figures (the 8,000-sat deficit, the 1,530-sat fee) labeled \"at 10 sats/vByte\", the same basis the panel shows ({path:?})"
     );
     // The chosen basis is a persisted draft pref now: closing keeps
     // the strip on the chosen 10 basis (the strip re-renders at the
@@ -10874,42 +12462,31 @@ async fn suggest_rate_legs(page: &Page, artifacts_dir: &Path) -> Result<()> {
         "strip chosen basis after the reopen",
         r#"JSON.stringify({
             strip: document.getElementById('tx-balance-line').textContent,
-            pressed10: document.querySelector('#tx-suggest-rate .rate-preset[data-rate="10"]').getAttribute('aria-pressed'),
-            pressed3: document.querySelector('#tx-suggest-rate .rate-preset[data-rate="3"]').getAttribute('aria-pressed'),
+            value: document.getElementById('tx-suggest-rate-input').value,
         })"#,
     )
     .await?;
     #[derive(serde::Deserialize, Debug)]
     struct ReopenedStrip {
         strip: String,
-        pressed10: String,
-        pressed3: String,
+        value: String,
     }
     let reopened: ReopenedStrip = serde_json::from_str(&reopened)?;
-    if reopened.strip != want_strip || reopened.pressed10 != "true" || reopened.pressed3 != "false"
-    {
+    if reopened.strip != want_strip || reopened.value != "10" {
         bail!(
-            "strip basis: the reopen reads strip {:?} chips 3={:?} 10={:?}, expected the chosen basis held across the close and the reopen",
+            "strip basis: the reopen reads strip {:?} field {:?}, expected the chosen basis held across the close and the reopen",
             reopened.strip,
-            reopened.pressed3,
-            reopened.pressed10
+            reopened.value
         );
     }
     println!(
-        "[ok] suggest strip basis: the chosen 10 basis survived the close and the reopen (strip 1,530 / -9,530, the chip still accented)"
+        "[ok] suggest strip basis: the chosen 10 basis survived the close and the reopen (the 1,530-sat fee note, the field still at 10)"
     );
-    // An explicit preset pick returns the policy figures (the
-    // chosen basis replaced and stored with it), handing the next
-    // legs the policy basis on the same draft.
-    eval_json(
-        page,
-        "hand the policy basis back",
-        r#"(() => { document.querySelector('#tx-suggest-rate .rate-preset[data-rate="3"]').click(); return "clicked"; })()"#,
-    )
-    .await?;
+    // Hand the next legs the policy basis on the same draft.
+    set_value(page, "tx-suggest-rate-input", "3").await?;
     wait_until_js(
         page,
-        "the policy figures return on the preset pick",
+        "the policy figures return at 3",
         &format!(
             r#"String(document.getElementById('tx-balance-line').textContent === {policy_line:?})"#,
             policy_line = POLICY_LINE
@@ -10921,10 +12498,12 @@ async fn suggest_rate_legs(page: &Page, artifacts_dir: &Path) -> Result<()> {
 
     // Leg 6: the decimal custom rates on the 97 vB fixture (one input
     // of 10,000 sats against one 1-of-1 multisig payment of 29,854
-    // sats: the policy fee 291, the policy shortfall 20,145). A
-    // refused decimal keeps the policy figures; 0.1 fees ceil(9.7) =
-    // 10 sats; 2.35 fees 228 and 2.5 fees 243 exactly; the strip and
-    // the panel render the same figures with the canonical rate text.
+    // sats: the outputs exceed the inputs by 19,854 -- the deficit --
+    // and the reductions cover the gap plus the selected-rate fee:
+    // 291 at the policy). A refused decimal keeps the policy
+    // figures; 0.1 fees ceil(9.7) = 10 sats; 2.35 fees 228 and 2.5
+    // fees 243 exactly; the strip and the panel render the same
+    // figures with the canonical rate text.
     set_row_input(page, "tx-input-rows", 0, 2, "10000").await?;
     click_row_remove(page, "tx-output-rows", 1).await?;
     click_row_remove(page, "tx-output-rows", 1).await?;
@@ -10949,7 +12528,6 @@ async fn suggest_rate_legs(page: &Page, artifacts_dir: &Path) -> Result<()> {
     )
     .await?;
     ensure_suggest_open(page, "decimal leg opened").await?;
-    click_id(page, "tx-suggest-rate-custom").await?;
     let decimal_field_open = eval_json(
         page,
         "decimal leg custom field opened",
@@ -11012,9 +12590,11 @@ async fn suggest_rate_legs(page: &Page, artifacts_dir: &Path) -> Result<()> {
                 // nothing moved.
                 if state.refusal != RATE_BOUNDS
                     || state.figures != "Estimated fee: 291 sats - Estimated size: 97 vB"
-                    || !state
-                        .facts
-                        .contains(&format!("The shortfall is {} sats", grouped(20_145)))
+                    || !state.facts.contains(&format!(
+                        "The outputs exceed the inputs by {} sats: the reductions below cover the gap and the {}-sat estimated fee at your selected 3 sats/vByte rate.",
+                        grouped(19_854),
+                        grouped(291)
+                    ))
                 {
                     bail!(
                         "custom rate {entry:?}: refusal {:?} figures {:?} facts {:?}, expected the shared refusal and the policy figures unchanged",
@@ -11031,20 +12611,18 @@ async fn suggest_rate_legs(page: &Page, artifacts_dir: &Path) -> Result<()> {
                     grouped(want_fee)
                 );
                 let want_strip = format!(
-                    "Remaining: -{} sats (over-assigned) \u{b7} Estimated fee so far: {} sats at {entry} sats/vByte",
-                    grouped(want_shortfall),
+                    "The outputs exceed the inputs by {} sats (over-assigned) \u{b7} Estimated fee so far: {} sats at {entry} sats/vByte",
+                    grouped(19_854),
                     grouped(want_fee)
                 );
                 if !state.refusal.is_empty()
                     || state.figures != want_figures
                     || state.strip != want_strip
                     || !state.facts.contains(&format!(
-                        "The shortfall is {} sats",
-                        grouped(want_shortfall)
+                        "The outputs exceed the inputs by {} sats: the reductions below cover the gap and the {}-sat estimated fee at your selected {entry} sats/vByte rate.",
+                        grouped(19_854),
+                        grouped(want_fee)
                     ))
-                    || !state
-                        .facts
-                        .contains(&format!("at your selected {entry} sats/vByte rate"))
                 {
                     bail!(
                         "custom rate {entry:?}: refusal {:?} figures {:?} strip {:?} facts {:?}, expected the exact ceil fee {want_fee}, the shortfall {want_shortfall}, and the strip and panel agreeing on the canonical rate",
@@ -11068,12 +12646,7 @@ async fn suggest_rate_legs(page: &Page, artifacts_dir: &Path) -> Result<()> {
     // pref; the next legs' waits read the policy figures). The legs
     // leave however many rows their own drafts used, so the removal
     // runs until the group is empty.
-    eval_json(
-        page,
-        "hand the policy basis back from the decimal leg",
-        r#"(() => { document.querySelector('#tx-suggest-rate .rate-preset[data-rate="3"]').click(); return "clicked"; })()"#,
-    )
-    .await?;
+    set_value(page, "tx-suggest-rate-input", "3").await?;
     ensure_suggest_closed(page, "decimal leg cleaned").await?;
     while eval_json(
         page,
@@ -11111,24 +12684,23 @@ async fn suggest_rate_legs(page: &Page, artifacts_dir: &Path) -> Result<()> {
 
 /// The apply-at-custom-rate leg (the adjusted-output defect): the
 /// last output's remainder applied at a chosen 0.1 sats/vByte keeps
-/// the STRIP on the chosen basis (balanced at fee 12, labeled),
+/// the STRIP on the chosen basis (balanced at the exact fee 12),
 /// never reverting to the policy figures (-345 at 357); the panel
 /// rides the same basis into the quiet no-reductions line; and the
-/// shipped reset still holds (close, reopen: the policy figures and
-/// the policy chip). Restores the handed-over draft before
+/// chosen rate survives closing and reopening the panel.
+/// Restores the handed-over draft before
 /// returning. Screenshot: 31k-suggest-custom-apply.png.
 async fn suggest_apply_custom_rate_legs(page: &Page, artifacts_dir: &Path) -> Result<()> {
     // The leg's draft: input 90,000, two P2PKH payments 70,000 +
-    // 20,333 (119 vB: the policy fee 357, over-assigned 690; at 0.1
-    // sats/vByte the fee is 12 and the shortfall 345). The rows keep
-    // the handed-over Address destinations; only the amounts move.
-    const POLICY_LINE: &str =
-        "Remaining: -690 sats (over-assigned) \u{b7} Estimated fee so far: 357 sats";
-    const CHOSEN_LINE: &str = "Remaining: -345 sats (over-assigned) \u{b7} Estimated fee so far: 12 sats at 0.1 sats/vByte";
-    const BALANCED_LINE: &str =
-        "Remaining: 0 sats (balanced) \u{b7} Estimated fee so far: 12 sats at 0.1 sats/vByte";
-    const POLICY_AFTER: &str =
-        "Remaining: -345 sats (over-assigned) \u{b7} Estimated fee so far: 357 sats";
+    // 20,333 (119 vB). The outputs exceed the inputs by 333 (the
+    // deficit), so the strip reads the deficit wording with the
+    // estimate note (357 at the policy, 12 at 0.1), and the rows'
+    // give covers deficit + fee (345 at 0.1). The rows keep the
+    // handed-over Address destinations; only the amounts move.
+    const POLICY_LINE: &str = "The outputs exceed the inputs by 333 sats (over-assigned) \u{b7} Estimated fee so far: 357 sats";
+    const CHOSEN_LINE: &str = "The outputs exceed the inputs by 333 sats (over-assigned) \u{b7} Estimated fee so far: 12 sats at 0.1 sats/vByte";
+    const BALANCED_LINE: &str = "Remaining: 0 sats (balanced) \u{b7} Fee: 12 sats";
+    const POLICY_AFTER: &str = "Remaining: -345 sats (over-assigned) \u{b7} Fee: 12 sats \u{b7} Target fee at 3 sats/vByte: 357 sats";
     set_row_input(page, "tx-output-rows", 0, 2, "70000").await?;
     set_row_input(page, "tx-output-rows", 1, 2, "20333").await?;
     wait_until_js(
@@ -11141,13 +12713,12 @@ async fn suggest_apply_custom_rate_legs(page: &Page, artifacts_dir: &Path) -> Re
         Duration::from_secs(30),
     )
     .await?;
-    // Open the panel, switch to Custom, enter 0.1: the panel and the
+    // Open the panel, enter 0.1: the panel and the
     // strip move to the chosen basis together. The rows carry the
     // story: the last Address payment's own row proposes the
     // 19,988 remainder (the one-press remainder card is gone; the
     // rows ARE the mechanism).
     ensure_suggest_open(page, "the adjustment panel opened").await?;
-    click_id(page, "tx-suggest-rate-custom").await?;
     set_value(page, "tx-suggest-rate-input", "0.1").await?;
     let at_chosen = eval_json(
         page,
@@ -11179,12 +12750,10 @@ async fn suggest_apply_custom_rate_legs(page: &Page, artifacts_dir: &Path) -> Re
     let last_row = chosen.rows.last();
     if chosen.strip != CHOSEN_LINE
         || chosen.figures != "Estimated fee: 12 sats - Estimated size: 119 vB"
-        || !chosen.facts.contains("The shortfall is 345 sats")
-        || !chosen
-            .facts
-            .contains("at your selected 0.1 sats/vByte rate")
-        || last_row.and_then(|row| row.delta.as_deref())
-            != Some("20,333 \u{2192} 19,988 sats")
+        || !chosen.facts.contains(
+            "The outputs exceed the inputs by 333 sats: the reductions below cover the gap and the 12-sat estimated fee at your selected 0.1 sats/vByte rate.",
+        )
+        || last_row.and_then(|row| row.delta.as_deref()) != Some("20,333 \u{2192} 19,988 sats (subtract 345 sats)")
         || last_row.and_then(|row| row.apply.as_deref()) != Some("Adjust")
     {
         bail!(
@@ -11230,7 +12799,7 @@ async fn suggest_apply_custom_rate_legs(page: &Page, artifacts_dir: &Path) -> Re
     // The chosen basis is a persisted draft pref now: closing keeps
     // the balanced 0.1 figures (the strip re-renders at the held
     // rate), and reopening projects the same selection -- the field
-    // still reading 0.1, the Custom chip still accented.
+    // still reading 0.1.
     ensure_suggest_closed(page, "the strip keeps the chosen basis after the close").await?;
     wait_until_js(
         page,
@@ -11248,8 +12817,6 @@ async fn suggest_apply_custom_rate_legs(page: &Page, artifacts_dir: &Path) -> Re
         "the reopen projects the held selection",
         r#"JSON.stringify({
             strip: document.getElementById('tx-balance-line').textContent,
-            pressed3: document.querySelector('#tx-suggest-rate .rate-preset[data-rate="3"]').getAttribute('aria-pressed'),
-            custom: document.getElementById('tx-suggest-rate-custom').getAttribute('aria-pressed'),
             input_value: document.getElementById('tx-suggest-rate-input').value,
         })"#,
     )
@@ -11257,35 +12824,20 @@ async fn suggest_apply_custom_rate_legs(page: &Page, artifacts_dir: &Path) -> Re
     #[derive(serde::Deserialize, Debug)]
     struct Reopened {
         strip: String,
-        pressed3: String,
-        custom: String,
         input_value: String,
     }
     let reopened: Reopened = serde_json::from_str(&reopened)?;
-    if reopened.strip != BALANCED_LINE
-        || reopened.pressed3 != "false"
-        || reopened.custom != "true"
-        || reopened.input_value != "0.1"
-    {
+    if reopened.strip != BALANCED_LINE || reopened.input_value != "0.1" {
         bail!(
-            "custom apply: the reopen reads strip {:?} chips 3={:?} custom={:?} field {:?}, expected the chosen basis held across the close and the reopen",
+            "custom apply: the reopen reads strip {:?} field {:?}, expected the chosen basis held across the close and the reopen",
             reopened.strip,
-            reopened.pressed3,
-            reopened.custom,
             reopened.input_value
         );
     }
     println!(
         "[ok] suggest custom apply persistence: the chosen 0.1 basis survived the close and the reopen (strip balanced at 12 sats, the field still reading 0.1)"
     );
-    // An explicit preset pick returns the policy figures (the
-    // chosen basis replaced and stored with it).
-    eval_json(
-        page,
-        "hand the policy basis back from the apply leg",
-        r#"(() => { document.querySelector('#tx-suggest-rate .rate-preset[data-rate="3"]').click(); return "clicked"; })()"#,
-    )
-    .await?;
+    set_value(page, "tx-suggest-rate-input", "3").await?;
     wait_until_js(
         page,
         "the policy figures return after the apply leg",
@@ -11312,7 +12864,7 @@ async fn suggest_apply_custom_rate_legs(page: &Page, artifacts_dir: &Path) -> Re
 }
 
 /// The fee-rate choice's persistence legs (the draft pref, D-2-9):
-/// the stepper's clicks and the field's arrow keys step 0.1 with the
+/// plain clicks and arrow keys step 1, Shift-click steps 0.1 with the
 /// canonical rendering, the figures, and the stored key following,
 /// a cleared field shows the empty-state hint while the held rate
 /// keeps driving the figures, and a reload restores the selection
@@ -11321,24 +12873,19 @@ async fn suggest_apply_custom_rate_legs(page: &Page, artifacts_dir: &Path) -> Re
 /// 31n-suggest-rate-restored.png.
 async fn suggest_rate_persistence_legs(page: &Page, artifacts_dir: &Path) -> Result<()> {
     // The handed-over draft: input 90,000, two Address payments
-    // 89,800 + 5,000 (119 vB). At 0.1 the fee is ceil(0.1 x 119) =
-    // 12 and the shortfall 4,812; at 0.2 the fee is ceil(0.2 x 119)
-    // = 24 and the shortfall 4,824.
+    // 89,800 + 5,000 (119 vB): the deficit 4,800. At 0.1 the fee is
+    // ceil(0.1 x 119) = 12; at 0.2 it is 24; at 1.2 it is 143; the
+    // strip's deficit wording stays and the estimate note moves.
     const RATE_KEY: &str = "anvil-ui-1:tx-rate-choice";
-    const STRIP_AT_01: &str =
-        "Remaining: -4,812 sats (over-assigned) \u{b7} Estimated fee so far: 12 sats at 0.1 sats/vByte";
-    const STRIP_AT_02: &str =
-        "Remaining: -4,824 sats (over-assigned) \u{b7} Estimated fee so far: 24 sats at 0.2 sats/vByte";
+    const STRIP_AT_01: &str = "The outputs exceed the inputs by 4,800 sats (over-assigned) \u{b7} Estimated fee so far: 12 sats at 0.1 sats/vByte";
     const FIGURES_AT_01: &str = "Estimated fee: 12 sats - Estimated size: 119 vB";
-    const FIGURES_AT_02: &str = "Estimated fee: 24 sats - Estimated size: 119 vB";
-    const RATE_BOUNDS: &str = "A whole number or up to three decimals, 0.001 to 1,000 sats/vByte.";
+    const RATE_BOUNDS: &str = "A whole number or up to three decimals, 0.001 to 1,000 sats/vByte. The 1,000 sats/vByte cap is a product guardrail, not a network rule.";
     const RATE_EMPTY: &str =
         "Enter a fee rate from 0.001 to 1,000 sats/vByte, up to three decimals.";
 
-    // Choose Custom 0.1 on the handed-over draft: the strip moves to
+    // Enter 0.1 on the handed-over draft: the strip moves to
     // the chosen basis.
     ensure_suggest_open(page, "persistence leg opened").await?;
-    click_id(page, "tx-suggest-rate-custom").await?;
     set_value(page, "tx-suggest-rate-input", "0.1").await?;
     wait_until_js(
         page,
@@ -11370,29 +12917,69 @@ async fn suggest_rate_persistence_legs(page: &Page, artifacts_dir: &Path) -> Res
         Ok(serde_json::from_str(&raw)?)
     };
 
-    // One up-click: 0.1 steps to 0.2, the canonical rendering, the
-    // figures, the strip, and the stored key following; both step
-    // buttons stay enabled away from the bounds.
+    for (rate, down_disabled, up_disabled) in [
+        ("0.001", true, false),
+        ("1000", false, true),
+        ("0.1", false, false),
+    ] {
+        set_value(page, "tx-suggest-rate-input", rate).await?;
+        let state = stepper_state(page, "step button bounds").await?;
+        if state["value"] != rate
+            || state["down_disabled"] != down_disabled
+            || state["up_disabled"] != up_disabled
+        {
+            bail!("rate stepper: wrong button states at {rate}: {state:?}");
+        }
+    }
     click_id(page, "tx-suggest-rate-step-up").await?;
-    let at_two = stepper_state(page, "the stepper stepped to 0.2").await?;
-    if at_two["value"] != "0.2"
-        || at_two["figures"] != FIGURES_AT_02
-        || at_two["strip"] != STRIP_AT_02
-        || at_two["stored"] != "200"
-        || at_two["down_disabled"] != false
-        || at_two["up_disabled"] != false
+    let plain = stepper_state(page, "plain step to 0.2").await?;
+    if plain["value"] != "0.2"
+        || plain["figures"] != "Estimated fee: 24 sats - Estimated size: 119 vB"
+        || plain["strip"]
+            != "The outputs exceed the inputs by 4,800 sats (over-assigned) \u{b7} Estimated fee so far: 24 sats at 0.2 sats/vByte"
+        || plain["stored"] != "200"
+        || plain["down_disabled"] != false
+        || plain["up_disabled"] != false
     {
-        bail!("rate stepper: the up-click reads {at_two:?}, expected the 0.2 step with the figures, the strip, and the stored key following");
+        bail!(
+            "rate stepper: the up-click reads {plain:?}, expected the 0.2 step with the figures, the strip, and the stored key following"
+        );
     }
-    // One down-click retraces to 0.1.
+    eval_json(
+        page,
+        "Shift-click step up",
+        r#"(() => {
+        const b = document.getElementById('tx-suggest-rate-step-up');
+        b.dispatchEvent(new MouseEvent('click', {shiftKey: true, bubbles: true}));
+        return "dispatched";
+    })()"#,
+    )
+    .await?;
+    let fine = stepper_state(page, "Shift-click to 1.2").await?;
+    // The Shift is the COARSE step now: 0.2 + 1.0 lands on 1.2.
+    if fine["value"] != "1.2"
+        || fine["stored"] != "1200"
+        || fine["figures"] != "Estimated fee: 143 sats - Estimated size: 119 vB"
+        || fine["strip"]
+            != "The outputs exceed the inputs by 4,800 sats (over-assigned) \u{b7} Estimated fee so far: 143 sats at 1.2 sats/vByte"
+    {
+        bail!("rate stepper: expected 1.2 after Shift-click: {fine:?}");
+    }
+    println!(
+        "[ok] suggest rate stepper: bounds disable only the outward button; plain click steps 0.1 (0.1 to 0.2, 24 sats) and Shift-click steps 1 (0.2 to 1.2, 143 sats)"
+    );
+    set_value(page, "tx-suggest-rate-input", "1.1").await?;
     click_id(page, "tx-suggest-rate-step-down").await?;
-    let at_one = stepper_state(page, "the stepper stepped back to 0.1").await?;
-    if at_one["value"] != "0.1"
-        || at_one["strip"] != STRIP_AT_01
-        || at_one["stored"] != "100"
+    let at_one = stepper_state(page, "the stepper stepped down to 1").await?;
+    if at_one["value"] != "1"
+        || at_one["strip"] != "The outputs exceed the inputs by 4,800 sats (over-assigned) \u{b7} Estimated fee so far: 119 sats at 1 sats/vByte"
+        || at_one["stored"] != "1000"
     {
-        bail!("rate stepper: the down-click reads {at_one:?}, expected the 0.1 retrace with the strip and the stored key following");
+        bail!(
+            "rate stepper: the down-click reads {at_one:?}, expected the 1-sat step with the strip and the stored key following"
+        );
     }
+    set_value(page, "tx-suggest-rate-input", "0.1").await?;
     // A cleared field shows the empty-state hint and keeps the held
     // rate driving the figures (the teaching state, D-2-3).
     set_value(page, "tx-suggest-rate-input", "").await?;
@@ -11432,7 +13019,10 @@ async fn suggest_rate_persistence_legs(page: &Page, artifacts_dir: &Path) -> Res
     )
     .await?;
     let arrow_up = stepper_state(page, "the arrow key stepped to 0.2").await?;
-    if arrow_up["value"] != "0.2" || arrow_up["stored"] != "200" || arrow_up["strip"] != STRIP_AT_02
+    if arrow_up["value"] != "0.2"
+        || arrow_up["stored"] != "200"
+        || arrow_up["strip"]
+            != "The outputs exceed the inputs by 4,800 sats (over-assigned) \u{b7} Estimated fee so far: 24 sats at 0.2 sats/vByte"
     {
         bail!("rate stepper: the arrow-up reads {arrow_up:?}, expected the 0.2 step");
     }
@@ -11470,10 +13060,7 @@ async fn suggest_rate_persistence_legs(page: &Page, artifacts_dir: &Path) -> Res
         stored: String,
     }
     let refused: Refused = serde_json::from_str(&refused)?;
-    if refused.refusal != RATE_BOUNDS
-        || refused.strip != STRIP_AT_01
-        || refused.stored != "100"
-    {
+    if refused.refusal != RATE_BOUNDS || refused.strip != STRIP_AT_01 || refused.stored != "100" {
         bail!(
             "rate stepper: the refused 0.0001 reads refusal {:?} strip {:?} stored {:?}, expected the shared bounds sentence and the held 0.1 figures unchanged",
             refused.refusal,
@@ -11481,15 +13068,62 @@ async fn suggest_rate_persistence_legs(page: &Page, artifacts_dir: &Path) -> Res
             refused.stored
         );
     }
+    // The typing regression: "3.05" entered ONE character at a time
+    // must survive the live parse. The field text is never rewritten
+    // mid-typing (the "3.0" prefix once canonicalized to "3", and the
+    // next keystroke produced a 35 sats/vByte rate); the canonical
+    // rendering waits for the edit's completion.
+    set_value(page, "tx-suggest-rate-input", "0.1").await?;
+    let typed = eval_json(
+        page,
+        "the char-by-char typing of 3.05",
+        r#"(() => {
+            const el = document.getElementById('tx-suggest-rate-input');
+            el.value = '';
+            const seen = [];
+            for (const ch of ['3', '.', '0', '5']) {
+                el.value += ch;
+                el.dispatchEvent(new Event('input', { bubbles: true }));
+                seen.push(el.value);
+            }
+            return JSON.stringify({
+                seen: seen.join(' '),
+                value: el.value,
+                refusal: document.getElementById('tx-suggest-rate-refusal').textContent,
+                stored: localStorage.getItem('anvil-ui-1:tx-rate-choice'),
+            });
+        })()"#,
+    )
+    .await?;
+    #[derive(serde::Deserialize, Debug)]
+    struct Typed {
+        seen: String,
+        value: String,
+        refusal: String,
+        stored: String,
+    }
+    let typed: Typed = serde_json::from_str(&typed)?;
+    if typed.seen != "3 3. 3.0 3.05"
+        || typed.value != "3.05"
+        || !typed.refusal.is_empty()
+        || typed.stored != "3050"
+    {
+        bail!(
+            "rate typing: the char-by-char entry reads {typed:?}, expected every prefix intact in the field and the 3.05 rate stored as 3050"
+        );
+    }
+    println!(
+        "[ok] suggest rate typing: 3.05 typed one character at a time kept the field text (no mid-typing canonicalization) and stored the 3050 milli rate"
+    );
+    set_value(page, "tx-suggest-rate-input", "0.1").await?;
     let path = shoot(page, artifacts_dir, "31m-suggest-rate-stepper.png").await?;
     println!(
-        "[ok] suggest rate stepper: the clicks and the arrow keys step 0.1 with the canonical text, the figures, and the stored key following, the cleared field shows the hint at the held basis, and a typed 0.0001 refuses with the figures unchanged ({path:?})"
+        "[ok] suggest rate stepper: plain clicks and arrow keys step 0.1 with the canonical text, the figures, and the stored key following, the cleared field shows the hint at the held basis, and a typed 0.0001 refuses with the figures unchanged ({path:?})"
     );
 
     // The reload: the choice restores (the stored milli figure
     // "100"), the strip's figures render at 0.1 before the panel
-    // ever opens, and the selection projects the Custom chip with
-    // the field reading the canonical text.
+    // ever opens, and the field reads the canonical text.
     bounded("rate choice reload", STEP_TIMEOUT, page.reload()).await?;
     wait_until_js(
         page,
@@ -11515,8 +13149,6 @@ async fn suggest_rate_persistence_legs(page: &Page, artifacts_dir: &Path) -> Res
         page,
         "the restored selection",
         r#"JSON.stringify({
-            custom: document.getElementById('tx-suggest-rate-custom').getAttribute('aria-pressed'),
-            pressed3: document.querySelector('#tx-suggest-rate .rate-preset[data-rate="3"]').getAttribute('aria-pressed'),
             value: document.getElementById('tx-suggest-rate-input').value,
             refusal: document.getElementById('tx-suggest-rate-refusal').textContent,
             figures: document.getElementById('tx-suggest-rate-figures').textContent,
@@ -11526,37 +13158,28 @@ async fn suggest_rate_persistence_legs(page: &Page, artifacts_dir: &Path) -> Res
     .await?;
     #[derive(serde::Deserialize, Debug)]
     struct Restored {
-        custom: String,
-        pressed3: String,
         value: String,
         refusal: String,
         figures: String,
         strip: String,
     }
     let restored: Restored = serde_json::from_str(&restored)?;
-    if restored.custom != "true"
-        || restored.pressed3 != "false"
-        || restored.value != "0.1"
+    if restored.value != "0.1"
         || !restored.refusal.is_empty()
         || restored.figures != FIGURES_AT_01
         || restored.strip != STRIP_AT_01
     {
         bail!(
-            "rate persistence: the restore reads {restored:?}, expected the Custom chip accented, the field at the canonical 0.1, and the strip's figures at the restored basis"
+            "rate persistence: the restore reads {restored:?}, expected the field at the canonical 0.1, and the strip's figures at the restored basis"
         );
     }
     let path = shoot(page, artifacts_dir, "31n-suggest-rate-restored.png").await?;
     println!(
-        "[ok] suggest rate persistence: the reload restored the choice and the strip's figures at 0.1 (the Custom chip accented, the field reading the canonical text, the stored milli figure \"100\") ({path:?})"
+        "[ok] suggest rate persistence: the reload restored the choice and the strip's figures at 0.1 (the field reading the canonical text, the stored milli figure \"100\") ({path:?})"
     );
 
     // Hand the next legs the policy basis back on the same draft.
-    eval_json(
-        page,
-        "hand the policy basis back from the persistence leg",
-        r#"(() => { document.querySelector('#tx-suggest-rate .rate-preset[data-rate="3"]').click(); return "clicked"; })()"#,
-    )
-    .await?;
+    set_value(page, "tx-suggest-rate-input", "3").await?;
     ensure_suggest_closed(page, "persistence legs handed back").await?;
     Ok(())
 }

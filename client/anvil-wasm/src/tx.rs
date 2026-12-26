@@ -174,7 +174,7 @@ fn edit_report(outcome: &anvil_core::EditOutcome, what: &str) -> InspectionRepor
     )];
     for invalidated in &view.invalidated_inputs {
         rows.push(Row::text(
-            format!("Input {} invalidated", invalidated.input),
+            format!("Input #{} invalidated", invalidated.input),
             invalidated.reason.clone(),
         ));
     }
@@ -210,6 +210,64 @@ fn edit_report(outcome: &anvil_core::EditOutcome, what: &str) -> InspectionRepor
 /// Decodes a raw transaction from hex into the full decode report.
 pub fn tx_decode_typed(tx_hex: &str) -> Result<anvil_core::DecodeReport, WasmError> {
     decode_hex(tx_hex).map_err(WasmError::rejected)
+}
+
+/// The loaded transaction's own per-input spend facts: for each
+/// input, the serialized spend weight its scriptsig and witness
+/// actually carry (the scriptsig at 4x, the witness at 1x), with the
+/// witness marker+flag's 2 wu charged to the FIRST witness-carrying
+/// input - so the weights' sum is the loaded transaction's exact
+/// spend cost. The edited draft's estimate reads these as FACTS: an
+/// input kind whose spend size is unknowable from the prevout script
+/// alone (P2SH, P2WSH, script-path taproot) still sizes exactly as
+/// the loaded transaction did.
+pub fn tx_input_spend_weights_typed(tx_hex: &str) -> Result<Vec<u64>, WasmError> {
+    let report = decode_hex(tx_hex).map_err(WasmError::rejected)?;
+    let mut weights = Vec::with_capacity(report.inputs.len());
+    let mut marker_spent = false;
+    let tx_is_segwit = report
+        .inputs
+        .iter()
+        .any(|input| !input.witness_items.is_empty());
+    for input in &report.inputs {
+        // The cost is relative to the script-less form the draft's
+        // skeleton assembles (the empty scriptsig's one-byte varint
+        // is already there): an empty scriptsig costs nothing beyond
+        // it; a non-empty one costs its bytes plus the varint's own
+        // growth past one byte (a scriptsig of 253+ bytes widens it
+        // to three).
+        let scriptsig_len = input.script_sig_hex.len() / 2;
+        let mut weight = if scriptsig_len == 0 {
+            0
+        } else {
+            let varint_bytes = if scriptsig_len < 253 { 1 } else { 3 };
+            4 * u64::try_from(scriptsig_len + varint_bytes - 1)
+                .map_err(|_| WasmError::msg("the input's spend weight overflows"))?
+        };
+        // In a segwit transaction EVERY input serializes a witness
+        // stack: a legacy input's empty stack still costs the one
+        // item-count byte.
+        if tx_is_segwit && input.witness_items.is_empty() {
+            weight += 1;
+        }
+        if !input.witness_items.is_empty() {
+            weight += 1;
+            for item in &input.witness_items {
+                // The item's length varint widens to three bytes from
+                // 253 (a script-path taproot's script item does).
+                let item_len = item.len() / 2;
+                let len_varint = if item_len < 253 { 1 } else { 3 };
+                weight += u64::try_from(len_varint + item_len)
+                    .map_err(|_| WasmError::msg("the witness item's cost overflows"))?;
+            }
+            if !marker_spent {
+                weight += 2;
+                marker_spent = true;
+            }
+        }
+        weights.push(weight);
+    }
+    Ok(weights)
 }
 
 /// Walks the raw bytes and reports every field's offset and length.
@@ -299,7 +357,7 @@ pub fn authorization_rows(
     ];
     let mut total = 0_u64;
     for (i, output) in tx.output.iter().enumerate() {
-        let label = format!("Output {i} recipient");
+        let label = format!("Output #{i} recipient");
         rows.push(
             match bitcoin::Address::from_script(
                 &output.script_pubkey,
@@ -314,10 +372,10 @@ pub fn authorization_rows(
             .checked_add(sats)
             .ok_or_else(|| WasmError::msg("Output total overflow."))?;
         rows.push(Row::hex(
-            format!("Output {i} script"),
+            format!("Output #{i} script"),
             output.script_pubkey.as_bytes().as_hex().to_string(),
         ));
-        rows.push(Row::sats(format!("Output {i} (sats)"), sats));
+        rows.push(Row::sats(format!("Output #{i} (sats)"), sats));
     }
     rows.push(Row::sats("Total outputs (sats)", total));
     let values: Vec<_> = prevouts
@@ -620,7 +678,7 @@ pub fn tx_replay_mark_typed(
 /// input 0, the first output is vout 0; the displayed index IS the
 /// protocol index everywhere).
 pub fn human_index_label(noun: &str, index: usize) -> String {
-    format!("{noun} {index}")
+    format!("{noun} #{index}")
 }
 
 /// The decode report as an inspection report (D-2-4).
@@ -677,7 +735,13 @@ pub fn tx_decode_report(
         rows: vec![
             Row::text("TXID", report.txid.to_string()),
             Row::text("WTXID", report.wtxid.to_string()),
-            Row::number("Version", i64::from(report.version.0) as u64),
+            // The wire's own bits: the version is a 4-byte little-endian
+            // value on the wire; the display names it exactly, even for
+            // the non-standard values an i32 read renders negative.
+            Row::number(
+                "Version",
+                u64::from(u32::from_le_bytes(report.version.0.to_le_bytes())),
+            ),
             Row::text("Lock time", report.locktime.to_consensus_u32().to_string()),
             Row::number("Total size (bytes)", widen(report.total_size)),
             Row::number("Stripped size (bytes)", widen(report.stripped_size)),
@@ -1316,7 +1380,7 @@ pub fn prevout_rows(prevouts: &[Option<TxOutSpec>]) -> Vec<Row> {
     prevouts
         .iter()
         .enumerate()
-        .map(|(index, spec)| prevout_row(format!("Input {index} previous output"), spec))
+        .map(|(index, spec)| prevout_row(format!("Input #{index} previous output"), spec))
         .collect()
 }
 

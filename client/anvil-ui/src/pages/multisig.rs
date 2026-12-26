@@ -214,9 +214,10 @@ fn create(doc: &Document) {
     };
     let profile_id = chain_profile_id(doc);
 
-    // The threshold's checks run here so their failures focus the
-    // threshold field; the engine's door repeats them for its own
-    // callers.
+    // The threshold's checks run through the engine's pure refusal
+    // (the typed verdict over the participant count); the page maps
+    // each refusal to the control it corrects (D-2-6). The engine's
+    // door repeats the checks for its own callers.
     let threshold = match u64_of(doc, "multisig-threshold", "Required signatures", 1..=16) {
         Ok(value) => value,
         Err(error) => {
@@ -229,32 +230,28 @@ fn create(doc: &Document) {
             );
         }
     };
-    let over = match usize::try_from(threshold) {
-        Ok(count) => count > keys.len(),
-        Err(_) => true,
-    };
-    if keys.is_empty() {
-        // The add control IS the corrective action: it gets the focus
-        // (D-2-6; a focusable control where the rows would be).
+    if let Some(refusal) = anvil_wasm::build::threshold_refusal_typed(threshold, keys.len()) {
+        // The focus map: each refusal's control and corrective
+        // sentence; the sentence itself is the refusal's own detail.
+        let (offending_field, corrective) = match &refusal {
+            anvil_wasm::build::ThresholdRefusal::NoKeys => (
+                "multisig-add-key",
+                "Add one key row per participant and enter each hexadecimal public key, then create again.",
+            ),
+            anvil_wasm::build::ThresholdRefusal::Impossible {
+                required: _,
+                key_count: _,
+            } => (
+                "multisig-threshold",
+                "Lower the threshold or add a key, then create again.",
+            ),
+        };
         return fail(
             doc,
             "multisig",
-            "multisig-add-key",
-            "Add one key row per participant and enter each hexadecimal public key, then create again.",
-            &WasmError::msg("a multisig needs at least one participant key"),
-        );
-    }
-    if threshold == 0 || over {
-        let error = WasmError::msg(format!(
-            "{threshold} signatures cannot be required from {} keys. Lower the threshold or add a key.",
-            keys.len()
-        ));
-        return fail(
-            doc,
-            "multisig",
-            "multisig-threshold",
-            "Lower the threshold or add a key, then create again.",
-            &error,
+            offending_field,
+            corrective,
+            &WasmError::msg(refusal.detail()),
         );
     }
 

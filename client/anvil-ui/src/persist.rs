@@ -161,6 +161,7 @@ pub fn restore_seed_tab() -> Option<String> {
 /// There is no secret variant to reach for.
 enum Control {
     Value,
+    Destination,
     /// A public-KEY field: persistence rides the parse boundary (the
     /// round-19 secret-persistence fix; see the module doc). The
     /// variant carries the parse the value must pass, so a key-shaped
@@ -322,7 +323,7 @@ const FIELDS: &[Field] = &[
     },
     Field {
         id: "tx-fill-endpoint",
-        control: Control::Value,
+        control: Control::Destination,
     },
     // -- Verify (the WIF twin `verify-data-secret` is absent: secret)
     // The Data field is KIND-AWARE (Control::VerifyData, the round-21
@@ -383,7 +384,7 @@ const FIELDS: &[Field] = &[
     },
     Field {
         id: "broadcast-node",
-        control: Control::Value,
+        control: Control::Destination,
     },
     // -- Analysis
     Field {
@@ -528,7 +529,8 @@ pub fn row_groups() -> Vec<&'static crate::rows::GroupSpec> {
         .iter()
         .filter_map(|field| match field.control {
             Control::Rows(spec) => Some(spec),
-            Control::Value
+            Control::Destination
+            | Control::Value
             | Control::PublicKey(_)
             | Control::VerifyData
             | Control::TxLoad
@@ -741,6 +743,13 @@ pub fn prune_unparsed_public_keys() -> usize {
             continue;
         };
         match field.control {
+            Control::Destination => {
+                if let Ok(Some(stored)) = storage.get_item(&key)
+                    && !anvil_wasm::network::destination_url_shape(&stored)
+                {
+                    storage.remove_item(&key).ok();
+                }
+            }
             Control::PublicKey(shape) => {
                 let Ok(Some(stored)) = storage.get_item(&key) else {
                     continue;
@@ -890,6 +899,7 @@ pub fn save_all(doc: &Document) {
                 current_profile(doc),
             ),
             Control::TxLoad => tx_load_parses_public(&value),
+            Control::Destination => anvil_wasm::network::destination_url_shape(&value),
             Control::Value | Control::Choice(_) | Control::LoadNotice | Control::Rows(_) => true,
         };
         let stored = if parsed_public {
@@ -918,9 +928,11 @@ pub fn save_all(doc: &Document) {
 /// visible text, or the row group's encoding.
 fn field_value(doc: &Document, field: &Field) -> String {
     match field.control {
-        Control::Value | Control::PublicKey(_) | Control::VerifyData | Control::TxLoad => {
-            read_value(doc, field.id)
-        }
+        Control::Destination
+        | Control::Value
+        | Control::PublicKey(_)
+        | Control::VerifyData
+        | Control::TxLoad => read_value(doc, field.id),
         // The choice's value: the checked radio's id from the
         // group's known set. Nothing checked (or a radio outside
         // the set, which the shipped markup cannot produce) reads
@@ -967,6 +979,11 @@ fn restore(doc: &Document) {
         match field.control {
             Control::Value | Control::PublicKey(_) | Control::VerifyData | Control::TxLoad => {
                 set_value(doc, field.id, &raw)
+            }
+            Control::Destination => {
+                if anvil_wasm::network::destination_url_shape(&raw) {
+                    set_value(doc, field.id, &raw);
+                }
             }
             // The choice: a known radio id restores (the change
             // dispatches so the pages' own listeners follow the
@@ -1031,9 +1048,11 @@ pub fn on_profile_changed(doc: &Document) {
                     element::<HtmlInputElement>(doc, default).set_checked(true);
                 }
             }
-            Control::Value | Control::PublicKey(_) | Control::VerifyData | Control::TxLoad => {
-                set_value(doc, field.id, &read_value(doc, field.id))
-            }
+            Control::Value
+            | Control::PublicKey(_)
+            | Control::VerifyData
+            | Control::TxLoad
+            | Control::Destination => set_value(doc, field.id, &read_value(doc, field.id)),
         }
     }
     RESTORING.store(false, Ordering::Relaxed);
@@ -1159,7 +1178,11 @@ pub fn draft_items(doc: &Document) -> Vec<DraftItem> {
                     continue;
                 }
             }
-            Control::Value | Control::PublicKey(_) | Control::VerifyData | Control::TxLoad => (),
+            Control::Destination
+            | Control::Value
+            | Control::PublicKey(_)
+            | Control::VerifyData
+            | Control::TxLoad => (),
         }
         items.push(DraftItem {
             page: page_of(doc, field.id),
@@ -1512,7 +1535,8 @@ mod tests {
             .iter()
             .filter_map(|field| match field.control {
                 super::Control::PublicKey(_) => Some(field.id),
-                super::Control::Value
+                super::Control::Destination
+                | super::Control::Value
                 | super::Control::VerifyData
                 | super::Control::TxLoad
                 | super::Control::LoadNotice
@@ -1531,7 +1555,8 @@ mod tests {
             .iter()
             .filter_map(|field| match field.control {
                 super::Control::VerifyData => Some(field.id),
-                super::Control::Value
+                super::Control::Destination
+                | super::Control::Value
                 | super::Control::PublicKey(_)
                 | super::Control::TxLoad
                 | super::Control::LoadNotice
@@ -1554,7 +1579,8 @@ mod tests {
             .iter()
             .filter_map(|field| match field.control {
                 super::Control::TxLoad => Some(field.id),
-                super::Control::Value
+                super::Control::Destination
+                | super::Control::Value
                 | super::Control::PublicKey(_)
                 | super::Control::VerifyData
                 | super::Control::LoadNotice

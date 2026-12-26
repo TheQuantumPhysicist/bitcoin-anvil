@@ -21,6 +21,8 @@
 use crate::dom::{element, listen};
 use crate::report_view::{render, render_error};
 use anvil_wasm::report::{Badge, BadgeKind, InspectionReport, Row, Verdict};
+use anvil_wasm::seed::qr::SeedQrSource;
+use std::sync::atomic::{AtomicU32, Ordering};
 use wasm_bindgen::JsCast;
 use web_sys::{
     Document, HtmlButtonElement, HtmlCanvasElement, HtmlElement, HtmlInputElement,
@@ -29,6 +31,28 @@ use web_sys::{
 
 /// The SVG namespace (the QR figure is the page's only SVG).
 const SVG_NS: &str = "http://www.w3.org/2000/svg";
+
+static IMPORT_REVISION: AtomicU32 = AtomicU32::new(0);
+
+pub fn advance_import() -> u32 {
+    IMPORT_REVISION
+        .fetch_add(1, Ordering::Relaxed)
+        .wrapping_add(1)
+}
+
+fn current_import(ticket: u32) -> bool {
+    ticket == IMPORT_REVISION.load(Ordering::Relaxed)
+}
+
+#[test]
+fn a_new_import_or_reset_invalidates_pending_images() {
+    let older = advance_import();
+    let newer = advance_import();
+    assert!(!current_import(older));
+    assert!(current_import(newer));
+    advance_import();
+    assert!(!current_import(newer));
+}
 
 pub fn wire(doc: &Document) {
     // The card's reveal toggle: show renders the matrix for the
@@ -51,12 +75,15 @@ pub fn wire(doc: &Document) {
         move |_: web_sys::Event| {
             let doc = doc_handle.clone();
             if revealed(&doc) {
-                // Deliberately discarded: this listener has no user
-                // surface for a re-render failure (the reveal holds
-                // its own last-good matrix); the selection change
-                // alone cannot invalidate a rendered card.
-                render_revealed(&doc).ok();
+                show_reveal(&doc);
             }
+        },
+    );
+    listen(
+        &element::<HtmlInputElement>(doc, "seed-qr-import-payload"),
+        "input",
+        |_: web_sys::Event| {
+            advance_import();
         },
     );
     // The import's load button: the paste payload through the chain.
@@ -82,16 +109,15 @@ pub fn wire(doc: &Document) {
 }
 
 /// The card's sync pass: the card shows exactly when the page holds
-/// words (either mode). The import's state is NOT cleared here: a
+/// a valid mnemonic (either mode). The import's state is NOT cleared here: a
 /// delegated input event fires for every keystroke in the paste
 /// field itself, so a words-absent clear would wipe the draft being
 /// typed. The import state's transitions belong to their owners:
 /// the successful load, reset_downstream, and re_mask_secrets.
 /// Called from the workbench's sync.
-pub fn sync_qr(doc: &Document) {
-    let words_present = super::current_words(doc).is_some();
-    element::<HtmlElement>(doc, "seed-qr-card").set_hidden(!words_present);
-    if !words_present {
+pub fn sync_qr(doc: &Document, live: bool) {
+    element::<HtmlElement>(doc, "seed-qr-card").set_hidden(!live);
+    if !live {
         clear_reveal(doc);
     }
 }
@@ -100,6 +126,9 @@ pub fn sync_qr(doc: &Document) {
 /// figure drops, the button resets. The variant choice stays (it is
 /// not a secret).
 pub fn clear_reveal(doc: &Document) {
+    let verdict = element::<HtmlElement>(doc, "seed-qr-reveal-verdict");
+    verdict.set_text_content(None);
+    verdict.set_hidden(true);
     let figure = element::<HtmlElement>(doc, "seed-qr-figure");
     figure.set_text_content(None);
     figure.set_hidden(true);
@@ -110,6 +139,7 @@ pub fn clear_reveal(doc: &Document) {
 /// them): the paste field's and the file input's values, plus the
 /// slot's verdict. The next successful load re-renders it.
 pub fn clear_import(doc: &Document) {
+    advance_import();
     element::<HtmlInputElement>(doc, "seed-qr-import-payload").set_value("");
     element::<HtmlInputElement>(doc, "seed-qr-import-file").set_value("");
     let slot = element::<HtmlElement>(doc, "seed-qr-import-verdict");
@@ -132,8 +162,26 @@ fn toggle_reveal(doc: &Document) {
         clear_reveal(doc);
         return;
     }
-    render_revealed(doc).ok();
-    element::<HtmlButtonElement>(doc, "seed-qr-reveal").set_text_content(Some("Hide Seed QR"));
+    show_reveal(doc);
+}
+
+fn show_reveal(doc: &Document) {
+    clear_reveal(doc);
+    match render_revealed(doc) {
+        Ok(()) => element::<HtmlButtonElement>(doc, "seed-qr-reveal")
+            .set_text_content(Some("Hide Seed QR")),
+        Err(refusal) => {
+            let slot = element::<HtmlElement>(doc, "seed-qr-reveal-verdict");
+            render_error(
+                &slot,
+                &refusal.to_string(),
+                "Check the mnemonic and the selected QR format, then try again.",
+                None,
+            );
+            slot.set_hidden(false);
+            slot.set_class_name("fill-report");
+        }
+    }
 }
 
 /// Renders the revealed QR from the current words: the door builds
@@ -141,9 +189,7 @@ fn toggle_reveal(doc: &Document) {
 /// dark modules (no canvas), a white tile keeps it scannable in any
 /// theme.
 fn render_revealed(doc: &Document) -> Result<(), anvil_wasm::seed::qr::SeedQrRefusal> {
-    let Some(words) = super::current_words(doc) else {
-        return Ok(());
-    };
+    let words = super::current_words(doc).unwrap_or_default();
     let variant: anvil_wasm::seed::qr::SeedQrVariant =
         element::<HtmlSelectElement>(doc, "seed-qr-variant")
             .value()
@@ -200,10 +246,12 @@ fn render_revealed(doc: &Document) -> Result<(), anvil_wasm::seed::qr::SeedQrRef
 /// the decoded-form report renders after the words' own invalidation
 /// has run. On refusal the honest report renders in the slot.
 fn load_pasted_payload(doc: &Document) {
+    advance_import();
     let payload_field = element::<HtmlInputElement>(doc, "seed-qr-import-payload");
     let payload = payload_field.value();
-    let Ok(decoded) = anvil_wasm::seed::qr::decode_seed_qr_typed(&payload) else {
-        return render_import_refusal(doc);
+    let decoded = match anvil_wasm::seed::qr::decode_seed_qr_typed(&payload) {
+        Ok(decoded) => decoded,
+        Err(refusal) => return render_import_refusal(doc, &refusal.to_string()),
     };
     element::<HtmlInputElement>(doc, "seed-import-words")
         .set_value(&decoded.mnemonic_words.join(" "));
@@ -217,23 +265,29 @@ fn load_pasted_payload(doc: &Document) {
 /// flatten to the luminance plane (alpha over white), and the engine
 /// door runs the QR detector plus the same decode chain.
 fn load_image_payload(doc: &Document) {
+    let ticket = advance_import();
     let Some(file) = element::<HtmlInputElement>(doc, "seed-qr-import-file")
         .files()
         .and_then(|list| list.item(0))
     else {
         return;
     };
-    let window = web_sys::window().expect("the window exists");
-    let doc_handle = doc.clone();
+    let Some(promise) =
+        web_sys::window().and_then(|window| window.create_image_bitmap_with_blob(&file).ok())
+    else {
+        return render_image_refusal(
+            doc,
+            "The browser refused to decode this image. Try a PNG or JPEG, or paste the payload instead.",
+        );
+    };
+    let doc = doc.clone();
     wasm_bindgen_futures::spawn_local(async move {
-        let doc = doc_handle;
-        let promise = window
-            .create_image_bitmap_with_blob(&file)
-            .expect("createImageBitmap exists on the window");
-        let bitmap = match wasm_bindgen_futures::JsFuture::from(promise).await {
-            Ok(value) => value
-                .dyn_into::<web_sys::ImageBitmap>()
-                .expect("createImageBitmap resolves to an ImageBitmap"),
+        let result = wasm_bindgen_futures::JsFuture::from(promise).await;
+        if !current_import(ticket) {
+            return;
+        }
+        let bitmap = match result.and_then(|value| value.dyn_into::<web_sys::ImageBitmap>()) {
+            Ok(bitmap) => bitmap,
             Err(_) => {
                 return render_image_refusal(
                     &doc,
@@ -246,11 +300,16 @@ fn load_image_payload(doc: &Document) {
         // not survive a megapixel plane crossing to the detector).
         let (scaled_w, scaled_h) =
             anvil_wasm::seed::qr::downscaled_dimensions(bitmap.width(), bitmap.height());
-        let canvas: HtmlCanvasElement = doc
+        let Some(canvas) = doc
             .create_element("canvas")
-            .expect("a canvas creates")
-            .dyn_into()
-            .expect("a canvas is a canvas");
+            .ok()
+            .and_then(|element| element.dyn_into::<HtmlCanvasElement>().ok())
+        else {
+            return render_image_refusal(
+                &doc,
+                "The page could not prepare the image for reading. Try another image or paste the payload instead.",
+            );
+        };
         canvas.set_width(scaled_w);
         canvas.set_height(scaled_h);
         let Some(context) = canvas
@@ -259,9 +318,12 @@ fn load_image_payload(doc: &Document) {
             .flatten()
             .and_then(|value| value.dyn_into::<web_sys::CanvasRenderingContext2d>().ok())
         else {
-            return;
+            return render_image_refusal(
+                &doc,
+                "The page could not prepare the image for reading. Try another image or paste the payload instead.",
+            );
         };
-        context
+        if context
             .draw_image_with_image_bitmap_and_dw_and_dh(
                 &bitmap,
                 0.0,
@@ -269,12 +331,20 @@ fn load_image_payload(doc: &Document) {
                 f64::from(scaled_w),
                 f64::from(scaled_h),
             )
-            .ok();
-        let Some(image_data) = context
-            .get_image_data(0.0, 0.0, f64::from(scaled_w), f64::from(scaled_h))
-            .ok()
+            .is_err()
+        {
+            return render_image_refusal(
+                &doc,
+                "The page could not draw the image for reading. Try another image or paste the payload instead.",
+            );
+        }
+        let Ok(image_data) =
+            context.get_image_data(0.0, 0.0, f64::from(scaled_w), f64::from(scaled_h))
         else {
-            return;
+            return render_image_refusal(
+                &doc,
+                "The page could not read the image pixels. Try another image or paste the payload instead.",
+            );
         };
         let luma = anvil_wasm::seed::qr::luma_plane(&image_data.data().0);
         drop(bitmap);
@@ -313,11 +383,12 @@ fn dispatch_import_words(doc: &Document) {
 fn render_loaded_report(doc: &Document, source: &anvil_wasm::seed::qr::SeedQrSource, count: usize) {
     let slot = element::<HtmlElement>(doc, "seed-qr-import-verdict");
     let form: &'static str = (*source).into();
+    let (kind, reason) = checksum_evidence(*source);
     render(
         &slot,
         &InspectionReport {
             heading: "Seed QR loaded".into(),
-            badge: Badge::new(BadgeKind::Verified, "Payload decoded"),
+            badge: Badge::new(kind, "Payload decoded"),
             rows: vec![
                 Row::text("Payload form", form_label(form)),
                 Row::text("Word count", count.to_string()),
@@ -327,9 +398,10 @@ fn render_loaded_report(doc: &Document, source: &anvil_wasm::seed::qr::SeedQrSou
                 conclusion: format!(
                     "The QR payload decoded to a {count}-word mnemonic; the words are now in the mnemonic field."
                 ),
-                reason: "The payload went through the same local decode chain as every other Seed QR form; the BIP 39 checksum was verified and nothing left this page.".into(),
+                reason: reason.into(),
                 evidence: vec![],
-                next_action: "Check the words field's verdict, then continue to the passphrase stage.".into(),
+                next_action:
+                    "Check the words field's verdict, then continue to the passphrase stage.".into(),
             },
         },
     );
@@ -337,18 +409,13 @@ fn render_loaded_report(doc: &Document, source: &anvil_wasm::seed::qr::SeedQrSou
 
 /// The paste leg's refusal: the honest sentence in the slot, the
 /// paste field focused, everything entered preserved (D-2-6).
-fn render_import_refusal(doc: &Document) {
+pub fn render_import_refusal(doc: &Document, detail: &str) {
     let slot = element::<HtmlElement>(doc, "seed-qr-import-verdict");
-    let payload = element::<HtmlInputElement>(doc, "seed-qr-import-payload").value();
-    let detail = match anvil_wasm::seed::qr::decode_seed_qr_typed(&payload) {
-        Ok(_) => unreachable!("the caller only renders a refused decode"),
-        Err(refusal) => refusal.to_string(),
-    };
     slot.set_text_content(None);
     slot.set_hidden(true);
     render_error(
         &slot,
-        &detail,
+        detail,
         "Paste the payload again, or type the words into the mnemonic field directly.",
         Some("seed-qr-import-payload"),
     );
@@ -374,11 +441,55 @@ fn render_image_refusal(doc: &Document, detail: &str) {
     slot.set_class_name("fill-report");
 }
 
+const fn checksum_evidence(source: SeedQrSource) -> (BadgeKind, &'static str) {
+    match source {
+        SeedQrSource::Words
+        | SeedQrSource::Abbreviated
+        | SeedQrSource::Numeric
+        | SeedQrSource::CompactCanonical => (
+            BadgeKind::Verified,
+            "The BIP 39 checksum was verified locally.",
+        ),
+        SeedQrSource::CompactEntropy | SeedQrSource::UrSeed => (
+            BadgeKind::Decoded,
+            "The BIP 39 checksum was generated from the entropy bytes. There was no BIP 39 checksum to verify. Changing one byte produces a different valid mnemonic.",
+        ),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn checksum_claims_follow_the_payload() {
+    for source in [
+        SeedQrSource::Words,
+        SeedQrSource::Abbreviated,
+        SeedQrSource::Numeric,
+        SeedQrSource::CompactCanonical,
+    ] {
+        assert_eq!(
+            checksum_evidence(source),
+            (
+                BadgeKind::Verified,
+                "The BIP 39 checksum was verified locally."
+            )
+        );
+    }
+    for source in [SeedQrSource::CompactEntropy, SeedQrSource::UrSeed] {
+        assert_eq!(
+            checksum_evidence(source),
+            (
+                BadgeKind::Decoded,
+                "The BIP 39 checksum was generated from the entropy bytes. There was no BIP 39 checksum to verify. Changing one byte produces a different valid mnemonic."
+            )
+        );
+    }
+}
+
 /// The decode source's display label.
 fn form_label(form: &str) -> String {
     match form {
         "words" => "Full BIP 39 words".to_owned(),
-        "abbreviated" => "4-letter words form".to_owned(),
+        "abbreviated" => "abbreviated words (unique prefixes)".to_owned(),
         "numeric" => "Numeric (4 digits per word)".to_owned(),
         "ur_seed" => "UR seed QR (ur:seed/)".to_owned(),
         "compact_entropy" => "Compact bytes (entropy only)".to_owned(),

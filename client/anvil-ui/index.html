@@ -291,8 +291,8 @@ body[data-boot="ready"] #boot-curtain { display: none; }
       <div id="seed-qr-import">
         <label class="field"><span class="field-name">Import from QR (paste the payload)</span>
           <input type="password" id="seed-qr-import-payload" autocomplete="off" spellcheck="false">
-          <span class="hint">Paste a Seed QR's payload: the words (full or 4-letter form), the numeric form, a ur:seed/ QR, or the compact byte forms as a paste.</span>
-          <span class="honesty sev-strip sev-warning">A Seed QR IS the seed: anyone who scans it holds the funds. Processed locally. Not saved by Anvil.</span>
+          <span class="hint">Paste the words (full or 4-letter form), 4-digit word indexes or a ur:seed/ payload. For compact bytes, upload the QR image.</span>
+          <span class="honesty sev-strip sev-warning">This QR exposes your recovery words. Your passphrase is not included. Processed locally. Not saved by Anvil.</span>
         </label>
         <button type="button" class="secondary" id="seed-qr-import-load">Load from QR payload</button>
         <label class="method-choice secondary" for="seed-qr-import-file" id="seed-qr-import-file-label">Load from an image file</label>
@@ -336,14 +336,15 @@ body[data-boot="ready"] #boot-curtain { display: none; }
           <option value="standard_words">Standard words (4-letter form)</option>
           <option value="numeric">Numeric (4 digits per word)</option>
           <option value="compact_entropy">Compact bytes (entropy only)</option>
-          <option value="canonical_compact">Canonical compact (entropy + checksum)</option>
+          <option value="compact_canonical">Canonical compact (entropy + checksum)</option>
         </select>
         <span class="hint">The 4-letter words form loads back in any wallet that completes BIP 39 prefixes; the numeric form carries the words' numbers; the compact forms are the binary SeedQR encodings.</span>
       </label>
       <button type="button" class="secondary" id="seed-qr-reveal">Show Seed QR</button>
       <div id="seed-qr-figure" class="seed-qr-figure" hidden></div>
-      <p class="honesty sev-strip sev-warning">A Seed QR IS the seed: anyone who scans it holds the funds. Processed locally. Not saved by Anvil. The QR disappears when you hide it, leave the page, or clear the session.</p>
+      <p class="honesty sev-strip sev-warning">This QR exposes your recovery words. Your passphrase is not included. Processed locally. Not saved by Anvil. The QR disappears when you hide it, leave the page, or clear the session.</p>
     </fieldset>
+    <section class="fill-report" id="seed-qr-reveal-verdict" hidden aria-live="polite"></section>
     <fieldset id="seed-passphrase-stage" hidden>
       <legend>Passphrase (optional)</legend>
       <label class="field"><span class="field-name">Passphrase</span>
@@ -356,6 +357,7 @@ body[data-boot="ready"] #boot-curtain { display: none; }
         <span class="hint">Repeat the passphrase exactly.</span>
       </label>
       <p class="hint">A passphrase does not repair weak entropy. Every passphrase produces a different valid wallet; a typo opens a different one.</p>
+      <p class="sev-strip sev-warning" id="seed-passphrase-apply-warning" hidden>A different passphrase produces a different wallet. Everything derived so far will be replaced.</p>
     </fieldset>
     <button type="submit" class="primary" id="seed-gen-action">Generate mnemonic</button>
   </div>
@@ -670,7 +672,7 @@ body[data-boot="ready"] #boot-curtain { display: none; }
          sentence. -->
     <p class="hint" id="tx-reorder-teach">Use the arrows to arrange rows; the last output receives fee and remainder adjustments, but reordering alone does not change the fee.</p>
     <fieldset id="tx-inputs" class="row-group">
-      <legend>Inputs</legend>
+      <legend>Inputs <span id="tx-inputs-size" class="row-group-size"></span></legend>
       <!-- The fill EXPANDABLE BAR: one full-width bar under the
            heading, above the input rows. The resting state encodes
            the draft's completeness (shape glyph + message + count,
@@ -737,7 +739,7 @@ body[data-boot="ready"] #boot-curtain { display: none; }
       <button type="button" class="row-add" id="tx-add-input">Add input</button>
     </fieldset>
     <fieldset id="tx-outputs" class="row-group">
-      <legend>Outputs</legend>
+      <legend>Outputs <span id="tx-outputs-size" class="row-group-size"></span></legend>
       <div id="tx-output-rows" class="row-rows"></div>
       <button type="button" class="row-add" id="tx-add-output">Add output</button>
     </fieldset>
@@ -757,7 +759,6 @@ body[data-boot="ready"] #boot-curtain { display: none; }
     <section class="balance-strip" id="tx-balance-strip" aria-live="polite">
       <p class="balance-line" id="tx-balance-line" role="status"></p>
       <button type="button" class="secondary balance-action" id="tx-balance-action" hidden>Add remainder as change output</button>
-      <button type="button" class="secondary" id="tx-balance-review" hidden>Review output amounts</button>
       <!-- The suggestions: the toggle exists whenever the balance
            snapshot carries a fee figure (the panel stays open at
            balanced, where the reduction cards hide and the checks
@@ -765,35 +766,45 @@ body[data-boot="ready"] #boot-curtain { display: none; }
            checklist: three fixed facts with right-aligned status
            icons, rendered from the SAME balance snapshot as the
            strip. Then the divider, then the fee-rate selector:
-           preset chips plus a Custom button with one inline numeric
-           rate field; the selected rate is the door's fee basis for
-           the figures and reductions below it. Expanding shows each
-           Address output's reduction alternative (computed by the
-           wasm door), one Apply button per qualifying entry, and
-           nothing changes until an Apply is clicked. -->
-      <button type="button" class="secondary" id="tx-suggest-toggle" aria-expanded="false" aria-controls="tx-suggest-panel" hidden>Suggest adjustments</button>
+           one always-live spin box (0.1 steps, Shift for the
+           1-sat coarse step), with its own check row telling whether the
+           rate needs fixing (the default passes, a custom choice
+           shows as the muted dash); the selected rate is the door's
+           fee basis for the figures and reductions below it.
+           Expanding shows each Address output's reduction
+           alternative (computed by the wasm door), one Apply button
+           per qualifying entry, and nothing changes until an Apply
+           is clicked. -->
+      <!-- The suggestions EXPANDABLE BAR: the fill bar's format
+           (the full-width rounded bar, the state glyph, the bold
+           message, the chevron). The glyph summarizes the
+           transaction checks at a glance (all passed = the green
+           check, any failed = the red cross, otherwise the muted
+           dash); the whole bar opens the panel. -->
+      <button type="button" class="fill-bar" id="tx-suggest-toggle" aria-expanded="false" aria-controls="tx-suggest-panel" hidden>
+        <span class="fill-bar-glyph" id="tx-suggest-bar-glyph" aria-hidden="true">–</span>
+        <span class="fill-bar-message">Suggest adjustments</span>
+        <span class="fill-bar-chevron" aria-hidden="true"></span>
+      </button>
       <div id="tx-suggest-panel" class="suggest-panel" hidden>
         <h4 class="checks-title">Transaction checks</h4>
         <ul class="checks-list" id="tx-checks">
           <li class="check-row"><span>All input amounts known</span><span class="check-icon check-unknown" id="tx-check-amounts-icon" aria-label="Not yet known">–</span></li>
           <li class="check-row"><span>Payments and fee covered</span><span class="check-icon check-unknown" id="tx-check-coverage-icon" aria-label="Not yet known">–</span></li>
-          <li class="check-row"><span>All outputs meet dust limits</span><span class="check-icon check-unknown" id="tx-check-dust-icon" aria-label="Not yet known">–</span></li>
+          <li class="check-row"><span>All outputs meet dust limits (a relay policy, not consensus validity)</span><span class="check-icon check-unknown" id="tx-check-dust-icon" aria-label="Not yet known">–</span></li>
+          <li class="check-row"><span>Fee not excessive</span><span class="check-icon check-unknown" id="tx-check-excessive-icon" aria-label="Not yet known">–</span></li>
         </ul>
+        <p class="sev-strip sev-warning" id="tx-checks-warning" hidden></p>
+        <span class="hint" id="tx-checks-note">The coverage row checks the payments against the fee the draft targets: a loaded transaction's own fee, or the fee at your selected rate while editing; the Fee figure is what the draft actually pays.</span>
         <hr class="checks-divider">
-        <h4 class="checks-title">Fee-rate suggestions</h4>
+        <h4 class="checks-title">Fee rate</h4>
         <div class="suggest-rate" id="tx-suggest-rate">
-          <span class="rate-name" id="tx-suggest-rate-name">Choose fee rate</span>
-          <span class="rate-presets">
-            <button type="button" class="secondary rate-preset" data-rate="1" aria-pressed="false">1</button>
-            <button type="button" class="secondary rate-preset" data-rate="3" aria-pressed="false">3</button>
-            <button type="button" class="secondary rate-preset" data-rate="5" aria-pressed="false">5</button>
-            <button type="button" class="secondary rate-preset" data-rate="10" aria-pressed="false">10</button>
+          <span class="rate-spinner">
+            <button type="button" class="rate-step" id="tx-suggest-rate-step-down" aria-label="Lower the fee rate by 0.1 sats/vByte (hold Shift for 1)">−</button>
+            <input type="text" id="tx-suggest-rate-input" class="mono rate-input" inputmode="decimal" autocomplete="off" spellcheck="false" aria-label="Fee rate in sats per vByte, up to three decimals">
+            <button type="button" class="rate-step" id="tx-suggest-rate-step-up" aria-label="Raise the fee rate by 0.1 sats/vByte (hold Shift for 1)">+</button>
           </span>
-          <button type="button" class="secondary rate-preset" id="tx-suggest-rate-custom" aria-pressed="false" aria-controls="tx-suggest-rate-input">Custom</button>
-          <span class="rate-unit">sats/vByte</span>
-          <button type="button" class="rate-step" id="tx-suggest-rate-step-down" aria-label="Step the custom fee rate down by 0.1 sats per vByte" hidden>−</button>
-          <input type="text" id="tx-suggest-rate-input" class="mono rate-input" inputmode="decimal" autocomplete="off" spellcheck="false" hidden aria-label="Custom fee rate in sats per vByte, up to three decimals">
-          <button type="button" class="rate-step" id="tx-suggest-rate-step-up" aria-label="Step the custom fee rate up by 0.1 sats per vByte" hidden>+</button>
+          <span class="check-row" id="tx-rate-check"><span id="tx-rate-check-label"></span><span class="check-icon check-unknown" id="tx-rate-check-icon" aria-label="Not yet known">–</span></span>
           <span class="rate-figures" id="tx-suggest-rate-figures"></span>
           <span class="hint" id="tx-suggest-rate-note">The fee estimate uses your selected rate and estimated transaction size. The actual fee is the difference between final inputs and outputs. The final signed size determines the effective fee rate.</span>
           <span class="hint" id="tx-suggest-rate-refusal" role="status"></span>
@@ -962,7 +973,7 @@ body[data-boot="ready"] #boot-curtain { display: none; }
     </label>
     <label class="field"><span class="field-name">Destination node (RPC URL)</span>
       <span class="field-with-button">
-        <input type="text" id="broadcast-node" spellcheck="false" placeholder="http://192.168.1.46:8332">
+        <input type="text" id="broadcast-node" autocomplete="off" spellcheck="false" placeholder="http://192.168.1.46:8332">
         <button type="button" class="secondary" id="broadcast-test">Test connection</button>
       </span>
       <span class="hint">This node is the destination: the transaction goes there and nowhere else. Enter the node's RPC URL, like http://192.168.1.46:8332.</span>
@@ -975,6 +986,12 @@ body[data-boot="ready"] #boot-curtain { display: none; }
     <label class="field"><span class="field-name">RPC password</span>
       <input type="password" id="broadcast-password" autocomplete="off" spellcheck="false">
       <span class="hint">Enter the destination node's RPC password. The credentials are processed locally, sent only to the destination node inside the request, never saved by Anvil, and dropped when this tab closes.</span>
+    </label>
+    <p class="sev-strip sev-warning" id="broadcast-cleartext-warning" hidden>This connection is not encrypted: the credentials and the transaction travel in the clear.</p>
+    <label class="field" id="broadcast-cleartext-confirm" hidden>
+      <span class="field-name">Unencrypted-connection confirm</span>
+      <input type="checkbox" id="broadcast-cleartext-box" data-authorization="true" autocomplete="off">
+      <span class="hint">Tick to allow one unencrypted request, or switch to https://. Test connection sends credentials only. Broadcast also sends the transaction.</span>
     </label>
     <button type="submit" class="primary" id="broadcast-action">Review broadcast</button>
   </form>

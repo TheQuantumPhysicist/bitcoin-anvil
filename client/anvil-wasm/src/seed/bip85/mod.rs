@@ -246,6 +246,59 @@ pub enum Bip85App {
     },
 }
 
+/// The active parameter that prevents a preview or derivation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InvalidParameter {
+    Application,
+    Index,
+    Words,
+    Bytes,
+    PasswordLength,
+}
+
+/// Parse only the selected application's controls.
+pub fn resolve_parameters(
+    app: &str,
+    index: &str,
+    words: &str,
+    bytes: &str,
+    length: &str,
+) -> Result<(Bip85App, u32), InvalidParameter> {
+    let index = index
+        .parse::<u32>()
+        .ok()
+        .filter(|n| hardened(*n).is_ok())
+        .ok_or(InvalidParameter::Index)?;
+    let app = match app {
+        "mnemonic" => Bip85App::Mnemonic {
+            words: words
+                .parse()
+                .ok()
+                .filter(|n| mnemonic_entropy_bytes(*n).is_ok())
+                .ok_or(InvalidParameter::Words)?,
+        },
+        "hex" => Bip85App::Hex {
+            num_bytes: bytes
+                .parse()
+                .ok()
+                .filter(|n| (16..=64).contains(n))
+                .ok_or(InvalidParameter::Bytes)?,
+        },
+        "wif" => Bip85App::Wif,
+        "xprv" => Bip85App::Xprv,
+        "base64" => Bip85App::Base64 {
+            pwd_len: length
+                .parse()
+                .ok()
+                .filter(|n| (20..=86).contains(n))
+                .ok_or(InvalidParameter::PasswordLength)?,
+        },
+        // Unknown selector values cannot name a derivation.
+        _ => return Err(InvalidParameter::Application),
+    };
+    Ok((app, index))
+}
+
 /// The fully hardened path the application's derivation runs at
 /// (the live preview line's spelling): the same composition the
 /// doors' own path outputs carry, so the preview cannot drift from

@@ -147,6 +147,14 @@ fn invalidated(doc: &Document, event: &web_sys::Event) {
     let Some(node) = target.dyn_ref::<web_sys::Element>() else {
         return;
     };
+    // An authorization control's tick is not a draft edit: it
+    // changes no data the review described, so it does not stale the
+    // armed verdict and does not reset the page (the send's confirm
+    // gate reads it at the press). The marker names the exemption;
+    // ordinary inputs never carry it.
+    if node.get_attribute("data-authorization").as_deref() == Some("true") {
+        return;
+    }
     let Some(section) = node.closest("section.page").ok().flatten() else {
         return;
     };
@@ -171,6 +179,11 @@ fn invalidated(doc: &Document, event: &web_sys::Event) {
 /// The selected chain profile id (the header selector's value).
 pub fn chain_profile_id(doc: &Document) -> String {
     element::<HtmlSelectElement>(doc, "chain-profile").value()
+}
+
+/// Whitespace is part of a credential, including an all-space passphrase.
+fn raw_input(doc: &Document, id: &str) -> String {
+    element::<HtmlInputElement>(doc, id).value()
 }
 
 /// A trimmed text value of an input or textarea.

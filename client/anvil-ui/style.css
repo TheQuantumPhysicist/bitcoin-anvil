@@ -176,6 +176,8 @@ form, .card {
 }
 fieldset { border: 0; border-radius: 8px; margin: 0 0 14px; padding: 0; }
 legend { font-weight: 600; font-size: 14px; padding: 0 6px 0 0; }
+.row-group-size { font-weight: 400; color: var(--ink-mute, #8a8f98); font-variant-numeric: tabular-nums; }
+.row-index .row-size { font-weight: 400; color: var(--ink-mute, #8a8f98); font-variant-numeric: tabular-nums; }
 .field { display: block; margin-bottom: 12px; min-width: 0; }
 .field-name { display: block; font-weight: 600; font-size: 14px; margin-bottom: 3px; }
 .hint { display: block; color: var(--muted); font-size: 13px; margin-top: 3px; }
@@ -364,6 +366,7 @@ button.fill-bar:hover { border-color: var(--muted); }
 /* The bar stays a neutral control; the state's glyph alone carries
    the severity hue (the grammar's edge tokens). */
 .fill-bar[data-state="missing"] .fill-bar-glyph { color: var(--sev-warning-edge); }
+.fill-bar[data-state="partial"] .fill-bar-glyph { color: var(--muted); }
 .fill-bar[data-state="complete"] .fill-bar-glyph { color: var(--sev-success-edge); }
 .fill-bar[data-error="true"] .fill-bar-glyph { color: var(--sev-error-edge); }
 .fill-bar-message { min-width: 0; font-weight: 600; }
@@ -452,14 +455,16 @@ button.fill-bar:hover { border-color: var(--muted); }
   gap: 6px 10px;
   margin: 0 0 8px;
 }
-.rate-name { font-weight: 600; }
 .suggest-rate .secondary { margin-top: 0; min-width: 34px; }
 .rate-preset[aria-pressed="true"] {
   background: var(--accent);
   border-color: var(--accent);
   color: var(--accent-ink);
 }
-.rate-unit { color: var(--sev-info-body); }
+/* The rate section's own check row: full-width like the checklist
+   rows, so the icon right-aligns the same way. */
+#tx-rate-check { flex: 1 0 100%; }
+
 /* The custom field's stepper: the row's own button vocabulary (the
    44px move/remove targets), flanking the editable field. A step
    that cannot move is honestly disabled. */
@@ -882,3 +887,13 @@ details.seed-card > summary { cursor: pointer; font-weight: 600; font-size: 14px
 #seed-qr-import-file { position: absolute; width: 1px; height: 1px; opacity: 0; pointer-events: none; }
 #seed-qr-import-file-label { cursor: pointer; }
 #seed-qr-import { display: flex; flex-direction: column; gap: 8px; margin-top: 10px; }
+
+/* The built artifact's copies: each serialization (the tx hex, the
+   PSBT) sits in its own group, the multi-line textarea over its
+   copy button. */
+.result-copies { display: flex; flex-direction: column; gap: 14px; margin-top: 12px; }
+.result-copy { display: flex; flex-direction: column; gap: 6px; }
+.result-copy .result-hex-field {
+  width: 100%; box-sizing: border-box; min-height: 64px; resize: vertical;
+  font-size: 12px; line-height: 1.5; padding: 8px 10px; word-break: break-all;
+}

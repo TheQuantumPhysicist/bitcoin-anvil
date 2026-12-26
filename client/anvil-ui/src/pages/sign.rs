@@ -66,27 +66,11 @@ pub fn wire(doc: &Document) {
 }
 
 pub fn replace_artifact(doc: &Document) {
-    use anvil_wasm::SignatureStatus;
     let artifact = text_of(doc, "sign-artifact");
-    let index = if artifact.starts_with("cHNidP") {
-        psbt::psbt_finalizability_typed(&artifact)
-            .ok()
-            .and_then(|r| match psbt::readiness(&r) {
-                psbt::Readiness::Sign(indices) => indices.first().copied(),
-                psbt::Readiness::Finalize | psbt::Readiness::Blocked(_) => None,
-            })
-    } else if let anvil_wasm::SignatureLayer::PerInput(inputs) =
-        tx::tx_validity_typed(&artifact).signatures
-    {
-        inputs.iter().position(|status| match status {
-            SignatureStatus::Unsigned => true,
-            SignatureStatus::Signed { evidence: _ } | SignatureStatus::Unknown { reason: _ } => {
-                false
-            }
-        })
-    } else {
-        None
-    };
+    // The first signable input is the engine's pure pick (the PSBT's
+    // readiness or the raw tx's per-input statuses); the page stamps
+    // the field, defaulting to input 0 when nothing is signable.
+    let index = anvil_wasm::sign::first_signable_input(&artifact);
     element::<HtmlInputElement>(doc, "sign-input-index")
         .set_value(&index.unwrap_or_default().to_string());
     clear_spend(doc);

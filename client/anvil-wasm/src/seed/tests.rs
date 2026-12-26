@@ -2,6 +2,17 @@ use super::*;
 use bitcoin::hex::DisplayHex as _;
 use rstest::rstest;
 
+#[rstest]
+#[trace]
+fn passphrase_identity_uses_nfkd(#[from(random_seed)] seed: u64) {
+    assert!(!passphrase_changes_wallet("e\u{301}", "é"));
+    assert!(passphrase_changes_wallet("wallet ", "wallet"));
+    assert!(!passphrase_changes_wallet(
+        &format!("{seed}e\u{301}"),
+        &format!("{seed}é")
+    ));
+}
+
 // Fresh-entropy seed drawn each run; feeds the deterministic stream for
 // the randomized test variants (the workspace's randomized-testing
 // idiom).
@@ -189,7 +200,11 @@ fn bip39_official_seed_vectors(
     Some("TREZOR".to_string()),
     "c55257c360c07c72029aebc1b53c05ed0362ada38ead3e3e9efa3708e53495531f09a6987599d18264c1e1c92f2cf141630c7a3c4ab7c81b2f001698e7463b04"
 )]
-fn the_seed_hex_door_reproduces_the_official_vectors(
+// BIP 39 zero-entropy mnemonic, independently computed with Python
+// hashlib.pbkdf2_hmac('sha512', words, b'mnemonic' + passphrase, 2048).
+#[case(words12(), Some(" TREZOR ".to_owned()), "c3e2744f57e3f6e362753a4a240fa209988f367d09b2d77b05b62ced64c7f175ebebd7bfa2d424260697eafa26991241992d6627d64f4b4eba2d178db20a0275")]
+#[case(words12(), Some("   ".to_owned()), "9deec7f3335232f327db724e57876a300d7f50f514421bfa21529341c96d2d03f30a298e2bec5ad47441a987e610e939ef78296211fbfd655f67a1099302e0f5")]
+fn the_seed_hex_door_reproduces_the_reference_vectors(
     #[case] words: Vec<String>,
     #[case] passphrase: Option<String>,
     #[case] expected_seed_hex: &str,
@@ -261,6 +276,57 @@ fn mnemonic_check_rejects(#[case] phrase: &str, #[case] expected_count: u64) {
         "{phrase:?} must not pass the checksum layer"
     );
     assert_eq!(check.word_count, expected_count);
+}
+
+#[test]
+fn mnemonic_inspection_distinguishes_failures_without_echoing_words() {
+    let mut unknown = vec!["abandon".to_owned(); 11];
+    unknown.push("aboutt".into());
+    for (words, badge, conclusion, reason, action, row_count) in [
+        (
+            words12(),
+            "Checksum valid",
+            "valid BIP 39 mnemonic of 12 words",
+            "verified locally",
+            "derives",
+            1,
+        ),
+        (
+            vec!["abandon".into()],
+            "Not a valid mnemonic",
+            "phrase holds 1.",
+            "could not be checked",
+            "in order",
+            1,
+        ),
+        (
+            unknown,
+            "Not a valid mnemonic",
+            "1 word(s)",
+            "word list first",
+            "Review words",
+            2,
+        ),
+        (
+            vec!["abandon".into(); 12],
+            "Not a valid mnemonic",
+            "checksum fails",
+            "whole phrase",
+            "order and spelling",
+            1,
+        ),
+    ] {
+        let count = words.len();
+        let report = mnemonic_inspection_typed(words);
+        assert_eq!(report.heading, "Mnemonic check");
+        assert_eq!(report.badge.label, badge);
+        assert_eq!(report.rows.len(), row_count);
+        assert_eq!(report.rows.first().unwrap().value, count.to_string());
+        assert!(report.verdict.conclusion.contains(conclusion));
+        assert!(report.verdict.reason.contains(reason));
+        assert!(report.verdict.next_action.contains(action));
+        assert!(!format!("{report:?}").contains("aboutt"));
+    }
 }
 
 #[test]
@@ -1053,6 +1119,34 @@ fn pagination_page_contents(
 }
 
 // A page carries sequential indexes in order and public material only.
+#[test]
+fn passphrase_change_restarts_pagination_with_disjoint_addresses() -> Result<(), SeedRefusal> {
+    let addresses = |passphrase: Option<String>| {
+        let page = |start, count| {
+            derive_addresses_typed(
+                words12(),
+                passphrase.clone(),
+                "m/84'/0'/0'/0",
+                ChainProfile::Mainnet,
+                start,
+                count,
+            )
+        };
+        let mut rows = page(0, 1)?;
+        rows.extend(page(1, 20)?);
+        Ok::<_, SeedRefusal>(rows)
+    };
+    let old = addresses(None)?;
+    let new = addresses(Some("TREZOR".to_string()))?;
+    assert_eq!(old.len(), 21);
+    assert_eq!(new.len(), 21);
+    assert!(
+        new.iter()
+            .all(|row| old.iter().all(|prior| prior.address != row.address))
+    );
+    Ok(())
+}
+
 #[test]
 fn pagination_page_is_sequential_public_only() {
     let page = derive_addresses_typed(

@@ -148,7 +148,7 @@ fn derive_keys(doc: &Document) {
 }
 
 /// The derive button's own view: the fields' start index, one address.
-fn derive_view(doc: &Document) -> Result<InspectionReport, ClassifiedRefusal> {
+pub fn derive_view(doc: &Document) -> Result<InspectionReport, ClassifiedRefusal> {
     let start = u64_of(
         doc,
         "seed-start-index",
@@ -161,42 +161,7 @@ fn derive_view(doc: &Document) -> Result<InspectionReport, ClassifiedRefusal> {
         corrective: "Enter the first address index as a whole number, then derive again.",
     })?;
     let start = u32::try_from(start).expect("the bounds hold the index below 2^31");
-    derive_and_render(doc, Some((start, 1)))
-}
-
-/// The passphrase apply's re-derive: the SAME preset, account, and
-/// listed rows replace under the new passphrase. The listed rows'
-/// own start index and count ride the rows' data-index attributes, so
-/// a paginated list stays paginated at its depth.
-pub fn re_derive(doc: &Document) {
-    let rows = element::<HtmlElement>(doc, "seed-addresses")
-        .query_selector_all(".seed-address-row")
-        .expect("the address rows query");
-    let page = if rows.length() == 0 {
-        // An account-level render lists no rows; the path class
-        // decides the render, and the fields' start index is the
-        // harmless default for it.
-        None
-    } else {
-        let start = rows
-            .get(0)
-            .and_then(|node| node.dyn_into::<HtmlElement>().ok())
-            .and_then(|row| row.get_attribute("data-index"))
-            .and_then(|index| index.parse::<u32>().ok());
-        match (start, rows.length()) {
-            (Some(start), count) if count > 0 => Some((start, count)),
-            _ => None,
-        }
-    };
-    if let Err(refusal) = derive_and_render(doc, page) {
-        crate::pages::fail(
-            doc,
-            "seed-gen",
-            refusal.field,
-            refusal.corrective,
-            &refusal.error,
-        );
-    }
+    derive_and_render(doc, start)
 }
 
 /// One preset's resolved pieces: the path the derive runs, the account
@@ -326,10 +291,7 @@ fn encode_account(
     })
 }
 
-fn derive_and_render(
-    doc: &Document,
-    page: Option<(u32, u32)>,
-) -> Result<InspectionReport, ClassifiedRefusal> {
+fn derive_and_render(doc: &Document, start: u32) -> Result<InspectionReport, ClassifiedRefusal> {
     let profile_id = chain_profile_id(doc);
     let profile =
         anvil_wasm::profile::parse_profile(&profile_id).map_err(|error| ClassifiedRefusal {
@@ -362,24 +324,13 @@ fn derive_and_render(
     {
         anvil_wasm::seed::PathClass::AccountLevel => None,
         anvil_wasm::seed::PathClass::AddressChain => {
-            let Some((start, count)) = page else {
-                // Unreachable on the live page: the re-derive only
-                // runs page-less on an account-level render, whose
-                // path class never enters this arm. The refusal
-                // names the broken state instead of guessing a page.
-                return Err(ClassifiedRefusal {
-                    error: WasmError::msg("The address chain's page parameters were missing."),
-                    field: "seed-start-index",
-                    corrective: "Derive again from the fields' first address index.",
-                });
-            };
             let mut listed = anvil_wasm::seed::derive_addresses_typed(
                 words,
                 passphrase,
                 &preset.path,
                 profile,
                 start,
-                count,
+                1,
             )
             .map_err(super::seed_refusal)?;
             Some((
@@ -457,12 +408,12 @@ fn render_keys(
     let note = element::<HtmlElement>(doc, "seed-account-note");
     let to_multisig = element::<HtmlButtonElement>(doc, "seed-to-multisig");
     let list = element::<HtmlElement>(doc, "seed-addresses");
+    super::clear_secret_rows(&list);
     match first {
         Some(first) => {
             // The addresses render; the account note would lie here.
             note.set_hidden(true);
             to_multisig.set_hidden(true);
-            list.set_text_content(None);
             append_address(doc, &list, first, 1, &derivation.xprv, view_profile(doc));
             element::<HtmlButtonElement>(doc, "seed-more").set_hidden(false);
             element::<HtmlElement>(doc, "seed-addresses-honesty").set_hidden(false);
@@ -485,7 +436,6 @@ fn render_keys(
             }));
             note.set_hidden(false);
             to_multisig.set_hidden(!bip48);
-            list.set_text_content(None);
             element::<HtmlButtonElement>(doc, "seed-more").set_hidden(true);
             element::<HtmlElement>(doc, "seed-addresses-honesty").set_hidden(true);
             if let Some(carry) = doc
@@ -938,7 +888,7 @@ pub fn clear_derive_artifacts(doc: &Document) {
     element::<HtmlButtonElement>(doc, "seed-xprv-reveal").set_text_content(Some("Reveal xprv"));
     element::<HtmlInputElement>(doc, "seed-xpub").set_value("");
     render_encoding_rows(doc, None);
-    element::<HtmlElement>(doc, "seed-addresses").set_text_content(None);
+    super::clear_secret_rows(&element::<HtmlElement>(doc, "seed-addresses"));
     element::<HtmlElement>(doc, "seed-addresses-honesty").set_hidden(true);
     element::<HtmlButtonElement>(doc, "seed-more").set_hidden(true);
     element::<HtmlButtonElement>(doc, "seed-to-multisig").set_hidden(true);

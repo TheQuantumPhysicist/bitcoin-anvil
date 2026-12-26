@@ -13,7 +13,7 @@
 //!   state.
 //! - The broadcast is a real `sendrawtransaction` POST behind the
 //!   page's armed confirm gate; the outcome verdict carries the
-//!   node's acceptance or its rejection reason verbatim.
+//!   node's acceptance or its escaped, capped rejection reason.
 //!
 //! Nothing dials on its own: both doors run one POST per click, to
 //! the destination and nowhere else. The P2P probe door at the bottom
@@ -23,7 +23,10 @@
 use crate::error::WasmError;
 use crate::profile::parse_profile;
 use crate::report::{Badge, BadgeKind, EvidenceGroup, InspectionReport, Row, Verdict};
+use serde::de::{DeserializeSeed, Deserializer, Error, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
+use std::fmt;
 
 /// The destination the user named: the node's RPC URL plus its RPC
 /// credentials. The pair is credential material (D-1-6): never
@@ -40,22 +43,38 @@ pub struct NodeDestination {
     pub password: String,
 }
 
-/// The destination URL's shape, hand-coded (no regex): an http:// or
-/// https:// prefix and a non-empty remainder. Shared by the doors and
+/// HTTP(S) endpoints need no user information, query, or fragment.
+/// Shared by the doors and
 /// the page (one rule, one home: the page pre-runs it to focus the
 /// field, the door re-runs it before any request).
 pub fn destination_url_shape(url: &str) -> bool {
+    parse_destination_url(url).is_ok()
+}
+
+pub fn parse_destination_url(url: &str) -> Result<&str, NodeCallFailure> {
     let url = url.trim();
-    let rest = if let Some(rest) = url.strip_prefix("http://") {
-        rest
-    } else if let Some(rest) = url.strip_prefix("https://") {
-        rest
-    } else {
-        return false;
-    };
-    // A bare "http://" names no host, and a leading slash means the
-    // authority (the host) is empty.
-    !rest.is_empty() && !rest.starts_with('/')
+    let rest = url
+        .strip_prefix("http://")
+        .or_else(|| url.strip_prefix("https://"))
+        .ok_or(NodeCallFailure::BadDestination)?;
+    let authority = rest.split(['/', '\\', '?', '#']).next().unwrap_or_default();
+    if authority.contains('@') || rest.contains(['?', '#']) {
+        return Err(NodeCallFailure::EmbeddedCredentials);
+    }
+    if authority.is_empty() || authority.chars().any(char::is_whitespace) {
+        return Err(NodeCallFailure::BadDestination);
+    }
+    Ok(url)
+}
+
+fn displayed_destination(url: &str) -> String {
+    let url = url.trim();
+    let split = url.split_once(['?', '#']);
+    match parse_destination_url(split.map_or(url, |(path, _)| path)) {
+        Ok(path) if split.is_some() => format!("{path} [query hidden]"),
+        Ok(path) => path.to_owned(),
+        Err(_) => "Destination refused".into(),
+    }
 }
 
 /// Base64 (the standard alphabet, padded) of the credentials string:
@@ -115,6 +134,83 @@ struct SendRawTransactionCall {
     params: [String; 1],
 }
 
+const RPC_ID: u32 = 1;
+
+/// Check raw JSON because Value has already lost repeated keys.
+struct UniqueMembers;
+
+impl<'de> DeserializeSeed<'de> for UniqueMembers {
+    type Value = ();
+
+    fn deserialize<D: Deserializer<'de>>(self, decoder: D) -> Result<(), D::Error> {
+        decoder.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for UniqueMembers {
+    type Value = ();
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("JSON with unique object members")
+    }
+
+    fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<(), M::Error> {
+        let mut keys = BTreeSet::new();
+        while let Some(key) = map.next_key::<String>()? {
+            if !keys.insert(key) {
+                return Err(M::Error::custom("duplicate RPC member"));
+            }
+            map.next_value_seed(UniqueMembers)?;
+        }
+        Ok(())
+    }
+
+    fn visit_seq<S: SeqAccess<'de>>(self, mut seq: S) -> Result<(), S::Error> {
+        while seq.next_element_seed(UniqueMembers)?.is_some() {}
+        Ok(())
+    }
+
+    fn visit_unit<E>(self) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_bool<E>(self, _: bool) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_str<E>(self, _: &str) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_i64<E>(self, _: i64) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_u64<E>(self, _: u64) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_f64<E>(self, _: f64) -> Result<(), E> {
+        Ok(())
+    }
+}
+
+// Serde accepts positional arrays for structs. Check the JSON-RPC map
+// boundaries before typed decoding, including the nested error object.
+fn check_reply(reply: &str, value: &serde_json::Value) -> bool {
+    value.is_object()
+        && UniqueMembers
+            .deserialize(&mut serde_json::Deserializer::from_str(reply))
+            .is_ok()
+        && value.get("jsonrpc").is_none_or(|version| {
+            version == "2.0" && (value.get("result").is_some() != value.get("error").is_some())
+        })
+        && value.get("id").is_some_and(|id| id == RPC_ID)
+        && value
+            .get("error")
+            .is_none_or(|error| error.is_null() || error.is_object())
+}
+
 /// The JSON-RPC error object a rejecting node sends.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 struct RpcErrorBody {
@@ -127,24 +223,94 @@ struct RpcErrorBody {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 struct ChainInfo {
     chain: String,
-    #[serde(default)]
-    initialblockdownload: bool,
+    initialblockdownload: Option<bool>,
 }
 
-/// The getblockchaininfo reply's typed shape.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-struct ChainInfoReply {
-    result: Option<ChainInfo>,
+/// Decode the original text so serde rejects repeated envelope fields
+/// and repeated facts inside the typed result and error objects.
+#[derive(Deserialize)]
+struct RpcReply<T> {
+    #[serde(rename = "id")]
+    _id: u32,
+    // Keep the validated version here so serde detects duplicate fields.
+    #[serde(rename = "jsonrpc")]
+    _jsonrpc: Option<String>,
+    result: Option<T>,
     error: Option<RpcErrorBody>,
 }
 
-/// The sendrawtransaction reply's typed shape. The result field is
-/// deliberately unread: acceptance is the error's absence (the result
-/// is the txid on modern nodes, null on older ones, whatever a fork
-/// pleases), and the verdict reports the locally computed txid.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-struct SendRawReply {
-    error: Option<RpcErrorBody>,
+/// The untrusted node text's escaped form: quoted, control
+/// characters named, length-capped, so a node's answer can never
+/// impersonate the UI's own sentences or smuggle markup into the
+/// report. Pure, so the escaping is natively tested.
+fn escaped_node_text(message: &str) -> String {
+    // The cap keeps a hostile multi-megabyte error from flooding the
+    // report; 200 chars is far past any real node message.
+    const CAP: usize = 200;
+    let cut = message
+        .char_indices()
+        .nth(CAP)
+        .map(|(at, _)| at)
+        .unwrap_or(message.len());
+    let mut escaped = String::with_capacity(cut + 2);
+    escaped.push('"');
+    for ch in message[..cut].chars() {
+        if ch == '"' {
+            escaped.push_str("\\\"");
+        } else if ch.is_control()
+            || ['\u{061c}', '\u{200e}', '\u{200f}'].contains(&ch)
+            || ('\u{202a}'..='\u{202e}').contains(&ch)
+            || ('\u{2066}'..='\u{2069}').contains(&ch)
+        {
+            escaped.push_str(&format!("\\u{{{:02x}}}", u32::from(ch)));
+        } else {
+            escaped.push(ch);
+        }
+    }
+    if cut < message.len() {
+        escaped.push_str("... (the node's message was truncated)");
+    }
+    escaped.push('"');
+    escaped
+}
+
+/// A send cannot be undone by editing the form while awaiting its reply.
+pub fn send_report_for_revision(
+    mut report: InspectionReport,
+    sent: u32,
+    current: u32,
+) -> InspectionReport {
+    if sent != current {
+        report.verdict.conclusion.push_str(" The page's fields changed during the send. This result applies to the earlier transaction and destination shown here.");
+    }
+    report
+}
+
+/// Whether the destination would send the credentials in the clear:
+/// an http:// URL whose host is not loopback. The review renders the
+/// warning and requires the confirm for these. Pure shape predicate
+/// (no regex), so the classification is natively tested.
+pub fn destination_is_cleartext_remote(url: &str) -> bool {
+    let Some(rest) = url.trim().strip_prefix("http://") else {
+        // https is encrypted; anything else is refused upstream.
+        return false;
+    };
+    let authority = rest.split(['/', '\\', '?', '#']).next().unwrap_or("");
+    // The userinfo is not the host; the rsplit takes the last @-segment.
+    let host_port = authority.rsplit('@').next().unwrap_or(authority);
+    // The bracketed IPv6 form keeps its brackets in the host.
+    let host = if let Some(bracketed) = host_port.strip_prefix('[') {
+        match bracketed.split_once(']') {
+            Some((inside, _)) => inside,
+            None => host_port,
+        }
+    } else {
+        host_port.split(':').next().unwrap_or(host_port)
+    };
+    !host.eq_ignore_ascii_case("localhost")
+        && !host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
 }
 
 /// Why one node call could not complete, classified for its
@@ -154,11 +320,10 @@ struct SendRawReply {
 /// and never the credentials.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NodeCallFailure {
-    /// The destination is not an http:// or https:// address: no
-    /// request was sent.
+    /// URL validation or browser request construction failed before fetch.
     BadDestination,
-    /// No answer at all: a network failure, or the node refused the
-    /// browser's cross-origin request (CORS).
+    EmbeddedCredentials,
+    /// No reply available to the page. Fetch hides the cause, including redirects.
     Unreachable,
     /// The node answered HTTP `status` instead of a JSON-RPC reply.
     Http(u16),
@@ -170,7 +335,10 @@ pub enum NodeCallFailure {
     BadReplyShape,
     /// The node answered with a JSON-RPC error object: its code and
     /// message, verbatim.
-    RpcRejected { code: i64, message: String },
+    RpcRejected {
+        code: i64,
+        message: String,
+    },
 }
 
 impl NodeCallFailure {
@@ -182,14 +350,17 @@ impl NodeCallFailure {
     /// needs it, never the credentials, never a raw error dump.
     pub fn line(&self, destination_url: &str) -> String {
         match self {
-            Self::BadDestination => "No request was sent: the destination is not an http:// or https:// address. Enter the node's address, like http://192.168.1.46:8332.".to_string(),
+            Self::BadDestination => "The browser refused the destination URL. Nothing was sent. Check the http:// or https:// address and port.".to_string(),
+            Self::EmbeddedCredentials => "Do not put credentials inside the URL. The page refuses queries and fragments because it cannot verify that their parameters are free of secrets.".into(),
             Self::Unreachable => format!(
-                "The browser could not reach the node at {}. Check the address and port, and that the node accepts requests from this page.",
-                destination_url.trim()
+                "The browser reported a request failure at {}. The page refuses to follow redirects; the browser does not distinguish a blocked redirect from other network failures.",
+                displayed_destination(destination_url)
             ),
             Self::Http(status) => {
-                if *status == 401 || *status == 403 {
-                    "The node refused the credentials (the server answered). Check the username and password.".to_string()
+                if *status == 401 {
+                    Self::CREDENTIAL_REFUSAL.into()
+                } else if *status == 403 {
+                    "The server answered 403 Forbidden: authentication may have succeeded but the server refused the action, or an intermediary refused access. Check the URL, the credentials, and the server's access rules.".into()
                 } else if *status == 404 {
                     "The server answered, but there is no node interface at this address - check the URL and port.".to_string()
                 } else {
@@ -202,14 +373,33 @@ impl NodeCallFailure {
             Self::NotJsonReply => {
                 "The server answered, but the reply was not a node's answer; the address may not point at a node.".to_string()
             }
-            Self::BadReplyShape => {
-                "The node answered, but the reply did not carry the expected answer.".to_string()
-            }
+            Self::BadReplyShape => Self::UNUSABLE_REPLY.into(),
             Self::RpcRejected { code, message } => {
-                format!("The node rejected the request (code {code}): {message}")
+                format!("The node returned an RPC error (code {code}): {}", escaped_node_text(message))
             }
         }
     }
+
+    const UNUSABLE_REPLY: &str = "The server answered, but the reply was not a usable node answer: whether it reached the node is not known.";
+
+    /// A gateway can fail after forwarding the transaction.
+    pub fn unknown_outcome_conclusion(&self) -> Option<String> {
+        match self {
+            Self::BadDestination | Self::EmbeddedCredentials => None,
+            Self::Http(status) => Some(format!("An HTTP server answered with status {status}. Whether it forwarded the transaction to the node and the node processed it is NOT KNOWN.")),
+            Self::RpcRejected { code: _, message: _ } => Some("The node returned an error: whether it accepted the transaction is NOT KNOWN.".into()),
+            Self::Unreachable => Some(
+                "No reply was available: whether the node accepted the transaction is NOT KNOWN."
+                    .into(),
+            ),
+            Self::Unreadable | Self::NotJsonReply | Self::BadReplyShape => Some(
+                "The server's reply was unusable: whether the node accepted the transaction is NOT KNOWN."
+                    .into(),
+            ),
+        }
+    }
+
+    const CREDENTIAL_REFUSAL: &str = "An HTTP server refused the credentials (401). Whether that server was the node is not known; check the URL, port, and credentials.";
 
     /// The failed round's verdict surface: the badge and headline
     /// sentence per class, so the headline agrees with what the wire
@@ -218,18 +408,26 @@ impl NodeCallFailure {
     /// broadcast outcome.
     fn headline(&self) -> (Badge, String) {
         match self {
+            Self::EmbeddedCredentials => (
+                Badge::new(BadgeKind::Unknown, "Not sent"),
+                "No request was sent: the URL may contain credentials.".into(),
+            ),
             Self::BadDestination => (
                 Badge::new(BadgeKind::Unknown, "Not sent"),
-                "No request was sent: the destination is not an http:// or https:// address."
+                "The destination URL was refused. Nothing was sent."
                     .to_string(),
             ),
             Self::Unreachable => (
-                Badge::new(BadgeKind::Unknown, "Not reachable"),
-                "The node was not reached; no answer came back.".to_string(),
+                Badge::new(BadgeKind::Unknown, "Request failed"),
+                "No reply was available to the page. Whether the request reached the node is unknown.".to_string(),
             ),
-            Self::Http(status) if *status == 401 || *status == 403 => (
+            Self::Http(403) => (
+                Badge::new(BadgeKind::Rejected, "403 Forbidden"),
+                "The server refused access (403 Forbidden).".into(),
+            ),
+            Self::Http(401) => (
                 Badge::new(BadgeKind::Rejected, "Refused the credentials"),
-                "The node was reached, and it refused the credentials.".to_string(),
+                Self::CREDENTIAL_REFUSAL.into(),
             ),
             Self::Http(404) => (
                 Badge::new(BadgeKind::Unknown, "Nothing there"),
@@ -249,7 +447,7 @@ impl NodeCallFailure {
             ),
             Self::BadReplyShape => (
                 Badge::new(BadgeKind::Unknown, "Wrong reply shape"),
-                "The node answered, but the reply did not carry the expected answer.".to_string(),
+                Self::UNUSABLE_REPLY.into(),
             ),
             Self::RpcRejected {
                 code: _,
@@ -260,25 +458,6 @@ impl NodeCallFailure {
             ),
         }
     }
-
-    /// The broadcast round's send fact, per class: the honest word on
-    /// whether the transaction left. A refusal or a non-processing
-    /// answer broadcast nothing; an unread reply leaves the node's
-    /// acceptance unknown.
-    fn send_fact(&self) -> &'static str {
-        match self {
-            Self::BadDestination
-            | Self::Unreachable
-            | Self::Http(_)
-            | Self::RpcRejected {
-                code: _,
-                message: _,
-            } => "Nothing was broadcast.",
-            Self::Unreadable | Self::NotJsonReply | Self::BadReplyShape => {
-                "Whether the node accepted the transaction is not known."
-            }
-        }
-    }
 }
 
 /// One POST to the destination: the typed JSON-RPC body, the
@@ -286,13 +465,9 @@ impl NodeCallFailure {
 /// read as text. One fetch per call, to the destination and nowhere
 /// else. A failure classifies itself for the user-facing line (D-2-6);
 /// the raw JsValue error is intentionally dropped: its only content is
-/// the browser's opaque dump, and Unreachable is the classification
-/// (CORS included, like the explorer fetch's).
+/// the browser's opaque dump. Only fetch can put the request on the wire.
 async fn node_call(destination: &NodeDestination, body: &str) -> Result<String, NodeCallFailure> {
-    let url = destination.url.trim();
-    if !destination_url_shape(url) {
-        return Err(NodeCallFailure::BadDestination);
-    }
+    let url = parse_destination_url(&destination.url)?;
     let window = web_sys::window().ok_or(NodeCallFailure::Unreachable)?;
     let headers = web_sys::Headers::new().map_err(|_| NodeCallFailure::Unreachable)?;
     headers
@@ -304,10 +479,11 @@ async fn node_call(destination: &NodeDestination, body: &str) -> Result<String, 
         .map_err(|_| NodeCallFailure::Unreachable)?;
     let init = web_sys::RequestInit::new();
     init.set_method("POST");
+    init.set_redirect(web_sys::RequestRedirect::Error);
     init.set_body(&wasm_bindgen::JsValue::from_str(body));
     init.set_headers(&headers.into());
     let request = web_sys::Request::new_with_str_and_init(url, &init)
-        .map_err(|_| NodeCallFailure::Unreachable)?;
+        .map_err(|_| NodeCallFailure::BadDestination)?;
     let response_value = wasm_bindgen_futures::JsFuture::from(window.fetch_with_request(&request))
         .await
         .map_err(|_| NodeCallFailure::Unreachable)?;
@@ -367,7 +543,7 @@ pub enum ProbeOutcome {
         /// The node's chain against the draft's profile.
         chain_match: ChainMatch,
         /// The node's initial-block-download state (still syncing).
-        initial_block_download: bool,
+        initial_block_download: Option<bool>,
     },
     /// The round failed: the classified failure carries the words.
     Failed(NodeCallFailure),
@@ -384,18 +560,25 @@ fn classify_chain_info_reply(reply: &str, profile: anvil_chain::ChainProfile) ->
         Ok(value) => value,
         Err(_) => return ProbeOutcome::Failed(NodeCallFailure::NotJsonReply),
     };
-    let parsed: ChainInfoReply = match serde_json::from_value(value) {
+    if !check_reply(reply, &value)
+        || value
+            .get("result")
+            .is_some_and(|result| !result.is_null() && !result.is_object())
+    {
+        return ProbeOutcome::Failed(NodeCallFailure::BadReplyShape);
+    }
+    let parsed: RpcReply<ChainInfo> = match serde_json::from_str(reply) {
         Ok(parsed) => parsed,
         Err(_) => return ProbeOutcome::Failed(NodeCallFailure::BadReplyShape),
     };
-    if let Some(error) = parsed.error {
-        return ProbeOutcome::Failed(NodeCallFailure::RpcRejected {
-            code: error.code,
-            message: error.message,
-        });
-    }
-    let Some(info) = parsed.result else {
-        return ProbeOutcome::Failed(NodeCallFailure::BadReplyShape);
+    let info = match (parsed.error, parsed.result) {
+        (None, Some(info)) => info,
+        (Some(RpcErrorBody { code, message }), None) => {
+            return ProbeOutcome::Failed(NodeCallFailure::RpcRejected { code, message });
+        }
+        (None, None) | (Some(_), Some(_)) => {
+            return ProbeOutcome::Failed(NodeCallFailure::BadReplyShape);
+        }
     };
     let chain_match = match core_chain_names(profile) {
         None => ChainMatch::Unchecked,
@@ -421,7 +604,7 @@ pub async fn node_connection_probe_typed(
     let profile = parse_profile(profile_id)?;
     let body = serde_json::to_string(&BlockchainInfoCall {
         jsonrpc: "2.0",
-        id: 1,
+        id: RPC_ID,
         method: "getblockchaininfo",
     })
     .map_err(|error| WasmError::msg(format!("the probe request could not be built: {error}")))?;
@@ -440,7 +623,7 @@ pub fn probe_report(
 ) -> InspectionReport {
     let profile = profile_id;
     let mut rows = vec![
-        Row::text("Destination", destination_url.trim()),
+        Row::text("Destination", displayed_destination(destination_url)),
         Row::text("Chain profile", profile_id),
     ];
     let (badge, verdict) = match outcome {
@@ -449,13 +632,14 @@ pub fn probe_report(
             chain_match,
             initial_block_download,
         } => {
-            rows.push(Row::text("Node chain", chain.clone()));
+            let chain = escaped_node_text(chain);
+            rows.push(Row::text("Node chain", &chain));
             rows.push(Row::text(
                 "Initial block download",
-                if *initial_block_download {
-                    "yes: the node is still syncing"
-                } else {
-                    "no"
+                match initial_block_download {
+                    Some(true) => "yes: the node is still syncing",
+                    Some(false) => "no",
+                    None => "the node did not report whether it is syncing",
                 },
             ));
             let (badge, mut verdict) = match chain_match {
@@ -495,10 +679,18 @@ pub fn probe_report(
                     },
                 ),
             };
-            if *initial_block_download {
-                verdict.reason.push_str(" The node is still in initial block download: its view of the chain is incomplete.");
+            match initial_block_download {
+                Some(true) => verdict.reason.push_str(" The node is still in initial block download: its view of the chain is incomplete."),
+                Some(false) => (),
+                None => verdict.reason.push_str(" The node did not report whether it is syncing."),
             }
-            (badge, verdict)
+            if *initial_block_download != Some(false) && *chain_match == ChainMatch::Confirmed {
+                verdict.next_action =
+                    "Verify that the node has finished syncing before broadcasting.".into();
+                (Badge::new(BadgeKind::Unknown, "Check sync status"), verdict)
+            } else {
+                (badge, verdict)
+            }
         }
         ProbeOutcome::Failed(failure) => {
             let (badge, conclusion) = failure.headline();
@@ -527,36 +719,68 @@ pub fn probe_report(
 /// verdict renders.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BroadcastVerdict {
-    /// The node accepted the transaction: the locally computed txid
-    /// (the node's acceptance is the error's absence; its result field
-    /// echoes the txid on modern nodes and is null on older ones).
+    /// The reply confirmed the locally computed txid without an error.
     Accepted { txid: String },
-    /// The node rejected the transaction: its error, verbatim.
+    /// A duplicate submission does not establish the original outcome.
+    AlreadyKnown { code: i64, message: String },
+    /// The node rejected the transaction: its error code and message.
     Rejected { code: i64, message: String },
-    /// The round failed before the node could judge the transaction:
-    /// the classified failure.
+    /// No usable transaction verdict was received.
     Failed(NodeCallFailure),
+}
+
+fn classify_send_error(RpcErrorBody { code, message }: RpcErrorBody) -> BroadcastVerdict {
+    // Only Core transaction verification codes establish a submission outcome.
+    if (-32768..=-32600).contains(&code) || !(-27..=-25).contains(&code) {
+        return BroadcastVerdict::Failed(NodeCallFailure::RpcRejected { code, message });
+    }
+
+    let normalized = format!(
+        " {} ",
+        message
+            .to_ascii_lowercase()
+            .split(|c: char| !c.is_alphanumeric() && c != '_')
+            .filter(|token| !token.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ")
+    );
+    // RPC_VERIFY_ALREADY_IN_CHAIN does not depend on the node's wording.
+    if code == -27
+        || [
+            " already in the mempool ",
+            " already in mempool ",
+            " already known ",
+            " already have ",
+            " already in chain ",
+        ]
+        .iter()
+        .any(|phrase| normalized.contains(phrase))
+    {
+        BroadcastVerdict::AlreadyKnown { code, message }
+    } else {
+        BroadcastVerdict::Rejected { code, message }
+    }
 }
 
 /// Parses the sendrawtransaction reply text into the broadcast
 /// verdict. Pure, so the native tests run it.
 fn classify_send_raw_reply(reply: &str, txid: &str) -> BroadcastVerdict {
-    let value = match serde_json::from_str::<serde_json::Value>(reply) {
-        Ok(value) => value,
-        Err(_) => return BroadcastVerdict::Failed(NodeCallFailure::NotJsonReply),
+    let Ok(value) = serde_json::from_str(reply) else {
+        return BroadcastVerdict::Failed(NodeCallFailure::NotJsonReply);
     };
-    let parsed: SendRawReply = match serde_json::from_value(value) {
-        Ok(parsed) => parsed,
-        Err(_) => return BroadcastVerdict::Failed(NodeCallFailure::BadReplyShape),
+    if !check_reply(reply, &value) {
+        return BroadcastVerdict::Failed(NodeCallFailure::BadReplyShape);
+    }
+    // Decode the original text so duplicate result/error fields still fail.
+    let Ok(parsed) = serde_json::from_str::<RpcReply<String>>(reply) else {
+        return BroadcastVerdict::Failed(NodeCallFailure::BadReplyShape);
     };
-    match parsed.error {
-        Some(error) => BroadcastVerdict::Rejected {
-            code: error.code,
-            message: error.message,
-        },
-        None => BroadcastVerdict::Accepted {
-            txid: txid.to_string(),
-        },
+    match (parsed.error, parsed.result) {
+        (Some(error), None) => classify_send_error(error),
+        (None, Some(result)) if result == txid => BroadcastVerdict::Accepted { txid: result },
+        (None, None | Some(_)) | (Some(_), Some(_)) => {
+            BroadcastVerdict::Failed(NodeCallFailure::BadReplyShape)
+        }
     }
 }
 
@@ -575,7 +799,7 @@ pub async fn node_broadcast_typed(
     let txid = tx.compute_txid().to_string();
     let body = serde_json::to_string(&SendRawTransactionCall {
         jsonrpc: "2.0",
-        id: 1,
+        id: RPC_ID,
         method: "sendrawtransaction",
         params: [signed_tx_hex.trim().to_string()],
     })
@@ -598,22 +822,32 @@ fn broadcast_rows(
     tx: &bitcoin::Transaction,
 ) -> Vec<Row> {
     let mut rows = vec![
-        Row::text("Destination", destination_url.trim()),
+        Row::text("Destination", displayed_destination(destination_url)),
         Row::text("Chain profile", profile_id),
         Row::text("TXID", txid.to_string()),
         Row::number("Recipients", crate::support::widen(tx.output.len())),
     ];
-    let mut total_out_sat = 0u64;
-    for output in &tx.output {
-        total_out_sat = total_out_sat.saturating_add(output.value.to_sat());
-    }
-    rows.push(Row::sats("Total outputs (sats)", total_out_sat));
+    let total = tx
+        .output
+        .iter()
+        .try_fold(0u64, |sum, output| sum.checked_add(output.value.to_sat()));
+    rows.push(match total {
+        Some(sats) => Row::sats("Total outputs (sats)", sats),
+        None => Row::text(
+            "Total outputs (sats)",
+            "The total exceeds the representable range.",
+        ),
+    });
     rows
 }
 
 /// The armed review's report (the confirm gate's first half): the
 /// destination statement, the transaction's facts, the
-/// cannot-recall warning. Nothing is sent here; the NEXT press sends.
+/// cannot-recall warning. Nothing is sent here; the NEXT press
+/// sends. A cleartext (non-loopback http://) destination names the
+/// unencrypted connection here: the credentials and the transaction
+/// would travel in the clear, and the page's confirm gate asks
+/// before the send.
 pub fn broadcast_review_report(
     destination_url: &str,
     signed_tx_hex: &str,
@@ -621,6 +855,11 @@ pub fn broadcast_review_report(
 ) -> Result<InspectionReport, WasmError> {
     let tx = crate::support::parse_tx_hex(signed_tx_hex)?;
     let txid = tx.compute_txid().to_string();
+    let cleartext = destination_is_cleartext_remote(destination_url);
+    let mut reason = "This node is the destination: the transaction goes there and nowhere else. Broadcasting cannot be recalled. Node acceptance does not prove propagation.".to_string();
+    if cleartext {
+        reason.push_str(" This connection is not encrypted: the credentials and the transaction travel in the clear.");
+    }
     Ok(InspectionReport {
         heading: "Broadcast review".into(),
         // The armed caution rides the warning surface (the severity
@@ -634,15 +873,20 @@ pub fn broadcast_review_report(
         )],
         verdict: Verdict {
             conclusion: "Nothing is sent yet: the next press sends the transaction to this node and nowhere else.".into(),
-            reason: "This node is the destination: the transaction goes there and nowhere else. Broadcasting cannot be recalled: once the node accepts, the transaction is on the network.".into(),
+            reason,
             evidence: vec![format!("txid {txid}")],
-            next_action: "Press Broadcast transaction to send it, or edit anything on the page to disarm.".into(),
+            next_action: if cleartext {
+                "Tick the unencrypted-connection confirm to allow the send, or switch the destination to https://."
+                    .into()
+            } else {
+                "Press Broadcast transaction to send it, or edit anything on the page to disarm.".into()
+            },
         },
     })
 }
 
 /// The broadcast outcome's report: the node's acceptance (the txid)
-/// or its rejection, verbatim.
+/// or its escaped, capped rejection.
 pub fn broadcast_outcome_report(
     destination_url: &str,
     signed_tx_hex: &str,
@@ -656,34 +900,71 @@ pub fn broadcast_outcome_report(
             Badge::new(BadgeKind::Verified, "Accepted"),
             Verdict {
                 conclusion: format!("The node accepted the transaction: {txid}."),
-                reason: "The page sent the transaction to the destination and the node returned success. The transaction went there and nowhere else.".to_string(),
+                reason: "The node returned the matching txid. The page sends only to the named origin and never follows redirects.".to_string(),
                 evidence: vec![format!("txid {txid}")],
-                next_action: "The broadcast cannot be recalled. The node relays it from here; confirm the txid on the node or an explorer.".into(),
+                next_action: "The broadcast cannot be recalled. This node accepted the transaction into its mempool. Check the txid on a block explorer or other nodes to confirm whether they received it.".into(),
+            },
+        ),
+        BroadcastVerdict::AlreadyKnown { code, message } => (
+            Badge::new(BadgeKind::Unknown, "Outcome unknown"),
+            Verdict {
+                conclusion: "The node may already have the transaction.".into(),
+                reason: format!("The node replied (code {code}): {}", escaped_node_text(message)),
+                evidence: vec![format!("txid {txid}")],
+                next_action: format!("Check a block explorer for {txid} before re-broadcasting. Resending without checking can broadcast the transaction twice."),
             },
         ),
         BroadcastVerdict::Rejected { code, message } => (
             Badge::new(BadgeKind::Rejected, "Rejected by the node"),
             Verdict {
-                conclusion: "The node rejected the transaction; nothing was broadcast.".into(),
-                reason: format!("The node's rejection, verbatim (code {code}): {message}"),
+                conclusion: "The node rejected the transaction. It reports that this submission did not enter its mempool.".into(),
+                // The node's text is untrusted input: it renders
+                // escaped (quoted, control characters named,
+                // length-capped), never as the UI's own sentence.
+                reason: format!(
+                    "The node's rejection (code {code}): {}",
+                    escaped_node_text(message)
+                ),
                 evidence: vec![format!("txid {txid}")],
-                next_action: "Fix the transaction and broadcast again; everything you entered is still in place.".into(),
+                next_action: "Review the rejection and correct the transaction before broadcasting again.".into(),
             },
         ),
         BroadcastVerdict::Failed(failure) => {
-            let (badge, mut conclusion) = failure.headline();
-            conclusion.push(' ');
-            conclusion.push_str(failure.send_fact());
-            (
-                badge,
-                Verdict {
-                    conclusion,
-                    reason: failure.line(destination_url),
-                    evidence: vec![],
-                    next_action: "Check the destination and the credentials, then broadcast again."
-                        .into(),
-                },
-            )
+            // The uncertain classes (the connection dropped after the
+            // send, an unusable reply) get the OUTCOME-UNKNOWN
+            // verdict - never a failure claim: the send may have
+            // taken, so the next action names the txid check.
+            match failure.unknown_outcome_conclusion() {
+                Some(conclusion) => (
+                    Badge::new(BadgeKind::Unknown, "Outcome unknown"),
+                    Verdict {
+                        conclusion,
+                        reason: match failure {
+                            NodeCallFailure::Http(_) => "An intermediary can return an error after forwarding a transaction.".into(),
+                            NodeCallFailure::BadDestination | NodeCallFailure::EmbeddedCredentials | NodeCallFailure::Unreachable | NodeCallFailure::Unreadable | NodeCallFailure::NotJsonReply | NodeCallFailure::BadReplyShape | NodeCallFailure::RpcRejected { code: _, message: _ } => failure.line(destination_url),
+                        },
+                        evidence: vec![format!("txid {txid}")],
+                        next_action: format!(
+                            "Check a block explorer for {txid} before re-broadcasting. Resending without checking can broadcast the transaction twice."
+                        ),
+                    },
+                ),
+                None => {
+                    let (badge, mut conclusion) = failure.headline();
+                    conclusion.push_str(" Nothing was broadcast.");
+                    (
+                        badge,
+                        Verdict {
+                            conclusion,
+                            reason: failure.line(destination_url),
+                            evidence: vec![],
+                            next_action:
+                                "Check the destination and the credentials, then broadcast again."
+                                    .into(),
+                        },
+                    )
+                }
+            }
         }
     };
     Ok(InspectionReport {
@@ -691,7 +972,7 @@ pub fn broadcast_outcome_report(
         badge,
         rows: broadcast_rows(destination_url, profile_id, &txid, &tx),
         evidence: vec![EvidenceGroup::new(
-            "What was sent",
+            "Transaction in this attempt",
             vec![Row::hex(
                 "Signed transaction (hex)",
                 signed_tx_hex.trim().to_string(),
@@ -792,6 +1073,61 @@ mod tests {
         assert_eq!(destination_url_shape(url), valid, "url: {url:?}");
     }
 
+    #[test]
+    fn credentials_never_reach_destination_rows() {
+        let url = "https://user:secret@node/";
+        assert_eq!(
+            parse_destination_url(url),
+            Err(NodeCallFailure::EmbeddedCredentials)
+        );
+        let report = broadcast_review_report(url, SIGNED_TX_HEX, "Regtest").unwrap();
+        assert_eq!(report.rows.first().unwrap().value, "Destination refused");
+    }
+
+    #[rstest]
+    #[case("?x=1")]
+    #[case("#frag")]
+    #[case("?")]
+    #[case("#")]
+    #[case("?api_key=hidden")]
+    #[case("?x=y&ToKeN=hidden")]
+    #[case("#AUTH=hidden")]
+    #[case("?x=y#part&password=hidden")]
+    fn credential_parameters_are_refused_and_hidden(#[case] suffix: &str) {
+        let url = format!("https://node/rpc{suffix}");
+        assert_eq!(
+            parse_destination_url(&url),
+            Err(NodeCallFailure::EmbeddedCredentials)
+        );
+        let report = broadcast_review_report(&url, SIGNED_TX_HEX, "Regtest").unwrap();
+        assert_eq!(
+            report.rows.first().unwrap().value,
+            "https://node/rpc [query hidden]"
+        );
+    }
+
+    #[test]
+    fn total_overflow_has_no_numeric_value() {
+        let mut tx = crate::support::parse_tx_hex(SIGNED_TX_HEX).unwrap();
+        tx.output = [u64::MAX, 1]
+            .map(|sats| bitcoin::TxOut {
+                value: bitcoin::Amount::from_sat(sats),
+                script_pubkey: bitcoin::ScriptBuf::new(),
+            })
+            .into();
+        let rows = broadcast_rows(
+            "https://node",
+            "Regtest",
+            &tx.compute_txid().to_string(),
+            &tx,
+        );
+        let total = rows
+            .iter()
+            .find(|row| row.label == "Total outputs (sats)")
+            .unwrap();
+        assert_eq!(total.value, "The total exceeds the representable range.");
+    }
+
     /// Base64 against the RFC 4648 test vectors (empty through six
     /// bytes: every padding shape).
     #[rstest]
@@ -847,19 +1183,19 @@ mod tests {
     #[rstest]
     #[case(
         NodeCallFailure::BadDestination,
-        "No request was sent: the destination is not an http:// or https:// address. Enter the node's address, like http://192.168.1.46:8332."
+        "The browser refused the destination URL. Nothing was sent. Check the http:// or https:// address and port."
     )]
     #[case(
         NodeCallFailure::Unreachable,
-        "The browser could not reach the node at http://node:8332. Check the address and port, and that the node accepts requests from this page."
+        "The browser reported a request failure at http://node:8332. The page refuses to follow redirects; the browser does not distinguish a blocked redirect from other network failures."
     )]
     #[case(
         NodeCallFailure::Http(401),
-        "The node refused the credentials (the server answered). Check the username and password."
+        "An HTTP server refused the credentials (401). Whether that server was the node is not known; check the URL, port, and credentials."
     )]
     #[case(
         NodeCallFailure::Http(403),
-        "The node refused the credentials (the server answered). Check the username and password."
+        "The server answered 403 Forbidden: authentication may have succeeded but the server refused the action, or an intermediary refused access. Check the URL, the credentials, and the server's access rules."
     )]
     #[case(
         NodeCallFailure::Http(404),
@@ -879,7 +1215,7 @@ mod tests {
     )]
     #[case(
         NodeCallFailure::BadReplyShape,
-        "The node answered, but the reply did not carry the expected answer."
+        "The server answered, but the reply was not a usable node answer: whether it reached the node is not known."
     )]
     fn failure_lines_name_the_class_in_plain_terms(
         #[case] failure: NodeCallFailure,
@@ -892,65 +1228,90 @@ mod tests {
         assert!(!line.contains("JSON"), "line: {line}");
     }
 
-    /// An HTTP 401/403 means the node WAS reached and refused the
-    /// credentials: the probe's and the broadcast's headlines must
-    /// say exactly that, never that the node was unreachable, and
-    /// the broadcast adds the honest send fact.
-    #[rstest]
-    #[case(401)]
-    #[case(403)]
-    fn a_credentials_refusal_headline_agrees_with_the_wire(#[case] status: u16) {
+    #[test]
+    fn forbidden_does_not_identify_the_responder() {
+        let url = "http://node:8332";
+        let probe = probe_report(
+            url,
+            "Regtest",
+            &ProbeOutcome::Failed(NodeCallFailure::Http(403)),
+        );
+        let report = probe;
+        assert_eq!(report.badge.label, "403 Forbidden");
+        assert!(
+            report
+                .verdict
+                .conclusion
+                .contains("The server refused access (403 Forbidden).")
+        );
+        assert!(!report.verdict.conclusion.contains("reached"));
+        assert!(report.verdict.reason.contains("authentication may have succeeded but the server refused the action, or an intermediary refused access"));
+    }
+
+    #[test]
+    fn a_credentials_refusal_headline_agrees_with_the_wire() {
+        let status = 401;
+        let expected = "An HTTP server refused the credentials (401). Whether that server was the node is not known; check the URL, port, and credentials.";
         let report = probe_report(
-            "http://node:8332",
+            "https://node:8332",
             "Regtest",
             &ProbeOutcome::Failed(NodeCallFailure::Http(status)),
         );
-        assert!(
-            report
-                .verdict
-                .conclusion
-                .contains("The node was reached, and it refused the credentials"),
-            "conclusion: {}",
-            report.verdict.conclusion
+        assert_eq!(report.badge.kind, BadgeKind::Rejected);
+        assert_eq!(report.verdict.conclusion, expected);
+        assert_eq!(report.verdict.reason, expected);
+    }
+
+    #[test]
+    fn http_send_errors_cannot_establish_non_submission() {
+        let txid = crate::support::parse_tx_hex(SIGNED_TX_HEX)
+            .unwrap()
+            .compute_txid();
+        for status in [401, 403, 404, 502, 504] {
+            let report = broadcast_outcome_report(
+                "https://node:8332",
+                SIGNED_TX_HEX,
+                "Regtest",
+                &BroadcastVerdict::Failed(NodeCallFailure::Http(status)),
+            )
+            .unwrap();
+            assert_eq!(report.badge.label, "Outcome unknown");
+            assert_eq!(
+                report.verdict.conclusion,
+                format!(
+                    "An HTTP server answered with status {status}. Whether it forwarded the transaction to the node and the node processed it is NOT KNOWN."
+                )
+            );
+            assert!(report.verdict.reason.contains("intermediary"));
+            assert_eq!(
+                report.verdict.next_action,
+                format!(
+                    "Check a block explorer for {txid} before re-broadcasting. Resending without checking can broadcast the transaction twice."
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn malformed_replies_do_not_identify_the_node() {
+        let url = "https://node:8332";
+        let expected = "The server answered, but the reply was not a usable node answer: whether it reached the node is not known.";
+        let probe = probe_report(
+            url,
+            "Regtest",
+            &ProbeOutcome::Failed(NodeCallFailure::BadReplyShape),
         );
-        assert!(
-            !report.verdict.conclusion.contains("not reached"),
-            "conclusion: {}",
-            report.verdict.conclusion
-        );
-        assert!(
-            report
-                .verdict
-                .reason
-                .contains("The node refused the credentials (the server answered)"),
-            "reason: {}",
-            report.verdict.reason
-        );
-        let outcome = broadcast_outcome_report(
-            "http://node:8332",
+        let send = broadcast_outcome_report(
+            url,
             SIGNED_TX_HEX,
             "Regtest",
-            &BroadcastVerdict::Failed(NodeCallFailure::Http(status)),
+            &BroadcastVerdict::Failed(NodeCallFailure::BadReplyShape),
         )
-        .expect("the fixture transaction parses");
-        assert!(
-            outcome
-                .verdict
-                .conclusion
-                .contains("The node was reached, and it refused the credentials"),
-            "conclusion: {}",
-            outcome.verdict.conclusion
-        );
-        assert!(
-            outcome.verdict.conclusion.contains("Nothing was broadcast"),
-            "conclusion: {}",
-            outcome.verdict.conclusion
-        );
-        assert!(
-            !outcome.verdict.conclusion.contains("did not reach"),
-            "conclusion: {}",
-            outcome.verdict.conclusion
-        );
+        .unwrap();
+        assert_eq!(probe.verdict.conclusion, expected);
+        assert_eq!(probe.verdict.reason, expected);
+        assert_eq!(send.verdict.reason, expected);
+        assert_eq!(send.badge.label, "Outcome unknown");
     }
 
     /// A 404 means the server answered but no node interface lives at
@@ -985,17 +1346,201 @@ mod tests {
         );
     }
 
-    /// The node's rejection renders its reason verbatim, code
-    /// included.
+    /// A short RPC error includes the code and quoted reason.
     #[test]
-    fn a_rejection_line_carries_the_verbatim_message() {
+    fn a_rejection_line_carries_the_quoted_message() {
         let failure = NodeCallFailure::RpcRejected {
             code: -26,
             message: "bad-txns-inputs-missing".to_string(),
         };
         assert_eq!(
             failure.line("http://node:8332"),
-            "The node rejected the request (code -26): bad-txns-inputs-missing"
+            r#"The node returned an RPC error (code -26): "bad-txns-inputs-missing""#
+        );
+    }
+
+    /// The broadcast outcome's rejection renders the node's UNTRUSTED
+    /// text escaped: quoted, control characters named, so the node's
+    /// answer can never impersonate the UI's own sentences.
+    #[test]
+    fn the_broadcast_rejection_renders_the_node_text_escaped() {
+        let report = broadcast_outcome_report(
+            "http://node:8332",
+            SIGNED_TX_HEX,
+            "Regtest",
+            &BroadcastVerdict::Rejected {
+                code: -26,
+                message: "txn-already-in-mempool\n\u{7f}\"fake verdict:\" more".to_string(),
+            },
+        )
+        .expect("the fixture transaction parses");
+        assert!(
+            report
+                .verdict
+                .reason
+                .contains("\"txn-already-in-mempool\\u{0a}\\u{7f}\\\"fake verdict:\\\" more\""),
+            "reason: {}",
+            report.verdict.reason
+        );
+    }
+
+    /// A node message beyond the cap renders truncated, never
+    /// flooding the report.
+    #[test]
+    fn a_hostile_node_message_renders_truncated_and_escaped() {
+        let report = broadcast_outcome_report(
+            "http://node:8332",
+            SIGNED_TX_HEX,
+            "Regtest",
+            &BroadcastVerdict::Rejected {
+                code: -1,
+                message: "x".repeat(500),
+            },
+        )
+        .expect("the fixture transaction parses");
+        assert_eq!(
+            report.verdict.reason,
+            format!(
+                r#"The node's rejection (code -1): "{}... (the node's message was truncated)""#,
+                "x".repeat(200)
+            )
+        );
+    }
+
+    /// THE OUTCOME-UNKNOWN STATE: a send whose connection dies after
+    /// submission gets its own verdict - whether the node accepted is
+    /// NOT KNOWN, the next action names the txid check before any
+    /// re-broadcast, and no failure claim ("Nothing was broadcast")
+    /// renders.
+    #[test]
+    fn the_dropped_connection_after_the_send_reads_outcome_unknown() {
+        let report = broadcast_outcome_report(
+            "http://node:8332",
+            SIGNED_TX_HEX,
+            "Regtest",
+            &BroadcastVerdict::Failed(NodeCallFailure::Unreachable),
+        )
+        .expect("the fixture transaction parses");
+        assert_eq!(report.badge.label, "Outcome unknown");
+        assert_eq!(
+            report.verdict.conclusion,
+            "No reply was available: whether the node accepted the transaction is NOT KNOWN."
+        );
+        assert!(
+            report
+                .verdict
+                .reason
+                .contains("refuses to follow redirects")
+        );
+        assert!(
+            report
+                .verdict
+                .next_action
+                .contains("before re-broadcasting")
+        );
+        let txid = crate::support::parse_tx_hex(SIGNED_TX_HEX)
+            .expect("the fixture parses")
+            .compute_txid()
+            .to_string();
+        assert!(report.verdict.next_action.contains(&txid));
+        assert!(!report.verdict.conclusion.contains("Nothing was broadcast"));
+        assert!(!report.verdict.conclusion.contains("rejected"));
+    }
+
+    #[rstest]
+    #[case(NodeCallFailure::Http(502))]
+    #[case(NodeCallFailure::Http(504))]
+    #[case(NodeCallFailure::Http(408))]
+    #[case(NodeCallFailure::RpcRejected { code: -26, message: "nope".into() })]
+    #[case(NodeCallFailure::Unreadable)]
+    #[case(NodeCallFailure::NotJsonReply)]
+    #[case(NodeCallFailure::BadReplyShape)]
+    fn an_unusable_reply_also_reads_outcome_unknown(#[case] failure: NodeCallFailure) {
+        let report = broadcast_outcome_report(
+            "http://node:8332",
+            SIGNED_TX_HEX,
+            "Regtest",
+            &BroadcastVerdict::Failed(failure),
+        )
+        .expect("the fixture transaction parses");
+        assert_eq!(report.badge.label, "Outcome unknown");
+        assert!(
+            report.verdict.conclusion.contains("NOT KNOWN"),
+            "conclusion: {}",
+            report.verdict.conclusion
+        );
+    }
+
+    #[rstest]
+    #[case(NodeCallFailure::BadDestination)]
+    #[case(NodeCallFailure::EmbeddedCredentials)]
+    fn the_definite_classes_keep_their_failure_claims(#[case] failure: NodeCallFailure) {
+        let report = broadcast_outcome_report(
+            "http://node:8332",
+            SIGNED_TX_HEX,
+            "Regtest",
+            &BroadcastVerdict::Failed(failure),
+        )
+        .expect("the fixture transaction parses");
+        assert_ne!(report.badge.label, "Outcome unknown");
+        assert!(
+            report.verdict.conclusion.contains("Nothing was broadcast"),
+            "conclusion: {}",
+            report.verdict.conclusion
+        );
+    }
+
+    /// The cleartext-destination classifier: an http:// URL off the
+    /// loopback is cleartext; localhost/127.x/[::1] and every https://
+    /// URL are not; the scheme's absence is not cleartext (the shape
+    /// check refuses it upstream).
+    #[rstest]
+    #[case("http://192.168.1.46:8332", true)]
+    #[case("http://node.example.com:8332", true)]
+    #[case("http://localhost.evil.com:8332", true)]
+    #[case("http://localhost:8332", false)]
+    #[case("http://LOCALHOST:8332", false)]
+    #[case("http://127.0.0.1:5555", false)]
+    #[case("http://127.9.9.9:8332", false)]
+    #[case("http://127.example.com", true)]
+    #[case(r"http://example.com\@localhost", true)]
+    #[case("http://example.com", true)]
+    #[case("http://[::1]:8332", false)]
+    #[case("https://node.example.com:8332", false)]
+    #[case("", false)]
+    #[case("not a url", false)]
+    fn the_cleartext_destination_classifier(#[case] url: &str, #[case] want_cleartext: bool) {
+        assert_eq!(
+            destination_is_cleartext_remote(url),
+            want_cleartext,
+            "{url}"
+        );
+    }
+
+    /// The armed review names the unencrypted connection for a
+    /// cleartext destination (the warning + the confirm's next
+    /// action), and stays silent for a loopback one.
+    #[rstest]
+    #[case("http://192.168.1.46:8332", true)]
+    #[case("http://127.0.0.1:8332", false)]
+    fn the_review_names_the_cleartext_connection(
+        #[case] destination: &str,
+        #[case] want_warning: bool,
+    ) {
+        let report = broadcast_review_report(destination, SIGNED_TX_HEX, "Regtest")
+            .expect("the fixture transaction parses");
+        assert_eq!(
+            report.verdict.reason.contains("not encrypted"),
+            want_warning,
+            "reason: {}",
+            report.verdict.reason
+        );
+        assert_eq!(
+            report
+                .verdict
+                .next_action
+                .contains("unencrypted-connection confirm"),
+            want_warning
         );
     }
 
@@ -1012,18 +1557,23 @@ mod tests {
         ChainProfile::Regtest,
         ChainMatch::Mismatch
     )]
+    #[case::version_two(
+        r#"{"jsonrpc":"2.0","id":1,"result":{"chain":"main","initialblockdownload":false}}"#,
+        ChainProfile::Mainnet,
+        ChainMatch::Confirmed
+    )]
     #[case::core_23_testnet_name(
-        r#"{"result":{"chain":"test","initialblockdownload":true},"error":null}"#,
+        r#"{"id":1,"result":{"chain":"test","initialblockdownload":true},"error":null}"#,
         ChainProfile::Testnet3,
         ChainMatch::Confirmed
     )]
     #[case::core_24_testnet_name(
-        r#"{"result":{"chain":"testnet3","initialblockdownload":true},"error":null}"#,
+        r#"{"id":1,"result":{"chain":"testnet3","initialblockdownload":true},"error":null}"#,
         ChainProfile::Testnet3,
         ChainMatch::Confirmed
     )]
     #[case::xbt_unchecked(
-        r#"{"result":{"chain":"main","initialblockdownload":false},"error":null}"#,
+        r#"{"id":1,"result":{"chain":"main","initialblockdownload":false},"error":null}"#,
         ChainProfile::Xbt,
         ChainMatch::Unchecked
     )]
@@ -1044,7 +1594,7 @@ mod tests {
                 // The IBD fact rides the reply, defaulting false.
                 assert_eq!(
                     initial_block_download,
-                    reply.contains("initialblockdownload\":true")
+                    Some(reply.contains("initialblockdownload\":true"))
                 );
             }
             ProbeOutcome::Failed(failure) => {
@@ -1058,10 +1608,26 @@ mod tests {
     /// their class.
     #[rstest]
     #[case::not_json("not json at all", NodeCallFailure::NotJsonReply)]
-    #[case::wrong_shape(r#"{"result":[1,2,3]}"#, NodeCallFailure::BadReplyShape)]
-    #[case::null_result(r#"{"result":null,"error":null}"#, NodeCallFailure::BadReplyShape)]
+    #[case(
+        r#"{"result":{"chain":"main","chain":"test"},"error":null,"id":1}"#,
+        NodeCallFailure::BadReplyShape
+    )]
+    #[case::contradictory(
+        r#"{"id":1,"result":{"chain":"main"},"error":{"code":-5,"message":"error"}}"#,
+        NodeCallFailure::BadReplyShape
+    )]
+    #[case::wrong_shape(r#"{"id":1,"result":["main",false]}"#, NodeCallFailure::BadReplyShape)]
+    #[case::missing_id(
+        r#"{"result":{"chain":"main","initialblockdownload":false}}"#,
+        NodeCallFailure::BadReplyShape
+    )]
+    #[case::null_result(
+        r#"{"id":1,"result":null,"error":null}"#,
+        NodeCallFailure::BadReplyShape
+    )]
+    #[case::both_members(r#"{"jsonrpc":"2.0","id":1,"result":{"chain":"main","initialblockdownload":false},"error":null}"#, NodeCallFailure::BadReplyShape)]
     #[case::rpc_error(
-        r#"{"result":null,"error":{"code":-5,"message":"No such help topic"}}"#,
+        r#"{"id":1,"result":null,"error":{"code":-5,"message":"No such help topic"}}"#,
         NodeCallFailure::RpcRejected { code: -5, message: "No such help topic".to_string() }
     )]
     fn a_malformed_chain_info_reply_classifies_its_failure(
@@ -1072,13 +1638,11 @@ mod tests {
         assert_eq!(outcome, ProbeOutcome::Failed(expected));
     }
 
-    /// A sendrawtransaction reply classifies: the error's absence is
-    /// the acceptance (whatever the result field holds), the error's
-    /// presence is the verbatim rejection.
     #[rstest]
-    #[case::accepted_modern(r#"{"result":"abc123","error":null,"id":1}"#)]
-    #[case::accepted_legacy(r#"{"result":null,"error":null}"#)]
-    fn an_error_free_send_reply_is_the_acceptance(#[case] reply: &str) {
+    #[case(r#"{"result":"computed-txid","error":null,"id":1}"#)]
+    #[case(r#"{"id":1,"result":"computed-txid"}"#)]
+    #[case(r#"{"jsonrpc":"2.0","id":1,"result":"computed-txid"}"#)]
+    fn only_the_matching_send_result_confirms_acceptance(#[case] reply: &str) {
         let verdict = classify_send_raw_reply(reply, "computed-txid");
         assert_eq!(
             verdict,
@@ -1088,29 +1652,198 @@ mod tests {
         );
     }
 
-    /// The node's sendrawtransaction rejection carries its reason
-    /// verbatim (the relay-policy message the verdict shows).
-    #[test]
-    fn a_send_rejection_carries_the_verbatim_reason() {
-        let reply = r#"{"result":null,"error":{"code":-27,"message":"txn-already-in-mempool"}}"#;
-        let verdict = classify_send_raw_reply(reply, "computed-txid");
-        assert_eq!(
-            verdict,
+    #[rstest]
+    #[case(-32603, "Internal error", false)]
+    #[case(-32600, "invalid transaction", false)]
+    #[case(-28, "Dust index unavailable during initialization", false)]
+    #[case(-10, "dust", false)]
+    #[case(-9, "already known", false)]
+    #[case(-8, "invalid transaction", false)]
+    #[case(-25, "missing-inputs", true)]
+    #[case(-26, "unknown error", true)]
+    #[case(-26, "Input already in use by another transaction", true)]
+    #[case(-25, "already in chains", true)]
+    #[case(-26, "notalready known", true)]
+    #[case(-26, "invalid transaction", true)]
+    #[case(-26, "insufficient fee", true)]
+    #[case(-26, " txn-mempool-conflict", true)]
+    fn only_transaction_errors_establish_rejection(
+        #[case] code: i64,
+        #[case] message: &str,
+        #[case] rejected: bool,
+    ) {
+        let verdict = classify_send_error(RpcErrorBody {
+            code,
+            message: message.into(),
+        });
+        let expected = if rejected {
             BroadcastVerdict::Rejected {
-                code: -27,
-                message: "txn-already-in-mempool".to_string()
+                code,
+                message: message.into(),
+            }
+        } else {
+            BroadcastVerdict::Failed(NodeCallFailure::RpcRejected {
+                code,
+                message: message.into(),
+            })
+        };
+        assert_eq!(verdict, expected);
+    }
+
+    #[rstest]
+    #[case("\"invalid\"")]
+    #[case("\"1.0\"")]
+    #[case("null")]
+    #[case("2")]
+    fn both_doors_refuse_invalid_versions(#[case] version: &str) {
+        let probe = format!(r#"{{"jsonrpc":{version},"id":1,"result":{{"chain":"main"}}}}"#);
+        let send = format!(r#"{{"jsonrpc":{version},"id":1,"result":"computed-txid"}}"#);
+        assert_eq!(
+            classify_chain_info_reply(&probe, ChainProfile::Mainnet),
+            ProbeOutcome::Failed(NodeCallFailure::BadReplyShape)
+        );
+        assert_eq!(
+            classify_send_raw_reply(&send, "computed-txid"),
+            BroadcastVerdict::Failed(NodeCallFailure::BadReplyShape)
+        );
+    }
+
+    #[rstest]
+    #[trace]
+    fn probe_escapes_chain_everywhere(#[from(random_seed)] seed: u64) {
+        let letter = if randomness::test_rng(seed).next_u32().is_multiple_of(2) {
+            'x'
+        } else {
+            '界'
+        };
+        let chain = format!("\n{}", letter.to_string().repeat(5000));
+        let reply = serde_json::json!({"id":1,"result":{"chain":chain}});
+        let outcome = classify_chain_info_reply(&reply.to_string(), ChainProfile::Mainnet);
+        let report = probe_report("https://node", "Mainnet", &outcome);
+        let expected = format!(
+            "\"\\u{{0a}}{}... (the node's message was truncated)\"",
+            letter.to_string().repeat(199)
+        );
+        assert_eq!(report.rows.get(2).unwrap().value, expected);
+        assert!(report.verdict.reason.contains(&expected));
+        assert_eq!(
+            report.verdict.evidence.first().unwrap(),
+            &format!("node chain {expected}")
+        );
+    }
+
+    #[test]
+    fn probe_and_send_escape_and_cap_rpc_errors() {
+        let message = format!("line\n{}", "x".repeat(5000));
+        let reply =
+            serde_json::json!({"id":1,"error":{"code":-32603,"message":message}}).to_string();
+        let probe = probe_report(
+            "https://node",
+            "Regtest",
+            &classify_chain_info_reply(&reply, ChainProfile::Regtest),
+        );
+        let send = broadcast_outcome_report(
+            "https://node",
+            SIGNED_TX_HEX,
+            "Regtest",
+            &classify_send_raw_reply(&reply, "txid"),
+        )
+        .unwrap();
+        assert_eq!(probe.verdict.reason, send.verdict.reason);
+        assert!(probe.verdict.reason.contains(r"line\u{0a}"));
+        assert!(probe.verdict.reason.contains("truncated"));
+        assert!(probe.verdict.reason.len() < 350);
+        assert_eq!(send.badge.kind, BadgeKind::Unknown);
+    }
+
+    #[rstest]
+    #[case(-27, "Transaction already confirmed")]
+    #[case(-27, "unrelated wording")]
+    #[case(-27, "txn-already-in-mempool")]
+    #[case(-25, "already known")]
+    #[case(-26, "txn-already-in-mempool")]
+    #[case(-26, "txn-already--in-mempool")]
+    #[case(-26, "transaction already  in mempool")]
+    #[case(-26, "Transaction already in the mempool.")]
+    #[case(-26, "txn-already-known")]
+    #[case(-26, "Already IN chain")]
+    #[case(-26, "Block already known")]
+    #[case(-26, "Already have transaction")]
+    fn duplicate_submissions_do_not_establish_rejection(#[case] code: i64, #[case] message: &str) {
+        let reply =
+            serde_json::json!({"id":1,"result":null,"error":{"code":code,"message":message}});
+        assert_eq!(
+            classify_send_raw_reply(&reply.to_string(), "computed-txid"),
+            BroadcastVerdict::AlreadyKnown {
+                code,
+                message: message.to_owned()
             }
         );
     }
 
+    #[test]
+    fn repeated_unmodeled_members_invalidate_the_whole_reply() {
+        let reply = r#"{"id":1,"error":{"code":-26,"message":"rejected","data":1,"data":2}}"#;
+        assert_eq!(
+            classify_chain_info_reply(reply, ChainProfile::Mainnet),
+            ProbeOutcome::Failed(NodeCallFailure::BadReplyShape)
+        );
+        assert_eq!(
+            classify_send_raw_reply(reply, "computed-txid"),
+            BroadcastVerdict::Failed(NodeCallFailure::BadReplyShape)
+        );
+        for probe in [
+            r#"{"id":1,"result":{"chain":"main","blocks":1,"blocks":2}}"#,
+            r#"{"id":1,"result":{"chain":"main","extra":[{"x":1,"\u0078":2}]}}"#,
+        ] {
+            assert_eq!(
+                classify_chain_info_reply(probe, ChainProfile::Mainnet),
+                ProbeOutcome::Failed(NodeCallFailure::BadReplyShape)
+            );
+        }
+    }
+
     /// A malformed sendrawtransaction reply classifies its failure.
-    /// (A foreign result FIELD does not: acceptance is the error's
-    /// absence, so the case that fails the shape is a malformed
-    /// error object.)
     #[rstest]
+    #[case("", NodeCallFailure::NotJsonReply)]
+    #[case(r#"{"result":"computed-txid"}"#, NodeCallFailure::BadReplyShape)]
+    #[case("200", NodeCallFailure::BadReplyShape)]
+    #[case("{}", NodeCallFailure::BadReplyShape)]
+    #[case(
+        r#"{"id":1,"result":null,"error":null}"#,
+        NodeCallFailure::BadReplyShape
+    )]
+    #[case::both_members(
+        r#"{"jsonrpc":"2.0","id":1,"result":"computed-txid","error":null}"#,
+        NodeCallFailure::BadReplyShape
+    )]
+    #[case(
+        r#"{"result":"abc123","error":null,"id":1}"#,
+        NodeCallFailure::BadReplyShape
+    )]
+    #[case(r#"{"id":1,"error":[-26,"rejected"]}"#, NodeCallFailure::BadReplyShape)]
+    #[case(
+        r#"{"id":2,"error":{"code":-26,"message":"rejected"}}"#,
+        NodeCallFailure::BadReplyShape
+    )]
+    #[case(
+        r#"{"id":2,"id":1,"result":"computed-txid"}"#,
+        NodeCallFailure::BadReplyShape
+    )]
+    #[case(
+        r#"{"jsonrpc":null,"jsonrpc":"2.0","id":1,"result":"computed-txid"}"#,
+        NodeCallFailure::BadReplyShape
+    )]
+    #[case(r#"{"id":2,"result":"computed-txid"}"#, NodeCallFailure::BadReplyShape)]
+    #[case(
+        r#"{"id":null,"result":"computed-txid"}"#,
+        NodeCallFailure::BadReplyShape
+    )]
+    #[case(r#"{"id":1,"result":42}"#, NodeCallFailure::BadReplyShape)]
+    #[case(r#"["computed-txid",null]"#, NodeCallFailure::BadReplyShape)]
     #[case::not_json("<html>gone</html>", NodeCallFailure::NotJsonReply)]
     #[case::bad_error_shape(
-        r#"{"error":{"code":"x","message":1}}"#,
+        r#"{"id":1,"error":{"code":"x","message":1}}"#,
         NodeCallFailure::BadReplyShape
     )]
     fn a_malformed_send_reply_classifies_its_failure(
@@ -1191,7 +1924,7 @@ mod tests {
         let outcome = ProbeOutcome::Reachable {
             chain: "regtest".to_string(),
             chain_match: ChainMatch::Mismatch,
-            initial_block_download: false,
+            initial_block_download: Some(false),
         };
         let report = probe_report("http://192.168.1.46:8332", "Mainnet", &outcome);
         assert_eq!(report.rows[0].label, "Destination");
@@ -1200,7 +1933,7 @@ mod tests {
             report
                 .verdict
                 .reason
-                .contains("The node runs regtest, but this draft targets Mainnet"),
+                .contains("The node runs \"regtest\", but this draft targets Mainnet"),
             "reason: {}",
             report.verdict.reason
         );
@@ -1213,7 +1946,7 @@ mod tests {
         let syncing = ProbeOutcome::Reachable {
             chain: "regtest".to_string(),
             chain_match: ChainMatch::Confirmed,
-            initial_block_download: true,
+            initial_block_download: Some(true),
         };
         let report = probe_report("http://node:8332", "Regtest", &syncing);
         assert!(
@@ -1228,19 +1961,35 @@ mod tests {
                 .any(|row| row.label == "Initial block download"),
             "the IBD state is a named row"
         );
-        let synced = ProbeOutcome::Reachable {
-            chain: "regtest".to_string(),
-            chain_match: ChainMatch::Confirmed,
-            initial_block_download: false,
-        };
+        let missing = classify_chain_info_reply(
+            r#"{"id":1,"result":{"chain":"regtest"}}"#,
+            anvil_chain::ChainProfile::Regtest,
+        );
+        let report = probe_report("http://node:8332", "Regtest", &missing);
+        assert_eq!(
+            report.rows.last().unwrap().value,
+            "the node did not report whether it is syncing"
+        );
+        assert_eq!(report.badge.kind, BadgeKind::Unknown);
+        assert!(report.verdict.reason.contains("did not report"));
+        let synced = classify_chain_info_reply(
+            r#"{"id":1,"result":{"chain":"regtest","initialblockdownload":false}}"#,
+            anvil_chain::ChainProfile::Regtest,
+        );
         let report = probe_report("http://node:8332", "Regtest", &synced);
+        assert_eq!(report.rows.last().unwrap().value, "no");
+        assert_eq!(report.badge.kind, BadgeKind::Verified);
         assert!(!report.verdict.reason.contains("initial block download"));
     }
 
-    /// The failed probe's report keeps headline and reason on the
-    /// same page as the wire: an unreachable destination headlines
-    /// the no-answer fact, and the reason names the node it could
-    /// not reach.
+    #[test]
+    fn node_text_exposes_direction_controls() {
+        assert_eq!(
+            escaped_node_text("\u{202e}text\u{2066}"),
+            "\"\\u{202e}text\\u{2066}\""
+        );
+    }
+
     #[test]
     fn the_probe_report_names_the_failure_class() {
         let report = probe_report(
@@ -1252,7 +2001,7 @@ mod tests {
             report
                 .verdict
                 .conclusion
-                .contains("The node was not reached"),
+                .contains("Whether the request reached the node is unknown"),
             "conclusion: {}",
             report.verdict.conclusion
         );
@@ -1260,7 +2009,7 @@ mod tests {
             report
                 .verdict
                 .reason
-                .contains("The browser could not reach the node at http://node:8332"),
+                .contains("does not distinguish a blocked redirect"),
             "reason: {}",
             report.verdict.reason
         );
@@ -1300,13 +2049,14 @@ mod tests {
     }
 
     /// The accepted outcome's report names the txid; the rejected
-    /// outcome's report carries the node's reason verbatim; and NO
+    /// outcome's report carries the node's reason; and NO
     /// outcome layer ever carries the credentials (the randomized
     /// password below would surface here).
     #[rstest]
     #[case::accepted(BroadcastVerdict::Accepted { txid: "computed-txid".to_string() })]
     #[case::rejected(BroadcastVerdict::Rejected { code: -27, message: "txn-already-in-mempool".to_string() })]
     #[case::failed(BroadcastVerdict::Failed(NodeCallFailure::Http(401)))]
+    #[case::uncertain(BroadcastVerdict::Failed(NodeCallFailure::Http(504)))]
     fn the_outcome_report_never_carries_the_credentials(
         #[case] outcome: BroadcastVerdict,
         #[from(random_seed)] seed: u64,
@@ -1327,6 +2077,12 @@ mod tests {
         };
         let report = broadcast_outcome_report(&destination.url, SIGNED_TX_HEX, "Regtest", &outcome)
             .expect("the fixture transaction parses");
+        let original = report.verdict.conclusion.clone();
+        let report = send_report_for_revision(report, 0, 0);
+        assert_eq!(report.verdict.conclusion, original);
+        let report = send_report_for_revision(report, 0, 1);
+        assert!(report.verdict.conclusion.starts_with(&original));
+        assert!(report.verdict.conclusion.contains("fields changed"));
         let rendered = serde_json::to_string(&report).expect("reports serialize");
         assert!(
             !rendered.contains(&password),
@@ -1340,7 +2096,7 @@ mod tests {
 
     /// The accepted outcome's report states the acceptance and the
     /// cannot-recall fact; the rejected outcome states nothing was
-    /// broadcast and carries the verbatim reason.
+    /// broadcast and carries the rejection reason.
     #[test]
     fn the_outcome_report_renders_both_node_answers() {
         let accepted = broadcast_outcome_report(
@@ -1352,6 +2108,11 @@ mod tests {
             },
         )
         .expect("the fixture transaction parses");
+        assert!(accepted.verdict.reason.contains("never follows redirects"));
+        assert_eq!(
+            accepted.verdict.next_action,
+            "The broadcast cannot be recalled. This node accepted the transaction into its mempool. Check the txid on a block explorer or other nodes to confirm whether they received it."
+        );
         assert!(
             accepted
                 .verdict
@@ -1362,23 +2123,38 @@ mod tests {
             "http://node:8332",
             SIGNED_TX_HEX,
             "Regtest",
-            &BroadcastVerdict::Rejected {
+            &classify_send_raw_reply(
+                r#"{"id":1,"error":{"code":-26,"message":"missing inputs"}}"#,
+                "computed-txid",
+            ),
+        )
+        .unwrap();
+        assert_eq!(rejected.badge.kind, BadgeKind::Rejected);
+        assert_eq!(
+            rejected.verdict.reason,
+            r#"The node's rejection (code -26): "missing inputs""#
+        );
+        assert!(rejected.verdict.conclusion.contains("this submission"));
+        let known = broadcast_outcome_report(
+            "http://node:8332",
+            SIGNED_TX_HEX,
+            "Regtest",
+            &BroadcastVerdict::AlreadyKnown {
                 code: -27,
                 message: "txn-already-in-mempool".to_string(),
             },
         )
         .expect("the fixture transaction parses");
+        assert_eq!(known.badge.kind, BadgeKind::Unknown);
+        assert!(known.verdict.conclusion.contains("may already have"));
+        assert!(known.verdict.next_action.contains("explorer"));
         assert!(
-            rejected
+            known
                 .verdict
-                .conclusion
-                .contains("nothing was broadcast")
+                .next_action
+                .ends_with("Resending without checking can broadcast the transaction twice.")
         );
-        assert!(
-            rejected.verdict.reason.contains("txn-already-in-mempool"),
-            "reason: {}",
-            rejected.verdict.reason
-        );
+        assert!(known.verdict.reason.contains("txn-already-in-mempool"));
         let failed = broadcast_outcome_report(
             "http://node:8332",
             SIGNED_TX_HEX,
@@ -1386,16 +2162,19 @@ mod tests {
             &BroadcastVerdict::Failed(NodeCallFailure::Unreachable),
         )
         .expect("the fixture transaction parses");
+        // The transport death after submission is the OUTCOME-UNKNOWN
+        // state: never a failure claim.
+        assert_eq!(failed.badge.label, "Outcome unknown");
         assert!(
             failed
                 .verdict
                 .conclusion
-                .contains("The node was not reached"),
+                .contains("whether the node accepted the transaction is NOT KNOWN"),
             "conclusion: {}",
             failed.verdict.conclusion
         );
         assert!(
-            failed.verdict.conclusion.contains("Nothing was broadcast"),
+            !failed.verdict.conclusion.contains("Nothing was broadcast"),
             "conclusion: {}",
             failed.verdict.conclusion
         );

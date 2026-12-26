@@ -6,9 +6,11 @@
 //! public material.
 
 use crate::error::WasmError;
+use crate::psbt::{self, Readiness};
 use crate::report::{Badge, BadgeKind, InspectionReport, Row, Verdict};
 use crate::support::{narrow, parse_tx_hex};
-use crate::tx::{TxOutSpec, engine_prevouts};
+use crate::tx::{TxOutSpec, engine_prevouts, tx_validity_typed};
+use crate::{SignatureLayer, SignatureStatus};
 use anvil_chain::ChainProfile;
 use anvil_core::SighashMode;
 use anvil_sign::{
@@ -405,5 +407,136 @@ pub fn derive_report(view: &DeriveView) -> InspectionReport {
             evidence: vec![format!("child fingerprint {fingerprint}", fingerprint = view.fingerprint)],
             next_action: "Keep the child xprv secret like the parent; inspect it to see its addresses.".into(),
         },
+    }
+}
+
+/// The first input a signature can land on: the PSBT's earliest
+/// unsigned input per the readiness door, else the raw transaction's
+/// earliest unsigned input. `None` when the artifact names nothing
+/// signable: fully signed, unsigned in neither form, or unparsable
+/// (the PSBT parse's refusal reads as no pick, the same verdict the
+/// artifact render gives it). The Sign page's input-index default;
+/// the UI calls it and stamps the field.
+pub fn first_signable_input(artifact: &str) -> Option<usize> {
+    if artifact.starts_with("cHNidP") {
+        psbt::psbt_finalizability_typed(artifact)
+            .ok()
+            .and_then(|report| match psbt::readiness(&report) {
+                Readiness::Sign(indices) => indices.first().copied(),
+                Readiness::Finalize | Readiness::Blocked(_) => None,
+            })
+    } else if let SignatureLayer::PerInput(inputs) = tx_validity_typed(artifact).signatures {
+        inputs.iter().position(|status| match status {
+            SignatureStatus::Unsigned => true,
+            SignatureStatus::Signed { evidence: _ } | SignatureStatus::Unknown { reason: _ } => {
+                false
+            }
+        })
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::support::tx_to_hex;
+    use anvil_psbt::to_base64;
+    use bitcoin::absolute::LockTime;
+    use bitcoin::psbt;
+    use bitcoin::{Amount, OutPoint, ScriptBuf, Sequence, Transaction, TxIn, TxOut, Witness};
+    use std::str::FromStr as _;
+
+    /// An unsigned one-input transaction in the builder's own forms:
+    /// the pick lands on input 0 (the only one).
+    #[test]
+    fn the_first_signable_input_of_an_unsigned_transaction_is_its_first() {
+        let tx = Transaction {
+            version: bitcoin::transaction::Version::TWO,
+            lock_time: LockTime::ZERO,
+            input: vec![TxIn {
+                previous_output: OutPoint::new(
+                    bitcoin::Txid::from_str(
+                        "1111111111111111111111111111111111111111111111111111111111111111",
+                    )
+                    .expect("a txid"),
+                    0,
+                ),
+                script_sig: ScriptBuf::new(),
+                sequence: Sequence(0xff_ff_ff_ff),
+                witness: Witness::new(),
+            }],
+            output: vec![TxOut {
+                value: Amount::from_sat(90_000),
+                script_pubkey: ScriptBuf::builder()
+                    .push_opcode(bitcoin::opcodes::all::OP_RETURN)
+                    .push_slice([0x61])
+                    .into_script(),
+            }],
+        };
+        assert_eq!(first_signable_input(&tx_to_hex(&tx)), Some(0));
+    }
+
+    /// The captured signed-mainnet fixture (demo/fixtures/tx-decode/
+    /// signed-mainnet.json, the Coinbin capture): its input is fully
+    /// signed, so nothing is signable and the pick is none.
+    #[test]
+    fn a_fully_signed_transaction_names_no_signable_input() {
+        let signed = "0100000001eccf7e3034189b851985d871f91384b8ee357cd47c3024736e5676eb2debb3f2010000008a4730440220299fffaf20745458111e7826e5c2cca3b78dd27c97e0a513aab807f0d724103402203247498cfb019bbbd3d629814c8703e974f177478f6fde53503a9b1088852fad01410450863ad64a87ae8a2fe83c1af1a8403cb53f53e486d8511dad8a04887e5b23522cd470243453a299fa9e77237716103abc11a1df38855ed6f2ee187e9c582ba6ffffffff01605af405000000001976a914097072524438d003d23a2f23edb65aae1bb3e46988ac00000000";
+        assert_eq!(first_signable_input(signed), None);
+    }
+
+    /// An unparsable artifact names nothing signable: the pick is
+    /// none, never a guess at an index.
+    #[test]
+    fn an_unparsable_artifact_names_no_signable_input() {
+        assert_eq!(first_signable_input("not a transaction"), None);
+        assert_eq!(first_signable_input(""), None);
+    }
+
+    /// A PSBT with one unsigned input (the witness UTXO set, the
+    /// shape the finalize door needs) picks input 0; the pick rides
+    /// the readiness door's own classification.
+    #[test]
+    fn a_psbt_with_an_unsigned_input_picks_its_first() {
+        let tx = Transaction {
+            version: bitcoin::transaction::Version::TWO,
+            lock_time: LockTime::ZERO,
+            input: vec![TxIn {
+                previous_output: OutPoint::new(
+                    bitcoin::Txid::from_str(
+                        "2222222222222222222222222222222222222222222222222222222222222222",
+                    )
+                    .expect("a txid"),
+                    0,
+                ),
+                script_sig: ScriptBuf::new(),
+                sequence: Sequence(0xff_ff_ff_ff),
+                witness: Witness::new(),
+            }],
+            output: vec![TxOut {
+                value: Amount::from_sat(90_000),
+                script_pubkey: ScriptBuf::from_hex(
+                    "76a914097072524438d003d23a2f23edb65aae1bb3e46988ac",
+                )
+                .expect("the fixture's scriptPubKey"),
+            }],
+        };
+        let mut unsigned = psbt::Psbt::from_unsigned_tx(tx).expect("an unsigned tx makes a PSBT");
+        unsigned.inputs[0].witness_utxo = Some(TxOut {
+            value: Amount::from_sat(100_000),
+            script_pubkey: ScriptBuf::from_hex(
+                "76a914097072524438d003d23a2f23edb65aae1bb3e46988ac",
+            )
+            .expect("the fixture's scriptPubKey"),
+        });
+        assert_eq!(first_signable_input(&to_base64(&unsigned)), Some(0));
+    }
+
+    /// Text that wears the PSBT magic but is not a PSBT names
+    /// nothing signable (the parse refusal reads as no pick).
+    #[test]
+    fn a_psbt_shaped_garbage_names_no_signable_input() {
+        assert_eq!(first_signable_input("cHNidPnot-a-psbt"), None);
     }
 }

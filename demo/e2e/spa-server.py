@@ -62,6 +62,13 @@ NODE_CHAIN = "regtest"
 NODE_REJECT_CODE = -27
 NODE_REJECT_MESSAGE = "txn-already-in-mempool"
 
+# The dropped-connection switch (the outcome-unknown leg): when
+# true, the mock reads the sendrawtransaction request and slams the
+# socket without a reply. The driver flips it through the same
+# control endpoint that reports the request count.
+DROP_AFTER_SEND = False
+DROP_AFTER_SEND_KEY = "drop-after-send"
+
 
 class StaticHandler(http.server.SimpleHTTPRequestHandler):
     """The static files plus the mock Esplora and the mock node."""
@@ -71,8 +78,21 @@ class StaticHandler(http.server.SimpleHTTPRequestHandler):
 
     def do_GET(self):
         path = self.path.split("?", 1)[0]
+        if path.startswith("/mock-esplora-redirect/tx/"):
+            self.send_response(302)
+            self.send_header("Location", path.replace("-redirect", "", 1))
+            self.end_headers()
+            return
         if path == "/mock-esplora/_count":
             self.send_text(200, str(MOCK_REQUESTS["count"]))
+            return
+        if path == "/mock-node/_drop":
+            # The outcome-unknown leg's switch: ?on=1 arms the
+            # dropped-connection behavior, ?on=0 restores it.
+            query = self.path.split("?", 1)[1] if "?" in self.path else ""
+            on = query == "on=1"
+            globals()["DROP_AFTER_SEND"] = on
+            self.send_text(200, f"drop-after-send={'on' if on else 'off'}")
             return
         # The slow twin holds each reply open for a few seconds, so
         # the driver can land an edit INSIDE the fetch round and pin
@@ -112,6 +132,17 @@ class StaticHandler(http.server.SimpleHTTPRequestHandler):
             return
         call_id = call.get("id") if isinstance(call, dict) else None
         method = call.get("method") if isinstance(call, dict) else None
+        if method == "sendrawtransaction" and DROP_AFTER_SEND:
+            # The dropped-connection mock: the request FULLY arrives
+            # (the read above), then the socket dies with no reply.
+            # The client cannot know whether the node processed the
+            # send -- the outcome-unknown state.
+            self.close_connection = True
+            try:
+                self.connection.close()
+            except OSError:
+                pass
+            return
         if method == "getblockchaininfo":
             self.send_json(
                 200,

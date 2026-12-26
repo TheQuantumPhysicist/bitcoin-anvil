@@ -274,8 +274,36 @@ fn word_counts_outside_the_table_refuse(#[case] words: u32) {
     );
 }
 
-// The hardened-space refusals: an index at or above 2^31 refuses (the
-// boundary: the last valid index below derives).
+#[test]
+fn invalid_parameters_never_preview_child_zero() {
+    for index in ["", "2147483648", "4294967296", "-1"] {
+        assert_eq!(
+            resolve_parameters("wif", index, "", "", ""),
+            Err(InvalidParameter::Index)
+        );
+    }
+    assert_eq!(
+        resolve_parameters("wif", "0", "", "", ""),
+        Ok((Bip85App::Wif, 0))
+    );
+    assert_eq!(
+        resolve_parameters("mnemonic", "0", "13", "", ""),
+        Err(InvalidParameter::Words)
+    );
+    assert_eq!(
+        resolve_parameters("hex", "0", "", "65", ""),
+        Err(InvalidParameter::Bytes)
+    );
+    assert_eq!(
+        resolve_parameters("base64", "0", "", "", ""),
+        Err(InvalidParameter::PasswordLength)
+    );
+    assert_eq!(
+        resolve_parameters("unknown", "0", "", "", ""),
+        Err(InvalidParameter::Application)
+    );
+}
+
 #[test]
 fn hardened_bit_index_refuses() {
     let error = bip85_wif_typed(MASTER_XPRV, 0x8000_0000).expect_err("the index refuses");
