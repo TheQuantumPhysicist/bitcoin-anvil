@@ -164,6 +164,178 @@ pub fn derive_view(doc: &Document) -> Result<InspectionReport, ClassifiedRefusal
     derive_and_render(doc, start)
 }
 
+/// The all-kinds preset's derive: the four standard purpose chains
+/// side by side, the page of addresses as a table (the iancoleman
+/// spread, extended with taproot). The account's xpub cards do not
+/// apply (no single chain key exists to name), so the keys block
+/// stays hidden and the table IS the derive's output.
+const KIND_LABELS: [&str; 4] = [
+    "Legacy (BIP 44)",
+    "Nested segwit (BIP 49)",
+    "Native segwit (BIP 84)",
+    "Taproot (BIP 86)",
+];
+
+fn derive_all_kinds(
+    doc: &Document,
+    start: u32,
+    profile: ChainProfile,
+) -> Result<InspectionReport, ClassifiedRefusal> {
+    let account = u64_of(doc, "seed-account", "Account", 0..=INDEX_MAX).map_err(|error| {
+        ClassifiedRefusal {
+            error,
+            field: "seed-account",
+            corrective: "Enter the account as a whole number, then derive again.",
+        }
+    })?;
+    let account = u32::try_from(account).expect("the bounds hold the account below 2^31");
+    let change = text_of(doc, "seed-change")
+        .parse::<u32>()
+        .expect("the change select ships the branches 0 and 1");
+    let words = super::current_words(doc).ok_or_else(|| ClassifiedRefusal {
+        error: WasmError::msg("No mnemonic words are present."),
+        field: "seed-import-words",
+        corrective: "Generate or enter the mnemonic words first.",
+    })?;
+    let passphrase = super::passphrase_of(doc);
+    let table = anvil_wasm::seed::derive_address_kinds_typed(
+        words, passphrase, account, change, start, 1, profile,
+    )
+    .map_err(super::seed_refusal)?;
+    let list = element::<HtmlElement>(doc, "seed-addresses");
+    super::clear_secret_rows(&list);
+    append_kind_rows(doc, &list, &table);
+    element::<HtmlElement>(doc, "seed-keys").set_hidden(true);
+    element::<HtmlButtonElement>(doc, "seed-more").set_hidden(false);
+    element::<HtmlElement>(doc, "seed-addresses-honesty").set_hidden(false);
+    if let Some(carry) = doc
+        .get_element_by_id("seed-gen-first-address")
+        .and_then(|node| node.dyn_into::<HtmlInputElement>().ok())
+    {
+        carry.set_value(&table[0].addresses[2]);
+    }
+    let button = element::<HtmlButtonElement>(doc, "seed-derive-action");
+    button.set_attribute("data-state", "derived").ok();
+    button.set_text_content(Some("Verify first address"));
+    let row = &table[0];
+    Ok(InspectionReport {
+        heading: "Address table derived".into(),
+        badge: Badge::new(BadgeKind::Decoded, "Derived"),
+        rows: vec![
+            Row::text("Kinds", KIND_LABELS.join(", ")),
+            Row::text("Native segwit address (first)", row.addresses[2].clone()),
+            Row::text("Taproot address (first)", row.addresses[3].clone()),
+        ],
+        evidence: vec![],
+        verdict: Verdict {
+            conclusion: format!(
+                "The four standard chains derived at account {account}, change {change}; the table lists them per index."
+            ),
+            reason: "Each kind follows its own BIP: 44 to P2PKH, 49 to P2SH-P2WPKH, 84 to P2WPKH, 86 to P2TR. The seed was folded once; every leaf derives from the same master.".into(),
+            evidence: vec![],
+            next_action: "Pick the address kind your spending tool expects; each row's keys sit behind its evidence.".into(),
+        },
+    })
+}
+
+/// The table's rows: the index stamp, the four addresses side by
+/// side, and the per-kind keys (the WIFs) masked behind the row's
+/// evidence details.
+fn append_kind_rows(
+    doc: &Document,
+    list: &HtmlElement,
+    table: &[anvil_wasm::seed::DerivedAddressKinds],
+) {
+    for row in table {
+        let row_el = el(doc, "div", "seed-address-row kind-row");
+        row_el
+            .set_attribute("data-index", &row.index.to_string())
+            .ok();
+        row_el
+            .append_child(&el_text(
+                doc,
+                "span",
+                "seed-address-label",
+                &format!("Index {}", row.index),
+            ))
+            .ok();
+        for (slot, address) in row.addresses.iter().enumerate() {
+            let cell = el(doc, "div", "kind-cell");
+            cell.append_child(&el_text(doc, "span", "kind-label", KIND_LABELS[slot]))
+                .ok();
+            cell.append_child(&el_text(doc, "code", "mono kind-address", address))
+                .ok();
+            row_el.append_child(&cell).ok();
+        }
+        let details = el(doc, "details", "seed-address-evidence kind-keys");
+        details
+            .append_child(&el_text(doc, "summary", "", "Keys"))
+            .ok();
+        for (slot, wif) in row.wifs.iter().enumerate() {
+            let field_label = el(doc, "label", "field seed-row-wif-field");
+            field_label
+                .append_child(&el_text(
+                    doc,
+                    "span",
+                    "field-name",
+                    &format!("{} private key (WIF)", KIND_LABELS[slot]),
+                ))
+                .ok();
+            let input = doc
+                .create_element("input")
+                .expect("an input creates")
+                .dyn_into::<HtmlInputElement>()
+                .expect("an input is an input");
+            input.set_type("password");
+            input.set_class_name("seed-row-wif");
+            input.set_read_only(true);
+            input.set_autocomplete("off");
+            input.set_attribute("spellcheck", "false").ok();
+            input.set_value(wif);
+            field_label.append_child(&input).ok();
+            let reveal = doc
+                .create_element("button")
+                .expect("a button creates")
+                .dyn_into::<HtmlButtonElement>()
+                .expect("a button is a button");
+            reveal.set_class_name("secondary");
+            reveal.set_text_content(Some("Reveal"));
+            let input_handle = input.clone();
+            let reveal_handle = reveal.clone();
+            listen(
+                reveal
+                    .dyn_ref::<web_sys::EventTarget>()
+                    .expect("a button is an event target"),
+                "click",
+                move |_: web_sys::Event| {
+                    let masked = input_handle.get_attribute("data-masked").is_none();
+                    input_handle.set_type(if masked { "text" } else { "password" });
+                    reveal_handle.set_text_content(Some(if masked { "Mask" } else { "Reveal" }));
+                    if masked {
+                        input_handle.set_attribute("data-masked", "").ok();
+                    } else {
+                        input_handle.remove_attribute("data-masked").ok();
+                    }
+                },
+            );
+            field_label.append_child(&reveal).ok();
+            details.append_child(&field_label).ok();
+        }
+        for (slot, pubkey) in row.pubkeys.iter().enumerate() {
+            details
+                .append_child(&el_text(
+                    doc,
+                    "p",
+                    "",
+                    &format!("{} public key: {}", KIND_LABELS[slot], pubkey),
+                ))
+                .ok();
+        }
+        row_el.append_child(&details).ok();
+        list.append_child(&row_el).ok();
+    }
+}
+
 /// One preset's resolved pieces: the path the derive runs, the account
 /// node above it (the default encoding's subject), the BIP 48
 /// door's view when the preset is the multisig one, and the purpose
@@ -299,6 +471,9 @@ fn derive_and_render(doc: &Document, start: u32) -> Result<InspectionReport, Cla
             field: "chain-profile",
             corrective: "Check the chain profile, then derive again.",
         })?;
+    if text_of(doc, "seed-path-preset") == "all" {
+        return derive_all_kinds(doc, start, profile);
+    }
     let preset = resolve_preset(doc, profile)?;
     let words = super::current_words(doc).ok_or_else(|| ClassifiedRefusal {
         error: WasmError::msg("No mnemonic words are present."),
@@ -741,8 +916,37 @@ fn paginate(doc: &Document) {
     let Ok(profile) = anvil_wasm::profile::parse_profile(&profile_id) else {
         return;
     };
-    let path = current_path(doc, profile);
     let start = last_index + 1;
+    if text_of(doc, "seed-path-preset") == "all" {
+        let account = u64_of(doc, "seed-account", "Account", 0..=INDEX_MAX)
+            .map(|account| u32::try_from(account).expect("the bounds hold the account below 2^31"))
+            .expect("the listed rows proved the account valid");
+        let change = text_of(doc, "seed-change")
+            .parse::<u32>()
+            .expect("the change select ships the branches 0 and 1");
+        let page = anvil_wasm::seed::derive_address_kinds_typed(
+            words,
+            super::passphrase_of(doc),
+            account,
+            change,
+            u32::try_from(start).expect("the last index came from the door's own range"),
+            PAGE_COUNT,
+            profile,
+        )
+        .map_err(|error| {
+            render_error(
+                &panel,
+                &WasmError::from(error).detail,
+                "Show fewer addresses, or choose a lower first address index.",
+                None,
+            )
+        });
+        if let Ok(page) = page {
+            append_kind_rows(doc, &list, &page);
+        }
+        return;
+    }
+    let path = current_path(doc, profile);
     match anvil_wasm::seed::derive_addresses_typed(
         words,
         super::passphrase_of(doc),
@@ -774,6 +978,16 @@ fn current_path(doc: &Document, profile: ChainProfile) -> String {
     let preset = text_of(doc, "seed-path-preset");
     if preset == "custom" {
         return text_of(doc, "seed-path-custom");
+    }
+    if preset == "all" {
+        let coin = anvil_wasm::seed::preset::coin_type_component(profile);
+        let account = u64_of(doc, "seed-account", "Account", 0..=INDEX_MAX)
+            .map(|account| u32::try_from(account).expect("the bounds hold the account below 2^31"))
+            .unwrap_or(0);
+        let change: u32 = text_of(doc, "seed-change").parse().unwrap_or(0);
+        return format!(
+            "the four standard chains: m/44'/{coin}'/{account}'/{change}/i, m/49'/{coin}'/{account}'/{change}/i, m/84'/{coin}'/{account}'/{change}/i and m/86'/{coin}'/{account}'/{change}/i (i = the address index)"
+        );
     }
     let coin = anvil_wasm::seed::preset::coin_type_component(profile);
     if preset == "48" {

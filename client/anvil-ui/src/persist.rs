@@ -1330,7 +1330,7 @@ mod tests {
     /// touch nothing else), so this IS the D-1-6 promise.
     #[test]
     fn the_persistence_table_has_no_secret_field() {
-        const SECRET_IDS: [&str; 25] = [
+        const SECRET_IDS: [&str; 24] = [
             "open-wif",
             "sign-wif",
             "verify-data-secret",
@@ -1350,7 +1350,6 @@ mod tests {
             "seed-import-words",
             "seed-word-1",
             "seed-passphrase",
-            "seed-passphrase-confirm",
             "seed-passphrase-applied",
             "seed-xprv",
             "seed-hex-paste",

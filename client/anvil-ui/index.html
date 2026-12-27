@@ -278,7 +278,7 @@ body[data-boot="ready"] #boot-curtain { display: none; }
       <legend>Existing mnemonic</legend>
       <label class="field"><span class="field-name">Mnemonic words</span>
         <input type="password" id="seed-import-words" autocomplete="off" spellcheck="false">
-        <span class="hint">Type or paste the 12 to 24 words, in order, separated by spaces.</span>
+        <span class="hint">Type or paste the 12 to 24 words, in order, separated by spaces. Raw entropy works too: paste 32 to 64 hex characters (16, 20, 24, 28 or 32 bytes) and Anvil computes the checksum and the words.</span>
         <span class="honesty sev-strip sev-warning">Processed locally. Not saved by Anvil. Your browser, extensions or device may still expose this secret. Keep your own backup.</span>
       </label>
       <section class="fill-report" id="seed-import-verdict" hidden aria-live="polite"></section>
@@ -298,6 +298,11 @@ body[data-boot="ready"] #boot-curtain { display: none; }
         <label class="method-choice secondary" for="seed-qr-import-file" id="seed-qr-import-file-label">Load from an image file</label>
         <input type="file" id="seed-qr-import-file" accept="image/*" autocomplete="off">
         <span class="hint">The image is read in this session and never saved. Large photos downscale before the QR is searched.</span>
+        <button type="button" class="secondary" id="seed-qr-camera-start">Scan with camera</button>
+        <div id="seed-qr-camera-live" hidden>
+          <video id="seed-qr-camera-video" autoplay playsinline muted></video>
+          <button type="button" class="secondary" id="seed-qr-camera-stop">Stop camera</button>
+        </div>
         <section class="fill-report" id="seed-qr-import-verdict" hidden aria-live="polite"></section>
       </div>
     </fieldset>
@@ -349,12 +354,8 @@ body[data-boot="ready"] #boot-curtain { display: none; }
       <legend>Passphrase (optional)</legend>
       <label class="field"><span class="field-name">Passphrase</span>
         <input type="password" id="seed-passphrase" autocomplete="off" spellcheck="false">
-        <span class="hint">Enter a passphrase to fold into the seed, or leave both fields empty.</span>
+        <span class="hint">Enter a passphrase to fold into the seed, or leave the field empty.</span>
         <span class="honesty sev-strip sev-warning">Processed locally. Not saved by Anvil. Your browser, extensions or device may still expose this secret. Keep your own backup.</span>
-      </label>
-      <label class="field"><span class="field-name">Passphrase, again</span>
-        <input type="password" id="seed-passphrase-confirm" autocomplete="off" spellcheck="false">
-        <span class="hint">Repeat the passphrase exactly.</span>
       </label>
       <p class="hint">A passphrase does not repair weak entropy. Every passphrase produces a different valid wallet; a typo opens a different one.</p>
       <p class="sev-strip sev-warning" id="seed-passphrase-apply-warning" hidden>A different passphrase produces a different wallet. Everything derived so far will be replaced.</p>
@@ -417,7 +418,8 @@ body[data-boot="ready"] #boot-curtain { display: none; }
       <p class="hint" id="seed-resolved-path-line">Resolved path: <span id="seed-resolved-path" class="mono"></span></p>
       <label class="field"><span class="field-name">Path preset</span>
         <select id="seed-path-preset">
-          <option value="84" selected>BIP 84 (native segwit)</option>
+          <option value="all" selected>All address kinds (BIP 44/49/84/86)</option>
+          <option value="84">BIP 84 (native segwit)</option>
           <option value="44">BIP 44 (legacy)</option>
           <option value="49">BIP 49 (nested segwit)</option>
           <option value="86">BIP 86 (taproot)</option>
@@ -783,7 +785,7 @@ body[data-boot="ready"] #boot-curtain { display: none; }
            dash); the whole bar opens the panel. -->
       <button type="button" class="fill-bar" id="tx-suggest-toggle" aria-expanded="false" aria-controls="tx-suggest-panel" hidden>
         <span class="fill-bar-glyph" id="tx-suggest-bar-glyph" aria-hidden="true">–</span>
-        <span class="fill-bar-message">Suggest adjustments</span>
+        <span class="fill-bar-message">Fees</span>
         <span class="fill-bar-chevron" aria-hidden="true"></span>
       </button>
       <div id="tx-suggest-panel" class="suggest-panel" hidden>

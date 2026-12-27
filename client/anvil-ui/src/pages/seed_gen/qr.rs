@@ -106,6 +106,236 @@ pub fn wire(doc: &Document) {
             load_image_payload(&doc);
         },
     );
+    // The camera scan: the live video through the SAME decode chain.
+    let doc_handle = doc.clone();
+    listen(
+        &element::<HtmlButtonElement>(doc, "seed-qr-camera-start"),
+        "click",
+        move |_: web_sys::Event| {
+            let doc = doc_handle.clone();
+            start_camera(&doc);
+        },
+    );
+    let doc_handle = doc.clone();
+    listen(
+        &element::<HtmlButtonElement>(doc, "seed-qr-camera-stop"),
+        "click",
+        move |_: web_sys::Event| {
+            let doc = doc_handle.clone();
+            stop_camera(&doc);
+        },
+    );
+}
+
+// --- the camera scan ----------------------------------------------------------
+//
+// The live scan feeds the image leg's decode chain: every grabbed
+// frame downsamples at a canvas, flattens to the luminance plane and
+// crosses to the engine's detector. The import ticket guards the
+// loop (a new import, a reset or a page re-mask ends any older scan);
+// a found QR stops the camera and lands the words through the one
+// existing import path. Nothing from the camera persists.
+
+thread_local! {
+    static CAMERA_STREAM: std::cell::RefCell<Option<web_sys::MediaStream>> =
+        const { std::cell::RefCell::new(None) };
+    static CAMERA_RAF: std::cell::RefCell<Option<i32>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn start_camera(doc: &Document) {
+    advance_import();
+    let Some(window) = web_sys::window() else {
+        return;
+    };
+    let devices = window.navigator().media_devices();
+    let Ok(devices) = devices else {
+        return render_camera_refusal(
+            doc,
+            "This browser cannot open a camera from here. Use the image upload or paste the payload.",
+        );
+    };
+    let constraints = web_sys::MediaStreamConstraints::new();
+    constraints.set_video(&true.into());
+    let doc = doc.clone();
+    wasm_bindgen_futures::spawn_local(async move {
+        let opened = match devices.get_user_media_with_constraints(&constraints) {
+            Ok(promise) => wasm_bindgen_futures::JsFuture::from(promise).await,
+            Err(error) => Err(error),
+        };
+        if !current_import(camera_ticket()) {
+            // A newer import or a reset started meanwhile: drop this
+            // stream untouched.
+            if let Ok(stream) = opened
+                && let Ok(stream) = stream.dyn_into::<web_sys::MediaStream>()
+            {
+                stop_stream(&stream);
+            }
+            return;
+        }
+        match opened.and_then(|value| value.dyn_into::<web_sys::MediaStream>()) {
+            Ok(stream) => {
+                let video = element::<web_sys::HtmlVideoElement>(&doc, "seed-qr-camera-video");
+                video.set_src_object(Some(&stream));
+                CAMERA_STREAM.replace(Some(stream));
+                element::<HtmlElement>(&doc, "seed-qr-camera-live").set_hidden(false);
+                element::<HtmlButtonElement>(&doc, "seed-qr-camera-start").set_hidden(true);
+                grab_frame(&doc, camera_ticket());
+            }
+            Err(_) => {
+                render_camera_refusal(
+                    &doc,
+                    "The camera did not open (a permission was denied, no camera exists, or this page is not in a secure context). Use the image upload or paste the payload.",
+                );
+            }
+        }
+    });
+}
+
+/// The scan's ticket: the import revision at the camera's own start
+/// (a camera run is itself an import; the loop dies with it).
+fn camera_ticket() -> u32 {
+    IMPORT_REVISION.load(Ordering::Relaxed)
+}
+
+/// One animation-frame pass: the video's next frame, decoded. A
+/// found QR stops the scan and lands the words; a silent decode
+/// schedules the next pass. An unsized video (the stream still
+/// negotiating) waits a frame.
+fn grab_frame(doc: &Document, ticket: u32) {
+    if !current_import(ticket) {
+        return;
+    }
+    let video = element::<web_sys::HtmlVideoElement>(doc, "seed-qr-camera-video");
+    let (width, height) = (video.video_width(), video.video_height());
+    if width == 0 || height == 0 {
+        schedule_next(doc, ticket);
+        return;
+    }
+    let (scaled_w, scaled_h) = anvil_wasm::seed::qr::downscaled_dimensions(width, height);
+    let Some((context, _canvas)) = canvas_for(doc, scaled_w, scaled_h) else {
+        stop_camera(doc);
+        render_camera_refusal(
+            doc,
+            "The page could not prepare the camera frame. Use the image upload or paste the payload.",
+        );
+        return;
+    };
+    if context
+        .draw_image_with_html_video_element_and_dw_and_dh(
+            &video,
+            0.0,
+            0.0,
+            f64::from(scaled_w),
+            f64::from(scaled_h),
+        )
+        .is_err()
+    {
+        schedule_next(doc, ticket);
+        return;
+    }
+    let Ok(image_data) = context.get_image_data(0.0, 0.0, f64::from(scaled_w), f64::from(scaled_h))
+    else {
+        schedule_next(doc, ticket);
+        return;
+    };
+    let luma = anvil_wasm::seed::qr::luma_plane(&image_data.data().0);
+    match anvil_wasm::seed::qr::decode_seed_qr_image_typed(scaled_w, scaled_h, &luma) {
+        Ok(decoded) => {
+            stop_camera(doc);
+            element::<HtmlInputElement>(doc, "seed-import-words")
+                .set_value(&decoded.mnemonic_words.join(" "));
+            element::<HtmlInputElement>(doc, "seed-qr-import-payload").set_value("");
+            element::<HtmlInputElement>(doc, "seed-qr-import-file").set_value("");
+            dispatch_import_words(doc);
+            render_loaded_report(doc, &decoded.source, decoded.mnemonic_words.len());
+        }
+        Err(_) => schedule_next(doc, ticket),
+    }
+}
+
+/// The canvas for a frame grab: a scratch element at the scaled size.
+fn canvas_for(
+    doc: &Document,
+    width: u32,
+    height: u32,
+) -> Option<(web_sys::CanvasRenderingContext2d, HtmlCanvasElement)> {
+    let canvas = doc
+        .create_element("canvas")
+        .ok()?
+        .dyn_into::<HtmlCanvasElement>()
+        .ok()?;
+    canvas.set_width(width);
+    canvas.set_height(height);
+    let context = canvas
+        .get_context("2d")
+        .ok()?
+        .and_then(|context| context.dyn_into::<web_sys::CanvasRenderingContext2d>().ok())?;
+    Some((context, canvas))
+}
+
+/// The next frame's pass (the loop's only heartbeat).
+fn schedule_next(doc: &Document, ticket: u32) {
+    let Some(window) = web_sys::window() else {
+        return;
+    };
+    let doc = doc.clone();
+    let callback = wasm_bindgen::closure::Closure::once(move |_: wasm_bindgen::JsValue| {
+        grab_frame(&doc, ticket);
+    });
+    let id = window
+        .request_animation_frame(callback.as_ref().unchecked_ref())
+        .unwrap_or_default();
+    CAMERA_RAF.replace(Some(id));
+    // The once-closure must live until the frame fires: parked, and
+    // dropped (cancelled) by stop_camera or replaced by the next pass.
+    PARKED_RAF.replace(Some(callback));
+}
+
+type RafClosure = wasm_bindgen::closure::Closure<dyn FnMut(wasm_bindgen::JsValue)>;
+
+thread_local! {
+    static PARKED_RAF: std::cell::RefCell<Option<RafClosure>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn stop_camera(doc: &Document) {
+    if let Some(id) = CAMERA_RAF.take()
+        && let Some(window) = web_sys::window()
+    {
+        window.cancel_animation_frame(id).ok();
+    }
+    PARKED_RAF.take();
+    if let Some(stream) = CAMERA_STREAM.take() {
+        stop_stream(&stream);
+    }
+    element::<HtmlElement>(doc, "seed-qr-camera-live").set_hidden(true);
+    element::<HtmlButtonElement>(doc, "seed-qr-camera-start").set_hidden(false);
+}
+
+/// The stream's tracks all end (the camera's indicator light clears).
+fn stop_stream(stream: &web_sys::MediaStream) {
+    for track in stream.get_tracks().into_iter() {
+        let Ok(track) = track.dyn_into::<web_sys::MediaStreamTrack>() else {
+            continue;
+        };
+        track.stop();
+    }
+}
+
+/// The camera leg's refusal: the honest sentence in the slot.
+fn render_camera_refusal(doc: &Document, detail: &str) {
+    let slot = element::<HtmlElement>(doc, "seed-qr-import-verdict");
+    slot.set_text_content(None);
+    slot.set_hidden(true);
+    render_error(
+        &slot,
+        detail,
+        "Try the image upload, or paste the payload instead.",
+        None,
+    );
+    slot.set_hidden(false);
+    slot.set_class_name("fill-report");
 }
 
 /// The card's sync pass: the card shows exactly when the page holds

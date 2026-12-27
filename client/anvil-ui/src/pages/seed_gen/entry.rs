@@ -509,9 +509,27 @@ fn wire_reveal_grid(doc: &Document) {
 /// The import entry mode's live checksum verdict (D-2-5): valid,
 /// wrong word count, or failed checksum each name their fix. The
 /// verdict never echoes the words.
+/// The import field's tokens, entropy-mapped: a single hex token of a
+/// BIP 39 length IS pasted entropy, and the verdict (and everything
+/// downstream) reads the words the mapping produced. Anything else
+/// passes through unchanged.
+fn import_words_or_entropy(doc: &Document) -> Vec<String> {
+    let words = super::import_words(doc);
+    if words.len() == 1
+        && !words[0].is_empty()
+        && words[0].chars().all(|c| c.is_ascii_hexdigit())
+        && words[0].len() % 2 == 0
+        && let Ok(derived) = anvil_wasm::seed::mnemonic_from_entropy_hex_typed(&words[0])
+    {
+        derived.words
+    } else {
+        words
+    }
+}
+
 fn render_import_verdict(doc: &Document) {
     let slot = element::<HtmlElement>(doc, "seed-import-verdict");
-    let words = super::import_words(doc);
+    let words = import_words_or_entropy(doc);
     if words.is_empty() {
         slot.set_text_content(None);
         slot.set_hidden(true);

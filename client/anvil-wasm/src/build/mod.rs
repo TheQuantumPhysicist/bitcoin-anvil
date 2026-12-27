@@ -1840,7 +1840,8 @@ pub fn build_report(view: &BuildView) -> InspectionReport {
         heading: "Built transaction".into(),
         badge: Badge::new(BadgeKind::Decoded, "Built"),
         rows: vec![
-            Row::hex("Unsigned transaction (hex)", view.unsigned_tx_hex.clone()),
+            // The hex itself lives in the report panel's copy textarea
+            // below (the user's order: no duplicate hex row here).
             Row::text("TXID", view.txid.clone()),
             Row::number("Inputs", view.input_count),
             Row::number("Outputs", view.output_count),

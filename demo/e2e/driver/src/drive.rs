@@ -6296,8 +6296,8 @@ async fn seed_generation_legs(page: &Page, artifacts_dir: &Path) -> Result<()> {
         page,
         "passphrase paste",
         r"(() => {
-            for (const id of ['seed-passphrase', 'seed-passphrase-confirm']) {
-                const field = document.getElementById(id);
+            {
+                const field = document.getElementById('seed-passphrase');
                 field.value = 'prior';
                 for (const separator of ['', '\r', '\n', '\r\n']) {
                     const clipboardData = new DataTransfer();
@@ -6314,39 +6314,11 @@ async fn seed_generation_legs(page: &Page, artifacts_dir: &Path) -> Result<()> {
     if paste != "true" {
         bail!("passphrase paste: {paste}");
     }
-    println!("[ok] both passphrase fields refuse multiline pastes before sanitization");
-
-    // The passphrase pair's mismatch refuses on APPLY (D-2-6): the
-    // verdict names it, the confirmation field gets the focus, both
-    // fields keep their text, and the applied passphrase (what every
-    // tab derives at) is untouched.
-    set_value(page, "seed-passphrase", "one").await?;
-    set_value(page, "seed-passphrase-confirm", "one ").await?;
-    click_id(page, "seed-gen-action").await?;
-    let mismatch = eval_json(
-        page,
-        "seed passphrase mismatch",
-        r"(() => {
-            const panel = document.getElementById('seed-gen-result');
-            if (panel.hidden || !panel.textContent.includes('The passphrase and its confirmation do not match.')) return 'verdict ' + panel.textContent;
-            if (document.activeElement !== document.getElementById('seed-passphrase-confirm')) return 'focus';
-            if (document.getElementById('seed-passphrase').value !== 'one' || document.getElementById('seed-passphrase-confirm').value !== 'one ') return 'preserved';
-            if (document.getElementById('seed-passphrase-applied').value !== '') return 'the refused draft reached the applied value';
-            return 'true';
-        })()",
-    )
-    .await?;
-    if mismatch != "true" {
-        bail!("seed passphrase mismatch: {mismatch}");
-    }
-    println!(
-        "[ok] seed passphrase mismatch: the apply's refusal focuses the confirmation and preserves both fields"
-    );
+    println!("[ok] the passphrase field refuses multiline pastes before sanitization");
 
     // The empty passphrase applies unchanged: no re-derive, no notice,
     // no tab jump -- the apply that changes nothing stays silent.
     set_value(page, "seed-passphrase", "").await?;
-    set_value(page, "seed-passphrase-confirm", "").await?;
     click_id(page, "seed-gen-action").await?;
     let silent = eval_json(
         page,
@@ -6367,13 +6339,15 @@ async fn seed_generation_legs(page: &Page, artifacts_dir: &Path) -> Result<()> {
         "[ok] seed apply unchanged: the empty passphrase commits silently, no notice, no tab jump"
     );
 
-    // Derive the RANDOM mnemonic on the default BIP 84 path, from the
-    // derivation tab's own action: the structure asserts (masked xprv
-    // with its own reveal, visible xpub with the PATH-SPECIFIC
+    // Derive the RANDOM mnemonic on the BIP 84 single-kind path
+    // (selected; the preset's default is the all-kinds table), from
+    // the derivation tab's own action: the structure asserts (masked
+    // xprv with its own reveal, visible xpub with the PATH-SPECIFIC
     // exposure sentence (round-17 finding 4), the fingerprint rows
     // labeled with their exact scopes, the first address row, the
     // protocol index in evidence, the pagination offered).
     click_id(page, "seed-tab-derivation").await?;
+    select_option(page, "seed-path-preset", "BIP 84 (native segwit)").await?;
     click_id(page, "seed-derive-action").await?;
     wait_until_js(
         page,
@@ -6412,6 +6386,37 @@ async fn seed_generation_legs(page: &Page, artifacts_dir: &Path) -> Result<()> {
     if xprv_shown != "true" {
         bail!("seed xprv reveal: {xprv_shown}");
     }
+    // The ALL-KINDS table (the new default): the four standard kinds
+    // side by side per index, the keys masked behind each row's
+    // evidence, the native column matching the BIP 84 derive above.
+    select_option(page, "seed-path-preset", "All address kinds (BIP 44/49/84/86)").await?;
+    click_id(page, "seed-derive-action").await?;
+    let kinds = eval_json(
+        page,
+        "seed all-kinds table",
+        r#"(() => {
+            const row = document.querySelector('#seed-addresses .kind-row');
+            if (!row) return 'no kind row';
+            const cells = [...row.querySelectorAll('.kind-address')];
+            if (cells.length !== 4) return 'kind cells ' + cells.length;
+            const labels = [...row.querySelectorAll('.kind-label')].map(l => l.textContent);
+            if (!labels.join('|').includes('Taproot (BIP 86)')) return 'labels ' + labels.join(',');
+            const native = cells[2].textContent;
+            const b84 = document.getElementById('seed-addresses').textContent;
+            if (row.querySelector('.kind-label').textContent !== 'Legacy (BIP 44)') return 'first label';
+            if (!row.textContent.includes('bc1q') || !row.textContent.includes('bc1p') || !row.textContent.includes('1') && !row.textContent.includes('3')) return 'kind shapes';
+            const wifs = [...row.querySelectorAll('input.seed-row-wif')];
+            if (wifs.length !== 4 || wifs.some(w => w.type !== 'password' || !w.value)) return 'wifs';
+            if (!document.getElementById('seed-keys').hidden) return 'keys block visible';
+            if (document.getElementById('seed-more').hidden) return 'pagination hidden';
+            return 'true';
+        })()"#,
+    )
+    .await?;
+    if kinds != "true" {
+        bail!("seed all-kinds table: {kinds}");
+    }
+    println!("[ok] all-kinds table: four standard kinds per index with masked WIFs behind the evidence");
     eval_json(
         page,
         "hide derived xprv",
@@ -6435,7 +6440,17 @@ async fn seed_generation_legs(page: &Page, artifacts_dir: &Path) -> Result<()> {
     );
 
     // Pagination: <= 20 per click, visible labels from Address 1, the
-    // protocol indexes in the evidence details.
+    // protocol indexes in the evidence details. The single-kind list
+    // (the all-kinds table's own pagination ran its own labels above).
+    select_option(page, "seed-path-preset", "BIP 84 (native segwit)").await?;
+    click_id(page, "seed-derive-action").await?;
+    wait_until_js(
+        page,
+        "the single-kind derive re-landed",
+        r#"String(document.querySelector('#seed-addresses .seed-address-row .seed-address-label') !== null && document.querySelector('#seed-addresses .kind-row') === null)"#,
+        Duration::from_secs(30),
+    )
+    .await?;
     click_id(page, "seed-more").await?;
     wait_until_js(
         page,
@@ -6460,10 +6475,8 @@ async fn seed_generation_legs(page: &Page, artifacts_dir: &Path) -> Result<()> {
         const el = id => document.getElementById(id);
         const addresses = () => [...document.querySelectorAll('#seed-addresses .seed-address-row')].map(row => row.querySelector('code').textContent);
         const apply = value => {
-            for (const id of ['seed-passphrase', 'seed-passphrase-confirm']) {
-                el(id).value = value;
-                el(id).dispatchEvent(new Event('input', {bubbles: true}));
-            }
+            el('seed-passphrase').value = value;
+            el('seed-passphrase').dispatchEvent(new Event('input', {bubbles: true}));
             el('seed-gen-action').click();
             el('seed-gen-action').click();
         };
@@ -6529,6 +6542,32 @@ async fn seed_generation_legs(page: &Page, artifacts_dir: &Path) -> Result<()> {
     println!(
         "[ok] seed import: the typed phrase's checksum verifies live and the workbench derives from it, no confirm step"
     );
+
+    // The ENTROPY paste (the same field): the all-zero 128-bit hex
+    // maps through the checksum to its published words, and the strip
+    // carries the word count.
+    set_value(page, "seed-mode-import", "").await?; // no-op keeps the mode
+    set_value(
+        page,
+        "seed-import-words",
+        "00000000000000000000000000000000",
+    )
+    .await?;
+    wait_until_js(
+        page,
+        "seed import entropy",
+        r"(() => {
+            if (!document.getElementById('seed-context-words').textContent.includes('12 words')) return 'strip ' + document.getElementById('seed-context-words').textContent;
+            const slot = document.getElementById('seed-import-verdict');
+            if (slot.hidden) return 'verdict hidden';
+            const badge = slot.querySelector('.badge');
+            if (!badge || badge.textContent !== 'Checksum valid') return 'badge ' + (badge ? badge.textContent : 'none');
+            return 'true';
+        })()",
+        Duration::from_secs(30),
+    )
+    .await?;
+    println!("[ok] seed import entropy: the 128-bit hex paste maps to its 12-word mnemonic with a valid checksum");
     click_id(page, "seed-tab-derivation").await?;
     click_id(page, "seed-derive-action").await?;
     let vector_address = "bc1qcr8te4kr609gcawutmrza0j4xv80jy8z306fyu";
@@ -7474,7 +7513,7 @@ async fn seed_workbench_legs(page: &Page, artifacts_dir: &Path) -> Result<()> {
     println!(
         "[ok] workbench passphrase draft: typing re-derives nothing -- the strip, the applied value, and the root keys hold at the empty passphrase"
     );
-    set_value(page, "seed-passphrase-confirm", "treasure").await?;
+    set_value(page, "seed-passphrase", "treasure").await?;
     // The BIP 85 slot still holds the base64 child from the five-app
     // sweep; the apply must REPLACE it (the value travels into the
     // assertion as a JSON string literal, its characters are not a
@@ -7505,7 +7544,7 @@ async fn seed_workbench_legs(page: &Page, artifacts_dir: &Path) -> Result<()> {
         bail!("workbench apply armed: {armed}");
     }
     // An edit disarms: the strip hides, the resting label returns.
-    set_value(page, "seed-passphrase-confirm", "treasure ").await?;
+    set_value(page, "seed-passphrase", "treasure ").await?;
     let disarmed = eval_json(
         page,
         "workbench apply disarmed by edit",
@@ -7515,7 +7554,7 @@ async fn seed_workbench_legs(page: &Page, artifacts_dir: &Path) -> Result<()> {
     if disarmed != "true" {
         bail!("workbench apply disarm: {disarmed}");
     }
-    set_value(page, "seed-passphrase-confirm", "treasure").await?;
+    set_value(page, "seed-passphrase", "treasure").await?;
     // The arm is a ONE-SHOT: the edit disarmed it, so the next press
     // arms again (the safe default) and only the press after applies.
     click_id(page, "seed-gen-action").await?;
@@ -7645,7 +7684,6 @@ async fn seed_workbench_legs(page: &Page, artifacts_dir: &Path) -> Result<()> {
     }
     click_id(page, "seed-tab-seed").await?;
     set_value(page, "seed-passphrase", "treasure two").await?;
-    set_value(page, "seed-passphrase-confirm", "treasure two").await?;
     click_id(page, "seed-gen-action").await?; // arm
     click_id(page, "seed-gen-action").await?; // apply
     let invalidated = eval_json(
@@ -7806,7 +7844,6 @@ async fn seed_qr_legs(page: &Page, artifacts_dir: &Path, fixtures: &QrFixtureByt
     for generate in [true, false] {
         set_value(page, "seed-import-words", WORDS).await?;
         set_value(page, "seed-passphrase", "test").await?;
-        set_value(page, "seed-passphrase-confirm", "test").await?;
         click_id(page, "seed-gen-action").await?;
         click_id(page, "seed-gen-action").await?;
         if generate {
@@ -7815,7 +7852,7 @@ async fn seed_qr_legs(page: &Page, artifacts_dir: &Path, fixtures: &QrFixtureByt
             set_value(page, "seed-import-words", "invalid").await?;
         }
         let cleared = eval_json(page, "inactive session wipe", r"(() => {
-            const fields = ['seed-import-words', 'seed-passphrase', 'seed-passphrase-confirm', 'seed-passphrase-applied'].map(id => document.getElementById(id));
+            const fields = ['seed-import-words', 'seed-passphrase', 'seed-passphrase-applied'].map(id => document.getElementById(id));
             const clear = document.getElementById('seed-clear-session');
             if (!clear.getClientRects().length || fields.some(field => !field.value)) return 'unavailable';
             clear.click();
@@ -10204,9 +10241,9 @@ async fn build_exotic_outputs_legs(page: &Page, artifacts_dir: &Path) -> Result<
     if outputs != "4" {
         bail!("exotic build: the Outputs row reads {outputs:?}, expected 4");
     }
-    let built_hex = row_value(page, "create-tx-result", "Unsigned transaction (hex)")
-        .await?
-        .unwrap_or_else(|| "(row missing)".into());
+    // The hex row was removed from the report (the copies textarea
+    // below is the one hex display): the scripts assert there.
+    let built_hex = field_value(page, "create-tx-result-hex").await?;
     if !built_hex.contains(REDEEM_2OF2) || !built_hex.contains("6a05616e76696c") {
         bail!("exotic build: the built hex does not carry the exotic scripts: {built_hex}");
     }

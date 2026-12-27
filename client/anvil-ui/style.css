@@ -897,3 +897,11 @@ details.seed-card > summary { cursor: pointer; font-weight: 600; font-size: 14px
   width: 100%; box-sizing: border-box; min-height: 64px; resize: vertical;
   font-size: 12px; line-height: 1.5; padding: 8px 10px; word-break: break-all;
 }
+
+/* The all-kinds address table: one row per index, the four standard
+   kinds side by side, the keys behind each row's evidence. */
+.kind-row { display: grid; grid-template-columns: 4.5rem repeat(4, minmax(0, 1fr)); gap: 8px; align-items: start; }
+.kind-row .kind-cell { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.kind-row .kind-label { font-size: 11px; color: var(--muted, #9a9a9a); }
+.kind-row .kind-address { font-size: 12px; word-break: break-all; cursor: pointer; }
+.kind-row .kind-keys { grid-column: 1 / -1; }

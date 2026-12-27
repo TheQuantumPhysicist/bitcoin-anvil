@@ -722,6 +722,65 @@ fn derive_official_vectors_12_words(
     assert_eq!(page[0].address, expected_address, "address at {path}");
 }
 
+// The all-kinds door: one page carries all four standard purposes at
+// once, and each column matches the single-kind door's own output
+// (the official BIP 84 vector pins the native-segwit column; the
+// cross-computed reference pins the rest).
+#[test]
+fn address_kinds_table_matches_the_single_kind_door() {
+    let table = derive_address_kinds_typed(words12(), None, 0, 0, 0, 2, ChainProfile::Mainnet)
+        .expect("the all-kinds page");
+    assert_eq!(table.len(), 2);
+    for (offset, row) in table.iter().enumerate() {
+        let index = offset as u32;
+        for purpose in [44u32, 49, 84, 86] {
+            let slot = match purpose {
+                44 => 0,
+                49 => 1,
+                84 => 2,
+                _ => 3,
+            };
+            let path = format!("m/{purpose}'/0'/0'/0/{index}");
+            let page =
+                derive_addresses_typed(words12(), None, &path, ChainProfile::Mainnet, index, 1)
+                    .expect("the single-kind page");
+            assert_eq!(row.addresses[slot], page[0].address, "address {path}");
+            assert_eq!(row.pubkeys[slot], page[0].pubkey_hex, "pubkey {path}");
+            assert!(!row.wifs[slot].is_empty());
+        }
+    }
+    // The kinds differ per column (the paths differ, so the keys do).
+    let distinct: std::collections::HashSet<&str> =
+        table[0].addresses.iter().map(String::as_str).collect();
+    assert_eq!(
+        distinct.len(),
+        4,
+        "the four kinds name four distinct addresses"
+    );
+}
+
+// The entropy-paste door: the BIP 84 vector's own entropy maps back
+// to its words (the published "abandon...about" 128-bit vector), and
+// a wrong length or non-hex reads the honest refusal.
+#[test]
+fn entropy_hex_maps_to_the_words_with_the_checksum() {
+    let entropy = "00000000000000000000000000000000";
+    let derived = mnemonic_from_entropy_hex_typed(entropy).expect("the 16-byte paste maps");
+    assert_eq!(derived.entropy_bits, 128);
+    assert_eq!(derived.words.len(), 12);
+    assert_eq!(derived.words[0], "abandon");
+    assert_eq!(derived.words[11], "about");
+    // The words pass the gate the import field runs.
+    assert!(mnemonic_check_typed(derived.words).valid);
+    for bad in [
+        "00",                                 // too short
+        "00000000000000000000000000",         // 13 bytes, not a spec length
+        "zz00000000000000000000000000000000", // not hex
+    ] {
+        assert!(mnemonic_from_entropy_hex_typed(bad).is_err(), "{bad}");
+    }
+}
+
 // The passphrase path: the official TREZOR passphrase changes every key.
 // PROVENANCE: same cross-computed reference as above (Python PBKDF2 +
 // BIP 32); the BIP 39 seed itself (c55257c3...) is the official

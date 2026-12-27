@@ -84,11 +84,7 @@ fn disarm_passphrase_apply(doc: &Document) -> bool {
 
 pub fn wire(doc: &Document) {
     // Password inputs strip line breaks before the input event fires.
-    for id in [
-        "seed-passphrase",
-        "seed-passphrase-confirm",
-        "seed-qr-import-payload",
-    ] {
+    for id in ["seed-passphrase", "seed-qr-import-payload"] {
         let field = element::<HtmlInputElement>(doc, id);
         let doc = doc.clone();
         listen(&field, "paste", move |event: web_sys::Event| {
@@ -398,7 +394,6 @@ fn refresh_session(doc: &Document) {
         "seed-qr-import-payload",
         "seed-qr-import-file",
         "seed-passphrase",
-        "seed-passphrase-confirm",
         "seed-passphrase-applied",
     ]
     .iter()
@@ -542,7 +537,6 @@ fn clear_session(doc: &Document) {
     element::<HtmlInputElement>(doc, "seed-hex-paste").set_value("");
     element::<HtmlInputElement>(doc, "seed-import-words").set_value("");
     element::<HtmlInputElement>(doc, "seed-passphrase").set_value("");
-    element::<HtmlInputElement>(doc, "seed-passphrase-confirm").set_value("");
     element::<HtmlInputElement>(doc, "seed-passphrase-applied").set_value("");
     reset_downstream(doc);
     sync(doc);
@@ -623,16 +617,6 @@ fn invalidate_wallet_outputs(doc: &Document) {
 /// clears), and every reveal indicator re-masks (the export views
 /// and the copied-state indicators go back behind their masks).
 fn apply_passphrase(doc: &Document) {
-    if let Some(error) = passphrase_mismatch(doc) {
-        fail(
-            doc,
-            "seed-gen",
-            "seed-passphrase-confirm",
-            "Enter the same passphrase in both fields, or clear both fields to derive without one.",
-            &error,
-        );
-        return;
-    }
     let draft = super::raw_input(doc, "seed-passphrase");
     let previous = super::raw_input(doc, "seed-passphrase-applied");
     let was_armed = disarm_passphrase_apply(doc);
@@ -679,7 +663,7 @@ fn re_derive_artifacts(doc: &Document) -> Result<(), ClassifiedRefusal> {
 /// import mode, the generated grid's cells otherwise.
 fn current_words(doc: &Document) -> Option<Vec<String>> {
     let import_mode = element::<HtmlInputElement>(doc, "seed-mode-import").checked();
-    let words: Vec<String> = if import_mode {
+    let mut words: Vec<String> = if import_mode {
         import_words(doc)
     } else {
         grid_words(doc)
@@ -687,6 +671,21 @@ fn current_words(doc: &Document) -> Option<Vec<String>> {
     .into_iter()
     .filter(|word| !word.is_empty())
     .collect();
+    // The entropy paste: the import field holds raw BIP 39 entropy
+    // (one hex token of a spec length), not words. It maps through the
+    // engine's own mapping to its words (the checksum rides the
+    // mapping), so every reader downstream sees a normal mnemonic. A
+    // token the door refuses stays as-is: the checksum gate renders
+    // the honest refusal for it.
+    if import_mode
+        && words.len() == 1
+        && !words[0].is_empty()
+        && words[0].chars().all(|c| c.is_ascii_hexdigit())
+        && words[0].len() % 2 == 0
+        && let Ok(derived) = anvil_wasm::seed::mnemonic_from_entropy_hex_typed(&words[0])
+    {
+        words = derived.words;
+    }
     (!words.is_empty()).then_some(words)
 }
 
@@ -718,16 +717,6 @@ fn passphrase_of(doc: &Document) -> Option<String> {
     (!passphrase.is_empty()).then_some(passphrase)
 }
 
-/// The passphrase pair must agree before anything past this stage
-/// happens (D-2-6: the refusal focuses the confirmation and preserves
-/// both fields).
-fn passphrase_mismatch(doc: &Document) -> Option<WasmError> {
-    let passphrase = super::raw_input(doc, "seed-passphrase");
-    let confirm = super::raw_input(doc, "seed-passphrase-confirm");
-    (passphrase != confirm)
-        .then(|| WasmError::msg("The passphrase and its confirmation do not match."))
-}
-
 /// Maps the engine's seed refusals to their field and corrective
 /// sentence (D-2-6): the path refusals name the path shape, the
 /// pagination refusals name the index, and the rest cannot fire on a
@@ -749,6 +738,10 @@ fn seed_refusal(refusal: SeedRefusal) -> ClassifiedRefusal {
         } => (
             "seed-start-index",
             "Choose a first address index that leaves the page below the 2^31 index limit.",
+        ),
+        SeedRefusal::EntropyShape { detail: _ } => (
+            "seed-import-words",
+            "Paste the entropy as hex (0-9, a-f, A-F, an even count) at a BIP 39 length of 16, 20, 24, 28 or 32 bytes, or enter the words instead.",
         ),
         SeedRefusal::MnemonicUnreadable { detail: _ }
         | SeedRefusal::Strength { provided: _ }

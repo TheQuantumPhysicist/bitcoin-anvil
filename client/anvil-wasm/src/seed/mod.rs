@@ -320,6 +320,11 @@ pub enum SeedRefusal {
         /// The CSPRNG's failure message.
         detail: String,
     },
+    /// Pasted entropy did not parse or does not hold a BIP 39 length.
+    EntropyShape {
+        /// The honest parse or length sentence.
+        detail: String,
+    },
     /// The observations JSON did not parse into the canonical shape.
     ObservationsUnreadable {
         /// The parser's rejection message.
@@ -426,6 +431,7 @@ impl std::fmt::Display for SeedRefusal {
                 f,
                 "mnemonic strength must be 128, 160, 192, 224 or 256 bits (12, 15, 18, 21 or 24 words), got {provided}"
             ),
+            SeedRefusal::EntropyShape { detail } => write!(f, "{detail}"),
             SeedRefusal::EntropySource { detail } => write!(
                 f,
                 "the operating system's randomness source refused the request, so no mnemonic was generated (there is no fallback source): {detail}"
@@ -712,6 +718,56 @@ fn generate_mnemonic_from_parts(
     }
 }
 
+/// The entropy-paste door: raw BIP 39 entropy (hex) maps through the
+/// same words-mapping the generator runs, checksum included. Valid
+/// lengths are the spec's own: 16, 20, 24, 28 or 32 bytes (the 12 to
+/// 24-word set).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct EntropyWords {
+    pub words: Vec<String>,
+    /// The entropy's bit width (the words' strength).
+    pub entropy_bits: u32,
+}
+
+pub fn mnemonic_from_entropy_hex_typed(hex: &str) -> Result<EntropyWords, SeedRefusal> {
+    let bytes = <Vec<u8> as bitcoin::hex::FromHex>::from_hex(hex.trim()).map_err(|_| {
+        SeedRefusal::EntropyShape {
+            detail: "the entropy is not valid hex (0-9, a-f, A-F, an even number of characters)"
+                .to_string(),
+        }
+    })?;
+    let bits = match bytes.len() {
+        16 => 128,
+        20 => 160,
+        24 => 192,
+        28 => 224,
+        32 => 256,
+        _ => {
+            return Err(SeedRefusal::EntropyShape {
+                detail: format!(
+                    "the entropy holds {} bytes; BIP 39 needs 16, 20, 24, 28 or 32",
+                    bytes.len()
+                ),
+            });
+        }
+    };
+    // The same owner-approved mapping as the generator: the checksum's
+    // bits ride the words (the door = the spec's mapping, no RNG).
+    #[cfg_attr(
+        samlinter,
+        expect(
+            direct_rng,
+            reason = "not randomness construction: the approved BIP 39 entropy-to-words mapping over pasted entropy"
+        )
+    )]
+    let mnemonic = Mnemonic::from_entropy(&bytes)
+        .expect("the length arm above admits exactly the BIP 39 entropy sizes");
+    Ok(EntropyWords {
+        words: mnemonic.words().map(str::to_owned).collect(),
+        entropy_bits: bits,
+    })
+}
+
 /// The import report carries counts, never the submitted words.
 pub fn mnemonic_inspection_typed(words: Vec<String>) -> InspectionReport {
     let check = mnemonic_check(&words);
@@ -928,6 +984,110 @@ pub fn derive_addresses_typed(
         });
     }
     Ok(page)
+}
+
+/// One index row of the all-kinds table: the same account's first
+/// four standard purposes side by side (the iancoleman-style spread,
+/// extended: taproot rides beside the legacy kinds). Every entry
+/// derives from its own purpose path, so the pubkeys differ per kind.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct DerivedAddressKinds {
+    /// The address index along each chain (the shared leaf number).
+    pub index: u32,
+    /// Per kind, in the door's fixed order: BIP 44 (P2PKH), BIP 49
+    /// (P2SH-P2WPKH), BIP 84 (P2WPKH), BIP 86 (P2TR).
+    pub pubkeys: [String; 4],
+    /// The addresses in the same fixed order.
+    pub addresses: [String; 4],
+    /// The leaf private keys in WIF, the same fixed order.
+    pub wifs: [String; 4],
+}
+
+/// The ALL-KINDS table door: one pass over the mnemonic (the seed is
+/// computed once), the four standard purpose chains derived for the
+/// account and change branch, the requested page of leaf indices
+/// carried across every kind. The paths are composed through the
+/// same parsers the single-kind door runs, so a shape refusal here
+/// reads exactly like that door's.
+pub fn derive_address_kinds_typed(
+    words: Vec<String>,
+    passphrase: Option<String>,
+    account: u32,
+    change: u32,
+    start_index: u32,
+    count: u32,
+    profile: ChainProfile,
+) -> Result<Vec<DerivedAddressKinds>, SeedRefusal> {
+    if !(1..=20).contains(&count) {
+        return Err(SeedRefusal::PaginationCount { count });
+    }
+    // The window is non-hardened space: every index below 2^31,
+    // checked once up front so no page starts deriving and dies
+    // mid-way (the single-kind door's own rule).
+    let last = u64::from(start_index) + u64::from(count - 1);
+    if last >= 1u64 << 31 {
+        return Err(SeedRefusal::PageIndexRange {
+            start_index,
+            detail: "the page's last index must stay below 2^31 (the non-hardened space)"
+                .to_string(),
+        });
+    }
+    let coin = preset::coin_type_component(profile);
+    let purposes: [(u32, ChainKind); 4] = [
+        (44, ChainKind::P2pkh),
+        (49, ChainKind::P2shP2wpkh),
+        (84, ChainKind::P2wpkh),
+        (86, ChainKind::P2tr),
+    ];
+    let mnemonic_seed = mnemonic_seed(&words, passphrase.as_deref())?;
+    let master = master_xprv(mnemonic_seed, profile)?;
+    let master_string = master.to_string();
+    let secp = Secp256k1::signing_only();
+    let mut table = Vec::new();
+    for index in start_index..=start_index + (count - 1) {
+        let child_number = ChildNumber::from_normal_idx(index)
+            .expect("the window was validated below the non-hardened space");
+        let mut pubkeys: [String; 4] = Default::default();
+        let mut addresses: [String; 4] = Default::default();
+        let mut wifs: [String; 4] = Default::default();
+        for (slot, (purpose, kind)) in purposes.iter().enumerate() {
+            let path = format!("m/{purpose}'/{coin}'/{account}'/{change}/{index}");
+            let parsed = parse_bip32_path(&path)?;
+            let chain_key =
+                derive_xprv(&master_string, &parsed).map_err(|error| SeedRefusal::PathShape {
+                    path: path.clone(),
+                    detail: error.to_string(),
+                })?;
+            let chain_string = chain_key.to_string();
+            let leaf = derive_xprv(&chain_string, &DerivationPath::from(vec![child_number]))
+                .map_err(|error| SeedRefusal::PageIndexRange {
+                    start_index,
+                    detail: error.to_string(),
+                })?;
+            let pubkey = Xpub::from_priv(&secp, &leaf).public_key;
+            let address = address_for_kind(pubkey.into(), *kind, profile).map_err(|error| {
+                SeedRefusal::PathShape {
+                    path: path.clone(),
+                    detail: error.to_string(),
+                }
+            })?;
+            pubkeys[slot] = pubkey.to_string();
+            addresses[slot] = address.to_string();
+            wifs[slot] = crate::sign::derived_key_wif_typed(&leaf.to_string(), profile).map_err(
+                |error| SeedRefusal::PathShape {
+                    path: path.clone(),
+                    detail: error.detail,
+                },
+            )?;
+        }
+        table.push(DerivedAddressKinds {
+            index,
+            pubkeys,
+            addresses,
+            wifs,
+        });
+    }
+    Ok(table)
 }
 
 // --- seams the doors above share ---------------------------------------------
