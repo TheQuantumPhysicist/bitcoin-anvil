@@ -145,8 +145,8 @@ body[data-boot="ready"] #boot-curtain { display: none; }
   <button type="button" class="primary" id="profile-gate-switch">Switch and clear</button>
 </span>
 <nav id="nav" aria-label="Capabilities">
+  <button type="button" data-page="seed-gen" id="nav-seed-gen" class="navlink">Seed tools</button>
   <button type="button" data-page="open-wallet" id="nav-open-wallet" class="navlink">Open Wallet</button>
-  <button type="button" data-page="seed-gen" id="nav-seed-gen" class="navlink">Seed Generation</button>
   <button type="button" data-page="new-address" id="nav-new-address" class="navlink">New Address</button>
   <button type="button" data-page="multisig" id="nav-multisig" class="navlink">MultiSig Address</button>
   <button type="button" data-page="create-tx" id="nav-create-tx" class="navlink">Create/Edit Transaction</button>
@@ -166,7 +166,7 @@ body[data-boot="ready"] #boot-curtain { display: none; }
   <p class="empty">Open an existing key to inspect its addresses. Anvil does not keep your keys.</p>
   <form id="open-wallet-form" novalidate>
     <label class="field"><span class="field-name">Private key (WIF)</span>
-      <input type="password" id="open-wif" autocomplete="off" spellcheck="false">
+      <span class="field-with-button"><input type="password" id="open-wif" autocomplete="off" spellcheck="false"><button type="button" class="secondary" id="open-wif-reveal" data-reveal-for="open-wif">Reveal</button></span>
       <span class="hint">Enter the WIF key belonging to the wallet you wish to open.</span>
       <span class="honesty sev-strip sev-warning">Processed locally. Not saved by Anvil. Your browser, extensions or device may still expose this secret. Keep your own backup.</span>
     </label>
@@ -175,9 +175,9 @@ body[data-boot="ready"] #boot-curtain { display: none; }
   <section class="result" id="open-wallet-result" hidden aria-live="polite"></section>
 </section>
 
-<!-- 2. Seed Generation -->
+<!-- 2. Seed tools -->
 <section class="page" id="page-seed-gen" hidden>
-  <h2>Seed Generation</h2>
+  <h2>Seed tools</h2>
   <p class="empty">Generate a new BIP 39 mnemonic from the operating system's randomness, optionally reinforced with coins and dice, or import an existing mnemonic to derive from it. Anvil never stores the words.</p>
   <!-- The four-tab workbench: one seed context shared by every tab.
        The tabs are VIEWS of that context, not steps: the moment a
@@ -210,22 +210,11 @@ body[data-boot="ready"] #boot-curtain { display: none; }
     <span class="seed-context-fact" id="seed-context-fingerprint-fact" hidden>Master fingerprint <span class="mono" id="seed-context-fingerprint"></span></span>
     <button type="button" class="secondary" id="seed-clear-session" hidden>Clear session</button>
   </div>
-  <!-- The passphrase apply's amber notice: shown when an applied
-       passphrase change re-derives every artifact, across tab
-       switches, until dismissed or until the session's words reset. -->
-  <p class="seed-warning sev-strip sev-warning" id="seed-passphrase-notice" hidden>Your keys have changed. Changing the BIP 39 passphrase produces a different wallet. All root keys, addresses, and BIP 85 outputs have been recalculated. <button type="button" class="secondary" id="seed-notice-dismiss">Dismiss</button></p>
   <form id="seed-gen-form" novalidate>
   <div class="seed-panel" id="seed-panel-seed" role="tabpanel" aria-labelledby="seed-tab-seed">
     <p class="empty" id="seed-seed-empty" hidden></p>
-    <fieldset id="seed-entry">
-      <legend>Entry</legend>
-      <div class="method-toggle">
-        <label class="method-choice"><input type="radio" name="seed-entry-mode" id="seed-mode-generate" checked> Generate a new mnemonic</label>
-        <label class="method-choice"><input type="radio" name="seed-entry-mode" id="seed-mode-import"> Import an existing mnemonic</label>
-      </div>
-    </fieldset>
     <fieldset id="seed-entropy-stage">
-      <legend>Entropy</legend>
+      <legend>Generate a new mnemonic</legend>
       <label class="field"><span class="field-name">Strength</span>
         <select id="seed-strength">
           <option value="128" selected>12 words (128 bits)</option>
@@ -268,29 +257,28 @@ body[data-boot="ready"] #boot-curtain { display: none; }
           <input type="text" id="seed-transcript" tabindex="-1" autocomplete="off" spellcheck="false">
         </label>
         <label class="field"><span class="field-name">Hex paste (optional)</span>
-          <input type="password" id="seed-hex-paste" autocomplete="off" spellcheck="false">
+          <span class="field-with-button"><input type="password" id="seed-hex-paste" autocomplete="off" spellcheck="false"><button type="button" class="secondary" id="seed-hex-paste-reveal" data-reveal-for="seed-hex-paste">Reveal</button></span>
           <span class="hint">Optionally paste up to 1024 bytes as hex characters (0-9, a-f, A-F) to mix into the draw.</span>
           <span class="honesty sev-strip sev-warning">Mixed with the operating system's randomness: the same input will not reproduce the same mnemonic. Processed locally. Not saved by Anvil.</span>
         </label>
       </details>
-    </fieldset>
-    <fieldset id="seed-import-stage" hidden>
-      <legend>Existing mnemonic</legend>
-      <label class="field"><span class="field-name">Mnemonic words</span>
+        <button type="submit" class="primary" id="seed-gen-action">Generate mnemonic</button>
+  </fieldset>
+    <fieldset id="seed-import-stage">
+      <legend>Mnemonic words</legend>
+      <label class="field"><span class="field-name">Words or raw entropy
         <input type="password" id="seed-import-words" autocomplete="off" spellcheck="false">
         <span class="hint">Type or paste the 12 to 24 words, in order, separated by spaces. Raw entropy works too: paste 32 to 64 hex characters (16, 20, 24, 28 or 32 bytes) and Anvil computes the checksum and the words.</span>
         <span class="honesty sev-strip sev-warning">Processed locally. Not saved by Anvil. Your browser, extensions or device may still expose this secret. Keep your own backup.</span>
       </label>
       <section class="fill-report" id="seed-import-verdict" hidden aria-live="polite"></section>
-      <button type="button" class="secondary" id="seed-review-words" hidden>Review words</button>
-      <div id="seed-word-review" class="seed-word-review" hidden></div>
       <!-- Import from QR: the SAME decode chain as every other Seed
            QR form. The paste field is a SECRET input (a Seed QR IS
            the seed); the image file is read in-session, never
            persisted; no live camera in this build. -->
       <div id="seed-qr-import">
         <label class="field"><span class="field-name">Import from QR (paste the payload)</span>
-          <input type="password" id="seed-qr-import-payload" autocomplete="off" spellcheck="false">
+          <span class="field-with-button"><input type="password" id="seed-qr-import-payload" autocomplete="off" spellcheck="false"><button type="button" class="secondary" id="seed-qr-import-payload-reveal" data-reveal-for="seed-qr-import-payload">Reveal</button></span>
           <span class="hint">Paste the words (full or 4-letter form), 4-digit word indexes or a ur:seed/ payload. For compact bytes, upload the QR image.</span>
           <span class="honesty sev-strip sev-warning">This QR exposes your recovery words. Your passphrase is not included. Processed locally. Not saved by Anvil.</span>
         </label>
@@ -307,9 +295,10 @@ body[data-boot="ready"] #boot-curtain { display: none; }
       </div>
     </fieldset>
     <fieldset id="seed-words-stage" hidden>
-      <legend>Mnemonic words</legend>
+      <legend>Your words</legend>
       <p class="seed-warning sev-strip sev-warning" id="seed-words-warning">These words ARE the wallet. Anyone who sees them can take everything. Write them on paper. Anvil never stores them.</p>
-      <div id="seed-words-grid" class="seed-words-grid"></div>
+      <button type="button" class="secondary" id="seed-words-copy">Copy words</button>
+      <p class="seed-clipboard-note">Copy words writes the words to the system clipboard; other applications can read it. Paste and clear promptly.</p>
       <button type="button" class="secondary" id="seed-reveal">Reveal mnemonic</button>
       <!-- The entropy reveal (the iancoleman parity): the mixed
            entropy this draw used and the supplemental sources'
@@ -328,7 +317,6 @@ body[data-boot="ready"] #boot-curtain { display: none; }
         </label>
         <button type="button" class="secondary" id="seed-entropy-reveal">Reveal entropy</button>
       </div>
-      <label class="method-choice"><input type="checkbox" id="seed-recorded"> I have recorded the words</label>
     </fieldset>
     <!-- The Seed QR card: the loaded mnemonic's QR, in one of four
          payload forms, rendered as an inline SVG from the wasm door's
@@ -338,12 +326,13 @@ body[data-boot="ready"] #boot-curtain { display: none; }
       <legend>Seed QR</legend>
       <label class="field"><span class="field-name">Payload form</span>
         <select id="seed-qr-variant">
+          <option value="full_words">Full words (plain text)</option>
           <option value="standard_words">Standard words (4-letter form)</option>
           <option value="numeric">Numeric (4 digits per word)</option>
           <option value="compact_entropy">Compact bytes (entropy only)</option>
           <option value="compact_canonical">Canonical compact (entropy + checksum)</option>
         </select>
-        <span class="hint">The 4-letter words form loads back in any wallet that completes BIP 39 prefixes; the numeric form carries the words' numbers; the compact forms are the binary SeedQR encodings.</span>
+        <span class="hint">The full-words form loads back in any standards-following wallet as-is; the 4-letter form loads back in any wallet that completes BIP 39 prefixes; the numeric form carries the words' numbers; the compact forms are the binary SeedQR encodings.</span>
       </label>
       <button type="button" class="secondary" id="seed-qr-reveal">Show Seed QR</button>
       <div id="seed-qr-figure" class="seed-qr-figure" hidden></div>
@@ -353,14 +342,13 @@ body[data-boot="ready"] #boot-curtain { display: none; }
     <fieldset id="seed-passphrase-stage" hidden>
       <legend>Passphrase (optional)</legend>
       <label class="field"><span class="field-name">Passphrase</span>
-        <input type="password" id="seed-passphrase" autocomplete="off" spellcheck="false">
+        <span class="field-with-button"><input type="password" id="seed-passphrase" autocomplete="off" spellcheck="false"><button type="button" class="secondary" id="seed-passphrase-reveal" data-reveal-for="seed-passphrase">Reveal</button></span>
         <span class="hint">Enter a passphrase to fold into the seed, or leave the field empty.</span>
         <span class="honesty sev-strip sev-warning">Processed locally. Not saved by Anvil. Your browser, extensions or device may still expose this secret. Keep your own backup.</span>
       </label>
       <p class="hint">A passphrase does not repair weak entropy. Every passphrase produces a different valid wallet; a typo opens a different one.</p>
-      <p class="sev-strip sev-warning" id="seed-passphrase-apply-warning" hidden>A different passphrase produces a different wallet. Everything derived so far will be replaced.</p>
     </fieldset>
-    <button type="submit" class="primary" id="seed-gen-action">Generate mnemonic</button>
+
   </div>
   <div class="seed-panel" id="seed-panel-root-keys" role="tabpanel" aria-labelledby="seed-tab-root-keys" hidden>
     <p class="empty" id="seed-root-empty" hidden></p>
@@ -542,7 +530,6 @@ body[data-boot="ready"] #boot-curtain { display: none; }
     </fieldset>
   </div>
     <input type="hidden" id="seed-gen-first-address">
-    <input type="hidden" id="seed-passphrase-applied" data-session-carry="true" autocomplete="off">
   </form>
   <section class="result" id="seed-gen-result" hidden aria-live="polite"></section>
 </section>
@@ -551,7 +538,7 @@ body[data-boot="ready"] #boot-curtain { display: none; }
 <section class="page" id="page-new-address" hidden>
   <h2>New Address</h2>
   <p class="hint">Derivation from a supplied key happens here, locally: extended keys are inspected and their children derived on this page. The key material never leaves the page.</p>
-  <p class="empty">This page derives addresses from keys you supply. Fresh wallets and mnemonics are generated on the Seed Generation page.</p>
+  <p class="empty">This page derives addresses from keys you supply. Fresh wallets and mnemonics are generated on the Seed tools page.</p>
   <form id="new-address-form" novalidate>
     <fieldset id="new-address-entry">
       <legend>Entry</legend>
@@ -567,7 +554,7 @@ body[data-boot="ready"] #boot-curtain { display: none; }
     <fieldset id="xkey-entry" hidden>
       <legend>Extended key</legend>
       <label class="field"><span class="field-name">Extended private key (xprv)</span>
-        <input type="password" id="new-xprv" autocomplete="off" spellcheck="false" class="mono">
+        <span class="field-with-button"><input type="password" id="new-xprv" autocomplete="off" spellcheck="false" class="mono"><button type="button" class="secondary" id="new-xprv-reveal" data-reveal-for="new-xprv">Reveal</button></span>
         <span class="hint">Paste the xprv to derive any child path from it, hardened and non-hardened. Leave empty when deriving from the xpub below.</span>
         <span class="honesty sev-strip sev-warning">Processed locally. Not saved by Anvil. Your browser, extensions or device may still expose this secret. Keep your own backup.</span>
       </label>
@@ -662,8 +649,13 @@ body[data-boot="ready"] #boot-curtain { display: none; }
       <summary id="tx-load-summary">Start from a serialized transaction</summary>
       <label class="field"><span class="field-name">Serialized transaction (hex)</span>
         <textarea id="tx-load-hex" rows="4" spellcheck="false" class="mono"></textarea>
+        <!-- The load's ENGINE evidence: the loaded transaction's own
+             hex (a PSBT import normalizes here). The visible box keeps
+             the user's pasted text verbatim -- it is never rewritten. -->
+        <input type="hidden" id="tx-load-evidence" data-load-evidence="true" />
+        <input type="hidden" id="tx-load-psbt" data-load-evidence="true" />
         <span class="hint">Paste the raw transaction whose structure the rows should start from.</span>
-        <span class="honesty sev-strip sev-warning" id="tx-load-honesty">Loads the transaction's structure; signatures are not carried. This draft may persist locally. Never paste private material here.</span>
+        <span class="honesty sev-strip sev-warning" id="tx-load-honesty">Loads the transaction's structure; a signed PSBT's finalized signatures ride the input rows. This draft may persist locally. Never paste private material here.</span>
       </label>
       <button type="button" class="secondary" id="tx-load-button">Load from transaction</button>
     </details>
@@ -871,7 +863,7 @@ body[data-boot="ready"] #boot-curtain { display: none; }
     </label>
     <label class="field"><span class="field-name">Data</span>
       <textarea id="verify-data" rows="6" spellcheck="false" class="mono"></textarea>
-      <input type="password" id="verify-data-secret" autocomplete="off" spellcheck="false" hidden>
+      <span class="field-with-button"><input type="password" id="verify-data-secret" autocomplete="off" spellcheck="false" hidden><button type="button" class="secondary" id="verify-data-secret-reveal" data-reveal-for="verify-data-secret">Reveal</button></span>
       <span class="hint">Enter the selected artifact to inspect its contents.</span>
       <span class="honesty sev-strip sev-warning" id="verify-secret-panel" hidden>Processed locally. Not saved by Anvil. Your browser, extensions or device may still expose this secret. Keep your own backup.</span>
     </label>
@@ -937,13 +929,13 @@ body[data-boot="ready"] #boot-curtain { display: none; }
       <label class="method-choice"><input type="radio" name="sign-key-mode" id="sign-key-mode-derived"> Derived key (session)</label>
     </div>
     <label class="field"><span class="field-name">Private key (WIF)</span>
-      <input type="password" id="sign-wif" autocomplete="off" spellcheck="false">
+      <span class="field-with-button"><input type="password" id="sign-wif" autocomplete="off" spellcheck="false"><button type="button" class="secondary" id="sign-wif-reveal" data-reveal-for="sign-wif">Reveal</button></span>
       <span class="hint">Enter the key authorized to spend this input.</span>
       <span class="honesty sev-strip sev-warning">Processed locally. Not saved by Anvil. Your browser, extensions or device may still expose this secret. Keep your own backup.</span>
     </label>
     <fieldset id="sign-derived-panel" hidden>
       <legend>Derived key (session)</legend>
-      <p class="hint">Signing uses the leaf key carried in from Seed Generation: THIS derived leaf only, at the path and address below. The key lives in this tab's memory only: a refresh drops it, and changing the chain profile clears it. Nothing about the key is saved.</p>
+      <p class="hint">Signing uses the leaf key carried in from Seed tools: THIS derived leaf only, at the path and address below. The key lives in this tab's memory only: a refresh drops it, and changing the chain profile clears it. Nothing about the key is saved.</p>
       <dl class="rows">
         <dt>Derivation path</dt><dd class="mono" id="sign-derived-path"></dd>
         <dt>Address</dt><dd class="mono" id="sign-derived-address"></dd>
@@ -967,29 +959,36 @@ body[data-boot="ready"] #boot-curtain { display: none; }
 <!-- 8. Broadcast -->
 <section class="page" id="page-broadcast" hidden>
   <h2>Broadcast</h2>
-  <p class="empty">Broadcasting sends your signed transaction to a Bitcoin node. It cannot be recalled. <strong>Nothing is sent</strong> until you press the broadcast action, and then the transaction goes to the destination you entered, and nowhere else.</p>
+  <p class="empty">Broadcasting sends your signed transaction to a Bitcoin node or a mempool.space instance. It cannot be recalled. <strong>Nothing is sent</strong> until you press the broadcast action, and then the transaction goes to the destination you entered, and nowhere else.</p>
   <form id="broadcast-form" novalidate>
     <label class="field"><span class="field-name">Signed transaction</span>
       <textarea id="broadcast-tx" rows="6" spellcheck="false" class="mono"></textarea>
       <span class="hint">Enter the complete signed transaction in hex.</span>
     </label>
-    <label class="field"><span class="field-name">Destination node (RPC URL)</span>
+    <label class="field"><span class="field-name">Destination kind</span>
+      <select id="broadcast-dest-kind">
+        <option value="node" selected>Bitcoin node (RPC)</option>
+        <option value="mempool">mempool.space instance (REST)</option>
+      </select>
+      <span class="hint">The node speaks the RPC interface (the credentials, the chain facts). The mempool.space instance speaks the REST interface: no credentials, the transaction posted to its /api/tx endpoint.</span>
+    </label>
+    <label class="field"><span class="field-name" id="broadcast-node-label">Destination node (RPC URL)</span>
       <span class="field-with-button">
-        <input type="text" id="broadcast-node" autocomplete="off" spellcheck="false" placeholder="http://192.168.1.46:8332">
+        <input type="text" id="broadcast-node" autocomplete="off" spellcheck="false" placeholder="http://localhost:8332">
         <button type="button" class="secondary" id="broadcast-test">Test connection</button>
       </span>
-      <span class="hint">This node is the destination: the transaction goes there and nowhere else. Enter the node's RPC URL, like http://192.168.1.46:8332.</span>
-      <span class="hint">The test asks the destination for its chain facts from this page (one request, only when you press it) and compares the node's chain with the selected chain profile.</span>
+      <span class="hint" id="broadcast-node-hint">This node is the destination: the transaction goes there and nowhere else. Enter the node's RPC URL, like http://localhost:8332.</span>
+      <span class="hint" id="broadcast-test-hint">The test asks the destination for its chain facts from this page (one request, only when you press it) and compares the node's chain with the selected chain profile.</span>
     </label>
-    <label class="field"><span class="field-name">RPC username</span>
-      <input type="password" id="broadcast-user" autocomplete="off" spellcheck="false">
+    <label class="field" id="broadcast-user-field"><span class="field-name">RPC username</span>
+      <span class="field-with-button"><input type="password" id="broadcast-user" autocomplete="off" spellcheck="false"><button type="button" class="secondary" id="broadcast-user-reveal" data-reveal-for="broadcast-user">Reveal</button></span>
       <span class="hint">Enter the destination node's RPC username.</span>
     </label>
-    <label class="field"><span class="field-name">RPC password</span>
-      <input type="password" id="broadcast-password" autocomplete="off" spellcheck="false">
+    <label class="field" id="broadcast-password-field"><span class="field-name">RPC password</span>
+      <span class="field-with-button"><input type="password" id="broadcast-password" autocomplete="off" spellcheck="false"><button type="button" class="secondary" id="broadcast-password-reveal" data-reveal-for="broadcast-password">Reveal</button></span>
       <span class="hint">Enter the destination node's RPC password. The credentials are processed locally, sent only to the destination node inside the request, never saved by Anvil, and dropped when this tab closes.</span>
     </label>
-    <p class="sev-strip sev-warning" id="broadcast-cleartext-warning" hidden>This connection is not encrypted: the credentials and the transaction travel in the clear.</p>
+    <p class="sev-strip sev-warning" id="broadcast-cleartext-warning" hidden>This connection is not encrypted: what the request carries travels in the clear.</p>
     <label class="field" id="broadcast-cleartext-confirm" hidden>
       <span class="field-name">Unencrypted-connection confirm</span>
       <input type="checkbox" id="broadcast-cleartext-box" data-authorization="true" autocomplete="off">

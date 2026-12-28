@@ -28,8 +28,7 @@ pub fn run(args: ReplayMarkArgs) -> Result<Output, CliError> {
     let raw = Vec::from_hex(&text).map_err(CliError::data)?;
     let tx = anvil_core::parse_tx(&raw).map_err(CliError::data)?;
     let payload = replay_mark_payload(&args.payload)?;
-    let tracked = super::tracked_signatures(&text, &tx)?;
-    let outcome = anvil_core::replay_mark(&tx, &payload, &tracked).map_err(CliError::data)?;
+    let outcome = anvil_core::replay_mark(&tx, &payload).map_err(CliError::data)?;
     let marked = outcome.transaction;
     let fee = fee_view(&tx, &marked, &args.prevout)?;
     let report = ReplayMarkReport {

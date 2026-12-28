@@ -172,7 +172,7 @@ pub fn add_input(
     input_map: psbt::Input,
 ) -> Result<PsbtEditOutcome, EditError> {
     validate_shape(psbt)?;
-    let outcome = core_add_input(&psbt.unsigned_tx, input, &[])?;
+    let outcome = core_add_input(&psbt.unsigned_tx, input)?;
     let mut edited = with_transaction(psbt, outcome.transaction);
     edited.inputs.push(input_map);
     validate_shape(&edited)?;
@@ -191,7 +191,7 @@ pub fn add_output(
     output_map: psbt::Output,
 ) -> Result<PsbtEditOutcome, EditError> {
     validate_shape(psbt)?;
-    let outcome = core_add_output(&psbt.unsigned_tx, output, &[])?;
+    let outcome = core_add_output(&psbt.unsigned_tx, output)?;
     let mut edited = with_transaction(psbt, outcome.transaction);
     edited.outputs.push(output_map);
     validate_shape(&edited)?;
@@ -208,7 +208,7 @@ pub fn add_output(
 /// input is always visible (spec section 8).
 pub fn remove_input(psbt: &psbt::Psbt, index: usize) -> Result<PsbtEditOutcome, EditError> {
     validate_shape(psbt)?;
-    let outcome = core_remove_input(&psbt.unsigned_tx, index, &[])?;
+    let outcome = core_remove_input(&psbt.unsigned_tx, index)?;
     let mut edited = with_transaction(psbt, outcome.transaction);
     edited.inputs.remove(index);
     validate_shape(&edited)?;
@@ -223,7 +223,7 @@ pub fn remove_input(psbt: &psbt::Psbt, index: usize) -> Result<PsbtEditOutcome, 
 /// commit to the output set.
 pub fn remove_output(psbt: &psbt::Psbt, index: usize) -> Result<PsbtEditOutcome, EditError> {
     validate_shape(psbt)?;
-    let outcome = core_remove_output(&psbt.unsigned_tx, index, &[])?;
+    let outcome = core_remove_output(&psbt.unsigned_tx, index)?;
     let mut edited = with_transaction(psbt, outcome.transaction);
     edited.outputs.remove(index);
     validate_shape(&edited)?;
@@ -307,7 +307,7 @@ pub fn set_sequence(
     sequence: Sequence,
 ) -> Result<PsbtEditOutcome, EditError> {
     validate_shape(psbt)?;
-    let outcome = core_set_sequence(&psbt.unsigned_tx, index, sequence, &[])?;
+    let outcome = core_set_sequence(&psbt.unsigned_tx, index, sequence)?;
     let edited = with_transaction(psbt, outcome.transaction);
     Ok(PsbtEditOutcome {
         psbt: edited,
@@ -320,7 +320,7 @@ pub fn set_sequence(
 /// reported conservatively).
 pub fn set_locktime(psbt: &psbt::Psbt, locktime: LockTime) -> Result<PsbtEditOutcome, EditError> {
     validate_shape(psbt)?;
-    let outcome = core_set_locktime(&psbt.unsigned_tx, locktime, &[])?;
+    let outcome = core_set_locktime(&psbt.unsigned_tx, locktime)?;
     let edited = with_transaction(psbt, outcome.transaction);
     Ok(PsbtEditOutcome {
         psbt: edited,
@@ -370,7 +370,7 @@ fn edit_output(
             index,
             output_count: psbt.unsigned_tx.output.len(),
         })?;
-    let outcome = replace_output(&psbt.unsigned_tx, index, transform(txout), &[])?;
+    let outcome = replace_output(&psbt.unsigned_tx, index, transform(txout))?;
     let edited = with_transaction(psbt, outcome.transaction);
     Ok(PsbtEditOutcome {
         psbt: edited,

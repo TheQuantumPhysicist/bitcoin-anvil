@@ -29,7 +29,7 @@ mod v2;
 
 pub use anvil_core::EditWarning;
 pub use combine::{CombineError, Conflict, ConflictingField, combine};
-pub use construct::{ConstructError, from_unsigned_tx};
+pub use construct::{CarryOutcome, ConstructError, carry_input_maps, from_unsigned_tx};
 pub use edit::{
     EditError, InvalidatedSignature, PsbtEditOutcome, PsbtEditReport, SignatureMetadata, add_input,
     add_op_return, add_op_return_with_value, add_output, remove_input, remove_output, set_locktime,

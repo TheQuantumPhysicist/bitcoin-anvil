@@ -35,12 +35,42 @@ use std::fmt;
 #[derive(Clone, PartialEq, Eq)]
 pub struct NodeDestination {
     /// The node's RPC URL: http:// or https://, like
-    /// http://192.168.1.46:8332.
+    /// http://198.51.100.10:8332.
     pub url: String,
     /// The node's RPC username. Session-only (D-1-6).
     pub username: String,
     /// The node's RPC password. Secret: session-only (D-1-6).
     pub password: String,
+    /// Which interface the URL names: a node's JSON-RPC or a
+    /// mempool.space instance's REST (the user's order: the
+    /// destination can be either).
+    pub kind: DestinationKind,
+}
+
+/// The destination's interface kind. A mempool.space instance offers
+/// no credentials and no chain-facts RPC: it takes a raw transaction
+/// by POSTing the hex to `/api/tx`, and answers with the txid or an
+/// error string.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DestinationKind {
+    /// A Bitcoin node's JSON-RPC interface (the sendrawtransaction
+    /// path, the Basic auth, the getblockchaininfo probe).
+    Node,
+    /// A mempool.space instance's REST interface (the `/api/tx`
+    /// push, no credentials, the tip-height probe).
+    Mempool,
+}
+
+impl DestinationKind {
+    /// The select's value parsed; unknown values refuse (D-2-6). The
+    /// select's own strings are the kind's names ("node"/"mempool").
+    pub fn from_kind_value(value: &str) -> Option<Self> {
+        match value {
+            "node" => Some(Self::Node),
+            "mempool" => Some(Self::Mempool),
+            _ => None,
+        }
+    }
 }
 
 /// HTTP(S) endpoints need no user information, query, or fragment.
@@ -501,6 +531,165 @@ async fn node_call(destination: &NodeDestination, body: &str) -> Result<String, 
     text_value.as_string().ok_or(NodeCallFailure::Unreadable)
 }
 
+/// One REST call to a mempool.space instance: the plain-text body
+/// (the pushed hex, or nothing for the GET-shaped probes), no
+/// Authorization header (a mempool instance takes no credentials).
+/// One fetch per call, to the destination and nowhere else; the
+/// failure classification matches node_call's.
+async fn mempool_call(
+    destination: &NodeDestination,
+    method: &str,
+    path: &str,
+    body: Option<&str>,
+) -> Result<(u16, String), NodeCallFailure> {
+    let url = parse_destination_url(&destination.url)?;
+    // The REST paths hang off the instance's root.
+    let full = format!("{}/{}", url.trim_end_matches('/'), path);
+    let window = web_sys::window().ok_or(NodeCallFailure::Unreachable)?;
+    let init = web_sys::RequestInit::new();
+    init.set_method(method);
+    init.set_redirect(web_sys::RequestRedirect::Error);
+    if let Some(body) = body {
+        let headers = web_sys::Headers::new().map_err(|_| NodeCallFailure::Unreachable)?;
+        // text/plain is a CORS-safelisted content type: the push
+        // needs no preflight against a well-configured instance.
+        headers
+            .set("Content-Type", "text/plain")
+            .map_err(|_| NodeCallFailure::Unreachable)?;
+        init.set_headers(&headers.into());
+        init.set_body(&wasm_bindgen::JsValue::from_str(body));
+    }
+    let request = web_sys::Request::new_with_str_and_init(&full, &init)
+        .map_err(|_| NodeCallFailure::BadDestination)?;
+    let response_value = wasm_bindgen_futures::JsFuture::from(window.fetch_with_request(&request))
+        .await
+        .map_err(|_| NodeCallFailure::Unreachable)?;
+    let response: web_sys::Response = response_value.into();
+    let status = response.status();
+    let text_promise = response.text().map_err(|_| NodeCallFailure::Unreadable)?;
+    let text_value = wasm_bindgen_futures::JsFuture::from(text_promise)
+        .await
+        .map_err(|_| NodeCallFailure::Unreadable)?;
+    let text = text_value.as_string().ok_or(NodeCallFailure::Unreadable)?;
+    Ok((status, text))
+}
+
+/// The mempool instance's tx push, parsed from the reply text and the
+/// status: 2xx with the matching txid accepts; a 400 is the
+/// instance's own refusal (a duplicate names itself in the error
+/// text, anything else rejects); every other error status is NOT a
+/// verdict (a proxy may have forwarded the push) and classifies as
+/// the plain Http failure. Pure, so the native tests run it without
+/// a browser.
+fn classify_mempool_push(status: u16, reply: &str, txid: &str) -> BroadcastVerdict {
+    if (200..300).contains(&status) {
+        // The success body should be the txid itself; anything else
+        // is an answer with nothing usable there.
+        if reply.trim() == txid {
+            return BroadcastVerdict::Accepted {
+                txid: txid.to_string(),
+            };
+        }
+        return BroadcastVerdict::Failed(NodeCallFailure::BadReplyShape);
+    }
+    // 400 is the instance's own push refusal (it parsed the POST and
+    // refused): its text is a verdict, so Rejected/AlreadyKnown stand.
+    // Every other error status (401/403/404 wrong endpoint, a 5xx
+    // from a reverse proxy that may have forwarded the push anyway)
+    // is NOT a verdict: it classifies as the plain Http failure, whose
+    // outcome-unknown rule matches the node path's honesty.
+    if status != 400 {
+        return BroadcastVerdict::Failed(NodeCallFailure::Http(status));
+    }
+    let code = i64::from(status);
+    let normalized = format!(
+        " {} ",
+        reply
+            .to_ascii_lowercase()
+            .split(|c: char| !c.is_alphanumeric() && c != '_')
+            .filter(|token| !token.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ")
+    );
+    if [
+        " already in the mempool ",
+        " already in mempool ",
+        " already known ",
+        " already have ",
+        " already in chain ",
+        " already in block ",
+    ]
+    .iter()
+    .any(|phrase| normalized.contains(phrase))
+    {
+        // RPC_VERIFY_ALREADY_IN_CHAIN's real wording ("Transaction
+        // already in block chain") must never read as a rejection:
+        // the transaction is CONFIRMED. The phrases carry the
+        // wording-independence the node path gets from the -27 code
+        // (a mempool REST body wraps that code in its text).
+        BroadcastVerdict::AlreadyKnown {
+            code,
+            message: reply.to_string(),
+        }
+    } else {
+        BroadcastVerdict::Rejected {
+            code,
+            message: reply.to_string(),
+        }
+    }
+}
+
+/// The broadcast through a mempool.space instance: one POST of the
+/// raw hex to the instance's `/api/tx`, the same cannot-recall
+/// semantics as the node path. The verdict is the tagged sum the
+/// page's outcome report renders.
+pub async fn mempool_broadcast_typed(
+    destination: &NodeDestination,
+    signed_tx_hex: &str,
+    profile_id: &str,
+) -> Result<BroadcastVerdict, WasmError> {
+    // The profile is parsed so an unknown id fails here, at the seam
+    // (the same contract node_broadcast_typed keeps).
+    parse_profile(profile_id)?;
+    let tx = crate::support::parse_tx_hex(signed_tx_hex)?;
+    let txid = tx.compute_txid().to_string();
+    let hex = signed_tx_hex.trim().to_string();
+    let outcome = match mempool_call(destination, "POST", "api/tx", Some(&hex)).await {
+        Ok((status, reply)) => classify_mempool_push(status, &reply, &txid),
+        Err(failure) => BroadcastVerdict::Failed(failure),
+    };
+    Ok(outcome)
+}
+
+/// The tip-height reply parsed into the probe outcome: 2xx with a
+/// plain non-negative number (the esplora tip shape) reaches;
+/// anything else is not a verdict. Pure, so the native tests run it.
+fn classify_mempool_tip(status: u16, reply: &str) -> ProbeOutcome {
+    if !(200..300).contains(&status) {
+        return ProbeOutcome::Failed(NodeCallFailure::Http(status));
+    }
+    match reply.trim().parse::<u64>() {
+        Ok(tip_height) => ProbeOutcome::MempoolReachable { tip_height },
+        Err(_) => ProbeOutcome::Failed(NodeCallFailure::BadReplyShape),
+    }
+}
+
+/// The mempool instance's tip-height probe: one GET to
+/// `/api/blocks/tip/height`. A REST explorer reports no chain name
+/// and no sync state, so the probe's honest shape is the reachability
+/// plus the height, and the chain stays unchecked.
+pub async fn mempool_tip_probe_typed(
+    destination: &NodeDestination,
+    profile_id: &str,
+) -> Result<ProbeOutcome, WasmError> {
+    parse_profile(profile_id)?;
+    let outcome = match mempool_call(destination, "GET", "api/blocks/tip/height", None).await {
+        Ok((status, reply)) => classify_mempool_tip(status, &reply),
+        Err(failure) => ProbeOutcome::Failed(failure),
+    };
+    Ok(outcome)
+}
+
 /// The chain names a node's getblockchaininfo reports for the
 /// profile, across Bitcoin Core versions ("test" was testnet3's name
 /// before Core 24). None: the profile has no known node chain name to
@@ -544,6 +733,13 @@ pub enum ProbeOutcome {
         chain_match: ChainMatch,
         /// The node's initial-block-download state (still syncing).
         initial_block_download: Option<bool>,
+    },
+    /// The mempool instance answered the tip-height probe: it is
+    /// reachable, the REST API names no chain, and the chain profile
+    /// cannot be verified against it.
+    MempoolReachable {
+        /// The instance's reported tip height.
+        tip_height: u64,
     },
     /// The round failed: the classified failure carries the words.
     Failed(NodeCallFailure),
@@ -691,6 +887,20 @@ pub fn probe_report(
             } else {
                 (badge, verdict)
             }
+        }
+        ProbeOutcome::MempoolReachable { tip_height } => {
+            rows.push(Row::text("Instance tip height", tip_height.to_string()));
+            (
+                Badge::new(BadgeKind::Unknown, "Chain unverified"),
+                Verdict {
+                    conclusion: format!(
+                        "The mempool.space instance is reachable and reports tip height {tip_height}."
+                    ),
+                    reason: "The page asked the instance for its tip height and it answered. A mempool REST instance reports no chain name: whether it runs this draft's chain is not verifiable from here.".into(),
+                    evidence: vec![format!("tip height {tip_height}")],
+                    next_action: "Check that the instance runs this draft's chain yourself, then review the transaction and broadcast when ready.".into(),
+                },
+            )
         }
         ProbeOutcome::Failed(failure) => {
             let (badge, conclusion) = failure.headline();
@@ -852,13 +1062,30 @@ pub fn broadcast_review_report(
     destination_url: &str,
     signed_tx_hex: &str,
     profile_id: &str,
+    kind: DestinationKind,
 ) -> Result<InspectionReport, WasmError> {
     let tx = crate::support::parse_tx_hex(signed_tx_hex)?;
     let txid = tx.compute_txid().to_string();
     let cleartext = destination_is_cleartext_remote(destination_url);
-    let mut reason = "This node is the destination: the transaction goes there and nowhere else. Broadcasting cannot be recalled. Node acceptance does not prove propagation.".to_string();
+    let (name, acceptance, cleartext_sentence, extra) = match kind {
+        DestinationKind::Node => (
+            "node",
+            "Node acceptance does not prove propagation.",
+            " This connection is not encrypted: the credentials and the transaction travel in the clear.",
+            "",
+        ),
+        DestinationKind::Mempool => (
+            "instance",
+            "The instance's acceptance does not prove propagation.",
+            " This connection is not encrypted: the transaction travels in the clear.",
+            " The instance sees the transaction in full and keeps no credentials (none exist to send).",
+        ),
+    };
+    let mut reason = format!(
+        "This {name} is the destination: the transaction goes there and nowhere else. Broadcasting cannot be recalled. {acceptance}{extra}"
+    );
     if cleartext {
-        reason.push_str(" This connection is not encrypted: the credentials and the transaction travel in the clear.");
+        reason.push_str(cleartext_sentence);
     }
     Ok(InspectionReport {
         heading: "Broadcast review".into(),
@@ -869,17 +1096,23 @@ pub fn broadcast_review_report(
         rows: broadcast_rows(destination_url, profile_id, &txid, &tx),
         evidence: vec![EvidenceGroup::new(
             "What will be sent",
-            vec![Row::hex("Signed transaction (hex)", signed_tx_hex.trim().to_string())],
+            vec![Row::hex(
+                "Signed transaction (hex)",
+                signed_tx_hex.trim().to_string(),
+            )],
         )],
         verdict: Verdict {
-            conclusion: "Nothing is sent yet: the next press sends the transaction to this node and nowhere else.".into(),
+            conclusion: format!(
+                "Nothing is sent yet: the next press sends the transaction to this {name} and nowhere else."
+            ),
             reason,
             evidence: vec![format!("txid {txid}")],
             next_action: if cleartext {
                 "Tick the unencrypted-connection confirm to allow the send, or switch the destination to https://."
                     .into()
             } else {
-                "Press Broadcast transaction to send it, or edit anything on the page to disarm.".into()
+                "Press Broadcast transaction to send it, or edit anything on the page to disarm."
+                    .into()
             },
         },
     })
@@ -891,42 +1124,60 @@ pub fn broadcast_outcome_report(
     destination_url: &str,
     signed_tx_hex: &str,
     profile_id: &str,
+    kind: DestinationKind,
     outcome: &BroadcastVerdict,
 ) -> Result<InspectionReport, WasmError> {
     let tx = crate::support::parse_tx_hex(signed_tx_hex)?;
     let txid = tx.compute_txid().to_string();
+    let name = match kind {
+        DestinationKind::Node => "node",
+        DestinationKind::Mempool => "instance",
+    };
     let (badge, verdict) = match outcome {
         BroadcastVerdict::Accepted { txid: _ } => (
             Badge::new(BadgeKind::Verified, "Accepted"),
             Verdict {
-                conclusion: format!("The node accepted the transaction: {txid}."),
-                reason: "The node returned the matching txid. The page sends only to the named origin and never follows redirects.".to_string(),
+                conclusion: format!("The {name} accepted the transaction: {txid}."),
+                reason: format!(
+                    "The {name} returned the matching txid. The page sends only to the named origin and never follows redirects."
+                ),
                 evidence: vec![format!("txid {txid}")],
-                next_action: "The broadcast cannot be recalled. This node accepted the transaction into its mempool. Check the txid on a block explorer or other nodes to confirm whether they received it.".into(),
+                next_action: format!(
+                    "The broadcast cannot be recalled. This {name} accepted the transaction into its mempool. Check the txid on a block explorer or other nodes to confirm whether they received it."
+                ),
             },
         ),
         BroadcastVerdict::AlreadyKnown { code, message } => (
             Badge::new(BadgeKind::Unknown, "Outcome unknown"),
             Verdict {
-                conclusion: "The node may already have the transaction.".into(),
-                reason: format!("The node replied (code {code}): {}", escaped_node_text(message)),
+                conclusion: format!("The {name} may already have the transaction."),
+                reason: format!(
+                    "The {name} replied (code {code}): {}",
+                    escaped_node_text(message)
+                ),
                 evidence: vec![format!("txid {txid}")],
-                next_action: format!("Check a block explorer for {txid} before re-broadcasting. Resending without checking can broadcast the transaction twice."),
+                next_action: format!(
+                    "Check a block explorer for {txid} before re-broadcasting. Resending without checking can broadcast the transaction twice."
+                ),
             },
         ),
         BroadcastVerdict::Rejected { code, message } => (
-            Badge::new(BadgeKind::Rejected, "Rejected by the node"),
+            Badge::new(BadgeKind::Rejected, format!("Rejected by the {name}")),
             Verdict {
-                conclusion: "The node rejected the transaction. It reports that this submission did not enter its mempool.".into(),
+                conclusion: format!(
+                    "The {name} rejected the transaction. It reports that this submission did not enter its mempool."
+                ),
                 // The node's text is untrusted input: it renders
                 // escaped (quoted, control characters named,
                 // length-capped), never as the UI's own sentence.
                 reason: format!(
-                    "The node's rejection (code {code}): {}",
+                    "The {name}'s rejection (code {code}): {}",
                     escaped_node_text(message)
                 ),
                 evidence: vec![format!("txid {txid}")],
-                next_action: "Review the rejection and correct the transaction before broadcasting again.".into(),
+                next_action:
+                    "Review the rejection and correct the transaction before broadcasting again."
+                        .into(),
             },
         ),
         BroadcastVerdict::Failed(failure) => {
@@ -1059,11 +1310,11 @@ mod tests {
     /// port; missing scheme, wrong scheme, bare scheme, empty, and
     /// whitespace-only inputs fail.
     #[rstest]
-    #[case("http://192.168.1.46:8332", true)]
+    #[case("http://198.51.100.10:8332", true)]
     #[case("https://node.example.org:8332", true)]
     #[case("http://127.0.0.1:18443/wallet/test", true)]
-    #[case("192.168.1.46:8332", false)]
-    #[case("ftp://192.168.1.46:8332", false)]
+    #[case("198.51.100.10:8332", false)]
+    #[case("ftp://198.51.100.10:8332", false)]
     #[case("http://", false)]
     #[case("https://", false)]
     #[case("http:///", false)]
@@ -1080,7 +1331,8 @@ mod tests {
             parse_destination_url(url),
             Err(NodeCallFailure::EmbeddedCredentials)
         );
-        let report = broadcast_review_report(url, SIGNED_TX_HEX, "Regtest").unwrap();
+        let report =
+            broadcast_review_report(url, SIGNED_TX_HEX, "Regtest", DestinationKind::Node).unwrap();
         assert_eq!(report.rows.first().unwrap().value, "Destination refused");
     }
 
@@ -1099,7 +1351,8 @@ mod tests {
             parse_destination_url(&url),
             Err(NodeCallFailure::EmbeddedCredentials)
         );
-        let report = broadcast_review_report(&url, SIGNED_TX_HEX, "Regtest").unwrap();
+        let report =
+            broadcast_review_report(&url, SIGNED_TX_HEX, "Regtest", DestinationKind::Node).unwrap();
         assert_eq!(
             report.rows.first().unwrap().value,
             "https://node/rpc [query hidden]"
@@ -1262,6 +1515,234 @@ mod tests {
         assert_eq!(report.verdict.reason, expected);
     }
 
+    // The mempool push classifier, pinned with the same real fixture
+    // transaction the node path uses: the acceptance compares the
+    // instance's reply against the LOCALLY computed txid (an instance
+    // cannot name a different transaction accepted), the duplicate
+    // phrases name the known tx, the 400 is the instance's own
+    // refusal, and every other error status is NOT a verdict.
+    #[rstest]
+    #[case(200, fixture_txid(), true)] // the honest accept
+    #[case(201, fixture_txid(), true)] // any 2xx accepts
+    #[case(200, "", false)] // an empty success body is not a verdict
+    #[case(
+        200,
+        "6bf87f5b31ff3a9e712ea56e7193e7b4eeb92d3c7a4379ebe6d2f3f77e94cbf2",
+        false
+    )] // a WRONG txid cannot establish acceptance
+    #[case(400, "sendrawtransaction RPC error: txn-already-in-mempool", true)] // the duplicate names itself
+    #[case(400, "{\"code\":-27,\"message\":\"txn-already-in-mempool\"}", true)] // the JSON-wrapped duplicate
+    #[case(
+        400,
+        "sendrawtransaction RPC error: {\"code\":-27,\"message\":\"Transaction already in block chain\"}",
+        true
+    )] // Core's real confirmed-duplicate wording (RPC_VERIFY_ALREADY_IN_CHAIN)
+    #[case(400, "the transaction was rejected by consensus", true)] // the instance's own refusal: a definite rejection
+    #[case(400, "txn-mempool-conflict", true)] // a near-miss phrase: still the instance's definite refusal (no duplicate claim)
+    #[case(401, "unauthorized", false)] // the non-400 statuses are not verdicts
+    #[case(404, "no such endpoint", false)]
+    #[case(502, "<html>Bad Gateway</html>", false)] // a proxy's page is not the instance's verdict
+    #[case(504, "timeout", false)]
+    fn the_mempool_push_classifier_is_honest(
+        #[case] status: u16,
+        #[case] reply: &str,
+        #[case] definitive: bool,
+    ) {
+        let txid = fixture_txid().to_string();
+        let verdict = classify_mempool_push(status, reply, &txid);
+        match (definitive, verdict) {
+            (true, BroadcastVerdict::Accepted { txid: got }) => {
+                assert_eq!(got, fixture_txid());
+            }
+            (true, BroadcastVerdict::AlreadyKnown { code, message }) => {
+                assert_eq!(code, i64::from(status));
+                assert_eq!(message, reply);
+            }
+            (true, BroadcastVerdict::Rejected { code: _, message }) => {
+                // The instance's own 400 refusal: a definite rejection.
+                assert_eq!(message, reply);
+            }
+            (false, BroadcastVerdict::Failed(failure)) => {
+                // The honest classes: the status failure keeps the
+                // status; the shape/refusal mismatch keeps its class.
+                match status {
+                    200 => assert!(matches!(failure, NodeCallFailure::BadReplyShape)),
+                    _ => assert!(matches!(failure, NodeCallFailure::Http(got) if got == status)),
+                }
+            }
+            (definitive, verdict) => panic!(
+                "the mempool classifier lied: definitive={definitive} status={status} reply={reply:?} verdict={verdict:?}"
+            ),
+        }
+    }
+
+    // The tip-height parse, pinned at the esplora shape: a plain
+    // non-negative number reaches; a malformed body, a negative, or a
+    // non-2xx status is not a verdict.
+    #[rstest]
+    #[case(200, "201", 201)]
+    #[case(200, " 201 ", 201)]
+    #[case(201, "0", 0)]
+    fn the_mempool_tip_height_parse_is_pinned(
+        #[case] status: u16,
+        #[case] reply: &str,
+        #[case] expected: u64,
+    ) {
+        match classify_mempool_tip(status, reply) {
+            ProbeOutcome::MempoolReachable { tip_height } => {
+                assert_eq!(tip_height, expected)
+            }
+            other => panic!("the tip parse refused a plain height: {other:?}"),
+        }
+    }
+
+    #[rstest]
+    #[case(200, "")]
+    #[case(200, "abc")]
+    #[case(200, "-1")]
+    #[case(200, "1.5")]
+    #[case(404, "201")]
+    #[case(503, "201")]
+    fn a_malformed_tip_reply_is_not_a_verdict(#[case] status: u16, #[case] reply: &str) {
+        match classify_mempool_tip(status, reply) {
+            ProbeOutcome::Failed(NodeCallFailure::BadReplyShape) => {}
+            ProbeOutcome::Failed(NodeCallFailure::Http(got)) => assert_eq!(got, status),
+            other => panic!("a malformed tip reply classified as a verdict: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn the_mempool_review_names_the_instance_and_its_risks() {
+        let report = broadcast_review_report(
+            "https://mempool.example:8999",
+            SIGNED_TX_HEX,
+            "Mainnet",
+            DestinationKind::Mempool,
+        )
+        .expect("the fixture transaction parses");
+        assert!(
+            report
+                .verdict
+                .reason
+                .contains("This instance is the destination")
+        );
+        assert!(
+            report
+                .verdict
+                .reason
+                .contains("The instance's acceptance does not prove propagation.")
+        );
+        assert!(report.verdict.reason.contains("none exist to send"));
+        // An https destination: no cleartext sentence at all.
+        assert!(!report.verdict.reason.contains("not encrypted"));
+        let cleartext = broadcast_review_report(
+            "http://198.51.100.10:8999",
+            SIGNED_TX_HEX,
+            "Mainnet",
+            DestinationKind::Mempool,
+        )
+        .expect("the fixture transaction parses");
+        assert!(
+            cleartext
+                .verdict
+                .reason
+                .contains("the transaction travels in the clear")
+        );
+        assert!(!cleartext.verdict.reason.contains("the credentials"));
+    }
+
+    #[test]
+    fn the_mempool_outcome_report_renders_the_instance_verdicts() {
+        let accepted = broadcast_outcome_report(
+            "https://mempool.example:8999",
+            SIGNED_TX_HEX,
+            "Mainnet",
+            DestinationKind::Mempool,
+            &BroadcastVerdict::Accepted {
+                txid: fixture_txid().to_string(),
+            },
+        )
+        .expect("the fixture transaction parses");
+        assert!(
+            accepted
+                .verdict
+                .conclusion
+                .contains("The instance accepted the transaction")
+        );
+        let rejected = broadcast_outcome_report(
+            "https://mempool.example:8999",
+            SIGNED_TX_HEX,
+            "Mainnet",
+            DestinationKind::Mempool,
+            &BroadcastVerdict::Rejected {
+                code: 400,
+                message: "the transaction was rejected".to_string(),
+            },
+        )
+        .expect("the fixture transaction parses");
+        assert_eq!(rejected.badge.label, "Rejected by the instance");
+        assert!(
+            rejected
+                .verdict
+                .reason
+                .contains("The instance's rejection (code 400)")
+        );
+        let known = broadcast_outcome_report(
+            "https://mempool.example:8999",
+            SIGNED_TX_HEX,
+            "Mainnet",
+            DestinationKind::Mempool,
+            &BroadcastVerdict::AlreadyKnown {
+                code: 400,
+                message: "txn-already-in-mempool".to_string(),
+            },
+        )
+        .expect("the fixture transaction parses");
+        assert!(
+            known
+                .verdict
+                .conclusion
+                .contains("The instance may already have the transaction.")
+        );
+    }
+
+    #[test]
+    fn the_destination_kind_refuses_unknown_values() {
+        assert_eq!(
+            DestinationKind::from_kind_value("node"),
+            Some(DestinationKind::Node)
+        );
+        assert_eq!(
+            DestinationKind::from_kind_value("mempool"),
+            Some(DestinationKind::Mempool)
+        );
+        for unknown in ["Mempool", "", "rpc", "esplora"] {
+            assert_eq!(
+                DestinationKind::from_kind_value(unknown),
+                None,
+                "the unknown kind value {unknown:?} must refuse"
+            );
+        }
+    }
+
+    #[test]
+    fn the_mempool_probe_report_says_the_chain_is_unverifiable() {
+        let report = probe_report(
+            "https://mempool.example:8999",
+            "Mainnet",
+            &ProbeOutcome::MempoolReachable { tip_height: 201 },
+        );
+        assert_eq!(report.badge.kind, BadgeKind::Unknown);
+        assert_eq!(report.badge.label, "Chain unverified");
+        assert!(
+            report
+                .rows
+                .iter()
+                .any(|row| row.label == "Instance tip height" && row.value == "201")
+        );
+        assert!(report.verdict.reason.contains("reports no chain name"));
+    }
+
     #[test]
     fn http_send_errors_cannot_establish_non_submission() {
         let txid = crate::support::parse_tx_hex(SIGNED_TX_HEX)
@@ -1272,6 +1753,7 @@ mod tests {
                 "https://node:8332",
                 SIGNED_TX_HEX,
                 "Regtest",
+                DestinationKind::Node,
                 &BroadcastVerdict::Failed(NodeCallFailure::Http(status)),
             )
             .unwrap();
@@ -1305,6 +1787,7 @@ mod tests {
             url,
             SIGNED_TX_HEX,
             "Regtest",
+            DestinationKind::Node,
             &BroadcastVerdict::Failed(NodeCallFailure::BadReplyShape),
         )
         .unwrap();
@@ -1368,6 +1851,7 @@ mod tests {
             "http://node:8332",
             SIGNED_TX_HEX,
             "Regtest",
+            DestinationKind::Node,
             &BroadcastVerdict::Rejected {
                 code: -26,
                 message: "txn-already-in-mempool\n\u{7f}\"fake verdict:\" more".to_string(),
@@ -1392,6 +1876,7 @@ mod tests {
             "http://node:8332",
             SIGNED_TX_HEX,
             "Regtest",
+            DestinationKind::Node,
             &BroadcastVerdict::Rejected {
                 code: -1,
                 message: "x".repeat(500),
@@ -1418,6 +1903,7 @@ mod tests {
             "http://node:8332",
             SIGNED_TX_HEX,
             "Regtest",
+            DestinationKind::Node,
             &BroadcastVerdict::Failed(NodeCallFailure::Unreachable),
         )
         .expect("the fixture transaction parses");
@@ -1460,6 +1946,7 @@ mod tests {
             "http://node:8332",
             SIGNED_TX_HEX,
             "Regtest",
+            DestinationKind::Node,
             &BroadcastVerdict::Failed(failure),
         )
         .expect("the fixture transaction parses");
@@ -1479,6 +1966,7 @@ mod tests {
             "http://node:8332",
             SIGNED_TX_HEX,
             "Regtest",
+            DestinationKind::Node,
             &BroadcastVerdict::Failed(failure),
         )
         .expect("the fixture transaction parses");
@@ -1495,7 +1983,7 @@ mod tests {
     /// URL are not; the scheme's absence is not cleartext (the shape
     /// check refuses it upstream).
     #[rstest]
-    #[case("http://192.168.1.46:8332", true)]
+    #[case("http://198.51.100.10:8332", true)]
     #[case("http://node.example.com:8332", true)]
     #[case("http://localhost.evil.com:8332", true)]
     #[case("http://localhost:8332", false)]
@@ -1521,14 +2009,15 @@ mod tests {
     /// cleartext destination (the warning + the confirm's next
     /// action), and stays silent for a loopback one.
     #[rstest]
-    #[case("http://192.168.1.46:8332", true)]
+    #[case("http://198.51.100.10:8332", true)]
     #[case("http://127.0.0.1:8332", false)]
     fn the_review_names_the_cleartext_connection(
         #[case] destination: &str,
         #[case] want_warning: bool,
     ) {
-        let report = broadcast_review_report(destination, SIGNED_TX_HEX, "Regtest")
-            .expect("the fixture transaction parses");
+        let report =
+            broadcast_review_report(destination, SIGNED_TX_HEX, "Regtest", DestinationKind::Node)
+                .expect("the fixture transaction parses");
         assert_eq!(
             report.verdict.reason.contains("not encrypted"),
             want_warning,
@@ -1596,6 +2085,9 @@ mod tests {
                     initial_block_download,
                     Some(reply.contains("initialblockdownload\":true"))
                 );
+            }
+            ProbeOutcome::MempoolReachable { tip_height: _ } => {
+                panic!("a chain-info reply classified as a mempool probe");
             }
             ProbeOutcome::Failed(failure) => {
                 panic!("a well-formed reply classified as a failure: {failure:?}");
@@ -1746,6 +2238,7 @@ mod tests {
             "https://node",
             SIGNED_TX_HEX,
             "Regtest",
+            DestinationKind::Node,
             &classify_send_raw_reply(&reply, "txid"),
         )
         .unwrap();
@@ -1861,9 +2354,10 @@ mod tests {
     #[test]
     fn the_probe_door_refuses_an_unknown_profile() {
         let destination = NodeDestination {
-            url: "http://192.168.1.46:8332".to_string(),
+            url: "http://198.51.100.10:8332".to_string(),
             username: "u".to_string(),
             password: "p".to_string(),
+            kind: DestinationKind::Node,
         };
         let outcome = drive_to_completion(node_connection_probe_typed(&destination, "NotAProfile"));
         assert!(outcome.is_err());
@@ -1875,9 +2369,10 @@ mod tests {
     #[test]
     fn a_malformed_destination_refuses_the_probe_without_a_request() {
         let destination = NodeDestination {
-            url: "192.168.1.46:8332".to_string(),
+            url: "198.51.100.10:8332".to_string(),
             username: "u".to_string(),
             password: "p".to_string(),
+            kind: DestinationKind::Node,
         };
         let outcome = drive_to_completion(node_connection_probe_typed(&destination, "Regtest"));
         assert_eq!(
@@ -1894,6 +2389,7 @@ mod tests {
             url: "http://".to_string(),
             username: "u".to_string(),
             password: "p".to_string(),
+            kind: DestinationKind::Node,
         };
         let verdict =
             drive_to_completion(node_broadcast_typed(&destination, SIGNED_TX_HEX, "Regtest"));
@@ -1909,9 +2405,10 @@ mod tests {
     #[test]
     fn the_broadcast_door_refuses_garbage_before_any_send() {
         let destination = NodeDestination {
-            url: "http://192.168.1.46:8332".to_string(),
+            url: "http://198.51.100.10:8332".to_string(),
             username: "u".to_string(),
             password: "p".to_string(),
+            kind: DestinationKind::Node,
         };
         let verdict = drive_to_completion(node_broadcast_typed(&destination, "zzzz", "Regtest"));
         assert!(verdict.is_err());
@@ -1926,9 +2423,9 @@ mod tests {
             chain_match: ChainMatch::Mismatch,
             initial_block_download: Some(false),
         };
-        let report = probe_report("http://192.168.1.46:8332", "Mainnet", &outcome);
+        let report = probe_report("http://198.51.100.10:8332", "Mainnet", &outcome);
         assert_eq!(report.rows[0].label, "Destination");
-        assert_eq!(report.rows[0].value, "http://192.168.1.46:8332");
+        assert_eq!(report.rows[0].value, "http://198.51.100.10:8332");
         assert!(
             report
                 .verdict
@@ -2020,8 +2517,13 @@ mod tests {
     /// the badge rides the warning surface.
     #[test]
     fn the_review_report_states_the_destination_the_txid_and_the_warning() {
-        let report = broadcast_review_report("http://node:8332", SIGNED_TX_HEX, "Regtest")
-            .expect("the fixture transaction parses");
+        let report = broadcast_review_report(
+            "http://node:8332",
+            SIGNED_TX_HEX,
+            "Regtest",
+            DestinationKind::Node,
+        )
+        .expect("the fixture transaction parses");
         assert!(report.verdict.conclusion.contains("Nothing is sent yet"));
         assert!(
             report
@@ -2074,9 +2576,16 @@ mod tests {
             url: "http://node:8332".to_string(),
             username: "anvil-user".to_string(),
             password: password.clone(),
+            kind: DestinationKind::Node,
         };
-        let report = broadcast_outcome_report(&destination.url, SIGNED_TX_HEX, "Regtest", &outcome)
-            .expect("the fixture transaction parses");
+        let report = broadcast_outcome_report(
+            &destination.url,
+            SIGNED_TX_HEX,
+            "Regtest",
+            DestinationKind::Node,
+            &outcome,
+        )
+        .expect("the fixture transaction parses");
         let original = report.verdict.conclusion.clone();
         let report = send_report_for_revision(report, 0, 0);
         assert_eq!(report.verdict.conclusion, original);
@@ -2103,6 +2612,7 @@ mod tests {
             "http://node:8332",
             SIGNED_TX_HEX,
             "Regtest",
+            DestinationKind::Node,
             &BroadcastVerdict::Accepted {
                 txid: "computed-txid".to_string(),
             },
@@ -2123,6 +2633,7 @@ mod tests {
             "http://node:8332",
             SIGNED_TX_HEX,
             "Regtest",
+            DestinationKind::Node,
             &classify_send_raw_reply(
                 r#"{"id":1,"error":{"code":-26,"message":"missing inputs"}}"#,
                 "computed-txid",
@@ -2139,6 +2650,7 @@ mod tests {
             "http://node:8332",
             SIGNED_TX_HEX,
             "Regtest",
+            DestinationKind::Node,
             &BroadcastVerdict::AlreadyKnown {
                 code: -27,
                 message: "txn-already-in-mempool".to_string(),
@@ -2159,6 +2671,7 @@ mod tests {
             "http://node:8332",
             SIGNED_TX_HEX,
             "Regtest",
+            DestinationKind::Node,
             &BroadcastVerdict::Failed(NodeCallFailure::Unreachable),
         )
         .expect("the fixture transaction parses");
@@ -2207,8 +2720,13 @@ mod tests {
         let bytes = Vec::<u8>::from_hex(SIGNED_TX_HEX).expect("the fixture hex parses");
         let tx: bitcoin::Transaction =
             bitcoin::consensus::deserialize(&bytes).expect("the fixture hex is a transaction");
-        let report = broadcast_review_report("http://node:8332", SIGNED_TX_HEX, "Regtest")
-            .expect("the fixture transaction parses");
+        let report = broadcast_review_report(
+            "http://node:8332",
+            SIGNED_TX_HEX,
+            "Regtest",
+            DestinationKind::Node,
+        )
+        .expect("the fixture transaction parses");
         let row = |label: &str| {
             report
                 .rows
@@ -2231,4 +2749,18 @@ mod tests {
     /// one-input one-output transaction is the honest stand-in the
     /// door's parse accepts).
     const SIGNED_TX_HEX: &str = "020000000111111111111111111111111111111111111111111111111111111111111111111000000000fdffffff01905f010000000000015100000000";
+
+    /// The real fixture transaction's txid, computed once at compile
+    /// time by the test binary's first use (the same value the
+    /// mempool instance must echo for an acceptance to stand).
+    fn fixture_txid() -> &'static str {
+        static TXID: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+        TXID.get_or_init(|| {
+            crate::support::parse_tx_hex(SIGNED_TX_HEX)
+                .expect("the fixture transaction parses")
+                .compute_txid()
+                .to_string()
+        })
+        .as_str()
+    }
 }

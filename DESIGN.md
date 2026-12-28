@@ -28,9 +28,11 @@ the wasm/JS boundary, money and secret rendering, and the UI's texture.
   clicks one, and every request goes to the endpoint the user named on the
   page: the transaction builder's explorer fetch (one GET per missing parent
   transaction, carrying only the txids being spent) and the Broadcast page's
-  two actions (the destination probe's getblockchaininfo and the armed send's
-  sendrawtransaction, both to the user-named node RPC URL; the node
-  credentials are session-only and ride only inside those requests). The
+  four actions (the destination probe's getblockchaininfo and the armed
+  send's sendrawtransaction, both to the user-named node RPC URL; the
+  mempool.space broadcast lane's POST and its tip probe -- the user-named
+  exception D-1-4 records; the node credentials are session-only and ride
+  only inside the node requests). The
   program is used ONLINE in the browser: the page performs these network
   actions itself, and no copy anywhere in the UI names a command line. The
   wasm module never fetches for its own initiative, never transmits key
@@ -52,6 +54,41 @@ the wasm/JS boundary, money and secret rendering, and the UI's texture.
   still expose the secret; keep your own backup). Autocomplete, spellcheck and
   persistence are disabled; secrets are never logged, echoed, or persisted; no
   safety badge the architecture cannot back.
+### D-1-7 - The fee basis is the wasm build door's decision; the page supplies its inputs
+- Rule: the fee basis (exact vs estimated) is decided in ONE place, the wasm
+  build door's balance snapshot (`anvil-wasm/src/build/mod.rs`
+  `balance_view_typed` + the `FeeBasis`/`FeeFigure` types). The page owns the
+  decision's INPUTS only: the load-evidence field (`tx-load-evidence`, the
+  hidden engine seam; the visible box `tx-load-hex` is the user's paste,
+  never read), the row field vectors, and the selected rate. The page never re-derives a fee
+  figure or a basis from its own arithmetic (D-1-2). The named seams, which
+  admit no parallel copy:
+  - `draft_is_loaded_unedited` (engine, pure): the exact basis's evidence;
+    its pairing key covers the fields a load sets (outpoint, sequence,
+    scriptSig, witness cells); the fill-supplied UTXO cells stay out on
+    purpose.
+  - `row_misses_fill_details` (engine, pure): the fill bar's completeness
+    and the basis's amount-knowledge read the same two cells.
+  - `tx_input_spend_weights_typed` (engine): the loaded transaction's own
+    spend facts ride the estimate basis via `apply_loaded_spend_weights`,
+    keyed by outpoint.
+  - `tx_load_view_from_psbt_typed` (engine): the PSBT import's UTXO cells.
+- The load evidence is HONEST in both directions: every consumer that reads
+  `tx-load-evidence` decodes raw transaction hex, so a PSBT import normalizes
+  the field to a transaction serialization at the load seam (the engine hands
+  it over; the page stores it). For a signed PSBT that serialization is the
+  transaction WITH the maps' final scriptSig/witness material applied -- the
+  transaction as it stands, the same semantics a signed raw-hex load has. A
+  load that stores a value its own fee coupling cannot decode silently
+  downgrades the basis (INVARIANTS I-19).
+- Apply/confirm paths (suggestions, plans, change editor) recompute their
+  proposal at the strip's held basis with the loaded spend facts before any
+  write; a recompute at a hardcoded basis is a defect (INVARIANTS I-21).
+- The fee figure's label rides the `FeeFigure` tag exhaustively in the
+  renderer (a new variant fails the build): Exact = "Fee:", ExactWithTarget =
+  "Fee:" + "Target fee at N sats/vByte:", Estimated = the estimated label
+  with the rate named, Absent = nothing. The size figure names its truth the
+  same way.
 
 ## UI texture
 
@@ -130,6 +167,17 @@ the wasm/JS boundary, money and secret rendering, and the UI's texture.
   shared component: identical button styling, identical placement (the remove
   control at the row's end, one add control under the group), identical
   behavior. A row pattern that differs between two groups is a defect.
+### D-2-11 - The fee surfaces agree because one door feeds them
+- Rule: every fee-bearing surface (the strip line, the transaction checks
+  checklist, the suggestions panel, the change editor, the build view)
+  renders figures from the wasm door's own snapshot -- each surface calls
+  `balance_view_typed` at the ONE held basis; the strip's refresh is the
+  single writer of the strip's line, the checklist, and the suggestions;
+  no surface computes a fee figure from its own arithmetic or at a diverging
+  basis. Where the checklist's contract deliberately differs from the strip
+  line's (coverage reads the loaded transaction's own fee at the exact
+  basis), the divergence is stated in both places' copy, never silent
+  (INVARIANTS I-21).
 
 ## Workspace and crates
 
@@ -147,7 +195,7 @@ the wasm/JS boundary, money and secret rendering, and the UI's texture.
   - `anvil-network` -- the native Electrum wire client (TCP + TLS/TOFU). Depends on: `randomness`.
   - `anvil-cli` -- binary `anvil`, the thin edge over every library crate. Depends on: all of them.
   - `client/` -- its own workspace (own `Cargo.lock`, own gate) so the root lock stays network-denylist-clean:
-    - `anvil-wasm` -- the export layer: one typed Rust door per UI capability over the engine crates; plain Rust in, serde types out. `doors.rs` holds the 69 `#[wasm_bindgen]` exports (the JS surface); `report.rs` the one InspectionReport shape (D-2-4/D-2-5); `error.rs` one always-renderable sentence; plus tx/psbt/script/sighash/address/key/sign/analysis/network/build modules and `seed/` (BIP 39 generation/check/derivation + `bip85.rs`, the BIP 85 apps). Boundary: serde-wasm-bindgen typed args structs in / typed report structs out (JSON strings rejected: no double-parse, no merged "invalid JSON" errors), u64 sats as BigInt so no value ever passes an f64. Every door is pure (no session, no storage, no threads); the ONE exception is the browser's own fetch on the user's explicit click to the user-named endpoint (D-1-3).
+    - `anvil-wasm` -- the export layer: one typed Rust door per UI capability over the engine crates; plain Rust in, serde types out. `doors.rs` holds the 71 `#[wasm_bindgen]` exports (the JS surface); `report.rs` the one InspectionReport shape (D-2-4/D-2-5); `error.rs` one always-renderable sentence; plus tx/psbt/script/sighash/address/key/sign/analysis/network/build modules and `seed/` (BIP 39 generation/check/derivation + `bip85.rs`, the BIP 85 apps). Boundary: serde-wasm-bindgen typed args structs in / typed report structs out (JSON strings rejected: no double-parse, no merged "invalid JSON" errors), u64 sats as BigInt so no value ever passes an f64. Every door is pure (no session, no storage, no threads); the ONE exception is the browser's own fetch on the user's explicit click to the user-named endpoint (D-1-3).
     - `anvil-ui` -- the static page: `index.html` (the twelve cards' exact copy), `style.css` (the design system), Trunk builds `anvil-ui/dist/`; the Rust side wires the DOM (web-sys) and renders the reports: `nav.rs`, `report_view.rs` (the one severity place), `rows.rs`, `pages/` (one state machine per card). A new engine field or enum variant fails the UI's build (exhaustive matches in the renderer and pages) until a human decides how it is shown.
   - `fuzz/` -- its own workspace: the cargo-fuzz targets.
 - Crates are added in their phase, never speculatively.

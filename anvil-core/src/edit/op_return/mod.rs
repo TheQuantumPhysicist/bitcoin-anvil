@@ -81,10 +81,9 @@ pub fn add_op_return_with_value(
     tx: &Transaction,
     data: &[u8],
     value: Amount,
-    signed: &[usize],
 ) -> Result<EditOutcome, EditError> {
     let (output, warnings) = op_return_output(data, value)?;
-    let mut outcome = add_output(tx, output, signed)?;
+    let mut outcome = add_output(tx, output)?;
     outcome.report.warnings = warnings;
     Ok(outcome)
 }
@@ -94,12 +93,8 @@ pub fn add_op_return_with_value(
 /// (`tx replay-mark` and `psbt edit replay-mark`).
 ///
 /// Pure function.
-pub fn replay_mark(
-    tx: &Transaction,
-    payload: &[u8],
-    signed: &[usize],
-) -> Result<EditOutcome, EditError> {
-    add_op_return_with_value(tx, payload, Amount::ZERO, signed)
+pub fn replay_mark(tx: &Transaction, payload: &[u8]) -> Result<EditOutcome, EditError> {
+    add_op_return_with_value(tx, payload, Amount::ZERO)
 }
 
 /// OP_RETURN followed by the minimal push of `data`. The engine's builder

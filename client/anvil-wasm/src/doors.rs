@@ -139,15 +139,12 @@ pub struct TxEditInputArgs {
     pub script_sig_hex: String,
     pub sequence: u32,
     pub witness_items: Vec<String>,
-    /// Indexes that were signed BEFORE the edit, for the invalidation report.
-    pub signed_indexes: Vec<u64>,
 }
 
 #[derive(serde::Deserialize)]
 pub struct TxEditIndexArgs {
     pub tx_hex: String,
     pub index: u64,
-    pub signed_indexes: Vec<u64>,
 }
 
 #[derive(serde::Deserialize)]
@@ -155,7 +152,6 @@ pub struct TxEditMoveArgs {
     pub tx_hex: String,
     pub from: u64,
     pub to: u64,
-    pub signed_indexes: Vec<u64>,
 }
 
 #[derive(serde::Deserialize)]
@@ -163,7 +159,6 @@ pub struct TxEditAddOutputArgs {
     pub tx_hex: String,
     pub value_sats: u64,
     pub script_pubkey_hex: String,
-    pub signed_indexes: Vec<u64>,
 }
 
 #[derive(serde::Deserialize)]
@@ -172,21 +167,18 @@ pub struct TxEditReplaceOutputArgs {
     pub index: u64,
     pub value_sats: u64,
     pub script_pubkey_hex: String,
-    pub signed_indexes: Vec<u64>,
 }
 
 #[derive(serde::Deserialize)]
 pub struct TxEditVersionArgs {
     pub tx_hex: String,
     pub version: i32,
-    pub signed_indexes: Vec<u64>,
 }
 
 #[derive(serde::Deserialize)]
 pub struct TxEditLocktimeArgs {
     pub tx_hex: String,
     pub locktime: u32,
-    pub signed_indexes: Vec<u64>,
 }
 
 #[derive(serde::Deserialize)]
@@ -194,7 +186,6 @@ pub struct TxEditSequenceArgs {
     pub tx_hex: String,
     pub index: u64,
     pub sequence: u32,
-    pub signed_indexes: Vec<u64>,
 }
 
 #[derive(serde::Deserialize)]
@@ -202,7 +193,6 @@ pub struct TxReplayMarkArgs {
     pub tx_hex: String,
     /// Exactly one recipe: hex, message, or the default mark.
     pub payload: crate::tx::MarkPayload,
-    pub signed_indexes: Vec<u64>,
 }
 
 /// Reports one edit outcome.
@@ -227,7 +217,6 @@ pub fn tx_edit_add_input(arguments: JsValue) -> Result<JsValue, JsValue> {
                 sequence: t.sequence,
                 witness_items: t.witness_items.clone(),
             },
-            &t.signed_indexes,
         ),
         "Add input",
     )
@@ -247,7 +236,6 @@ pub fn tx_edit_replace_input(arguments: JsValue) -> Result<JsValue, JsValue> {
                 sequence: t.sequence,
                 witness_items: t.witness_items.clone(),
             },
-            &t.signed_indexes,
         ),
         "Replace input",
     )
@@ -257,7 +245,7 @@ pub fn tx_edit_replace_input(arguments: JsValue) -> Result<JsValue, JsValue> {
 pub fn tx_edit_remove_input(arguments: JsValue) -> Result<JsValue, JsValue> {
     let t: TxEditIndexArgs = args(&arguments)?;
     edit_out(
-        crate::tx::tx_edit_remove_input_typed(&t.tx_hex, t.index, &t.signed_indexes),
+        crate::tx::tx_edit_remove_input_typed(&t.tx_hex, t.index),
         "Remove input",
     )
 }
@@ -266,7 +254,7 @@ pub fn tx_edit_remove_input(arguments: JsValue) -> Result<JsValue, JsValue> {
 pub fn tx_edit_reorder_input(arguments: JsValue) -> Result<JsValue, JsValue> {
     let t: TxEditMoveArgs = args(&arguments)?;
     edit_out(
-        crate::tx::tx_edit_reorder_input_typed(&t.tx_hex, t.from, t.to, &t.signed_indexes),
+        crate::tx::tx_edit_reorder_input_typed(&t.tx_hex, t.from, t.to),
         "Reorder inputs",
     )
 }
@@ -275,12 +263,7 @@ pub fn tx_edit_reorder_input(arguments: JsValue) -> Result<JsValue, JsValue> {
 pub fn tx_edit_add_output(arguments: JsValue) -> Result<JsValue, JsValue> {
     let t: TxEditAddOutputArgs = args(&arguments)?;
     edit_out(
-        crate::tx::tx_edit_add_output_typed(
-            &t.tx_hex,
-            t.value_sats,
-            &t.script_pubkey_hex,
-            &t.signed_indexes,
-        ),
+        crate::tx::tx_edit_add_output_typed(&t.tx_hex, t.value_sats, &t.script_pubkey_hex),
         "Add output",
     )
 }
@@ -294,7 +277,6 @@ pub fn tx_edit_replace_output(arguments: JsValue) -> Result<JsValue, JsValue> {
             t.index,
             t.value_sats,
             &t.script_pubkey_hex,
-            &t.signed_indexes,
         ),
         "Replace output",
     )
@@ -304,7 +286,7 @@ pub fn tx_edit_replace_output(arguments: JsValue) -> Result<JsValue, JsValue> {
 pub fn tx_edit_remove_output(arguments: JsValue) -> Result<JsValue, JsValue> {
     let t: TxEditIndexArgs = args(&arguments)?;
     edit_out(
-        crate::tx::tx_edit_remove_output_typed(&t.tx_hex, t.index, &t.signed_indexes),
+        crate::tx::tx_edit_remove_output_typed(&t.tx_hex, t.index),
         "Remove output",
     )
 }
@@ -313,7 +295,7 @@ pub fn tx_edit_remove_output(arguments: JsValue) -> Result<JsValue, JsValue> {
 pub fn tx_edit_reorder_output(arguments: JsValue) -> Result<JsValue, JsValue> {
     let t: TxEditMoveArgs = args(&arguments)?;
     edit_out(
-        crate::tx::tx_edit_reorder_output_typed(&t.tx_hex, t.from, t.to, &t.signed_indexes),
+        crate::tx::tx_edit_reorder_output_typed(&t.tx_hex, t.from, t.to),
         "Reorder outputs",
     )
 }
@@ -322,7 +304,7 @@ pub fn tx_edit_reorder_output(arguments: JsValue) -> Result<JsValue, JsValue> {
 pub fn tx_edit_set_version(arguments: JsValue) -> Result<JsValue, JsValue> {
     let t: TxEditVersionArgs = args(&arguments)?;
     edit_out(
-        crate::tx::tx_edit_set_version_typed(&t.tx_hex, t.version, &t.signed_indexes),
+        crate::tx::tx_edit_set_version_typed(&t.tx_hex, t.version),
         "Set version",
     )
 }
@@ -331,7 +313,7 @@ pub fn tx_edit_set_version(arguments: JsValue) -> Result<JsValue, JsValue> {
 pub fn tx_edit_set_locktime(arguments: JsValue) -> Result<JsValue, JsValue> {
     let t: TxEditLocktimeArgs = args(&arguments)?;
     edit_out(
-        crate::tx::tx_edit_set_locktime_typed(&t.tx_hex, t.locktime, &t.signed_indexes),
+        crate::tx::tx_edit_set_locktime_typed(&t.tx_hex, t.locktime),
         "Set lock time",
     )
 }
@@ -340,7 +322,7 @@ pub fn tx_edit_set_locktime(arguments: JsValue) -> Result<JsValue, JsValue> {
 pub fn tx_edit_set_sequence(arguments: JsValue) -> Result<JsValue, JsValue> {
     let t: TxEditSequenceArgs = args(&arguments)?;
     edit_out(
-        crate::tx::tx_edit_set_sequence_typed(&t.tx_hex, t.index, t.sequence, &t.signed_indexes),
+        crate::tx::tx_edit_set_sequence_typed(&t.tx_hex, t.index, t.sequence),
         "Set sequence",
     )
 }
@@ -350,7 +332,7 @@ pub fn tx_edit_set_sequence(arguments: JsValue) -> Result<JsValue, JsValue> {
 pub fn tx_replay_mark(arguments: JsValue) -> Result<JsValue, JsValue> {
     let t: TxReplayMarkArgs = args(&arguments)?;
     edit_out(
-        crate::tx::tx_replay_mark_typed(&t.tx_hex, &t.payload, &t.signed_indexes),
+        crate::tx::tx_replay_mark_typed(&t.tx_hex, &t.payload),
         "Append replay mark",
     )
 }

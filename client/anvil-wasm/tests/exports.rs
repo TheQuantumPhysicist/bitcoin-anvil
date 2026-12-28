@@ -434,7 +434,6 @@ fn add_output_edit_reports_its_own_change() {
         12_345,
         // The p2wpkh scriptPubKey of the fixture's bech32 address.
         "0014aa46fd692ec0d39c49ddb4289a96ac3cd3a57075",
-        &[0],
     )
     .unwrap();
     let report = anvil_wasm::tx::tx_edit_report(&outcome, "Add output");
@@ -458,6 +457,8 @@ fn build_p2pkh_fixture_reproduces_its_tx_hex() {
             previous_vout: u32::try_from(input["prevout_index"].as_u64().unwrap()).unwrap(),
             value_sats: 100_000_000,
             script_pubkey_hex: input["prevout_script_hex"].as_str().unwrap().into(),
+            script_sig_hex: String::new(),
+            witness_items: Vec::new(),
             sequence: 0xffffffff,
         }],
         outputs: vec![OutputRow {
@@ -505,6 +506,8 @@ fn build_refuses_an_over_spend() {
             previous_vout: 0,
             value_sats: 1000,
             script_pubkey_hex: "76a914010966776006953d5567439e5e39f86a0d273bee88ac".into(),
+            script_sig_hex: String::new(),
+            witness_items: Vec::new(),
             sequence: 0xffffffff,
         }],
         outputs: vec![OutputRow {
@@ -742,6 +745,8 @@ fn fixture_psbt_base64() -> String {
             previous_vout: u32::try_from(input["prevout_index"].as_u64().unwrap()).unwrap(),
             value_sats: 100_000_000,
             script_pubkey_hex: input["prevout_script_hex"].as_str().unwrap().into(),
+            script_sig_hex: String::new(),
+            witness_items: Vec::new(),
             sequence: 0xffffffff,
         }],
         outputs: vec![OutputRow {
@@ -826,18 +831,20 @@ fn psbt_add_output_edit_reports_the_change() {
 /// native test, so only the pre-network refusals run here).
 fn probe_destination() -> anvil_wasm::network::NodeDestination {
     anvil_wasm::network::NodeDestination {
-        url: "http://192.168.1.46:8332".to_string(),
+        url: "http://198.51.100.10:8332".to_string(),
         username: "anvil-user".to_string(),
         password: "anvil-pass".to_string(),
+        kind: anvil_wasm::network::DestinationKind::Node,
     }
 }
 
 #[test]
 fn broadcast_review_report_states_the_destination_and_the_txid() {
     let report = anvil_wasm::network::broadcast_review_report(
-        "http://192.168.1.46:8332",
+        "http://198.51.100.10:8332",
         &mainnet_tx_hex(),
         "Mainnet",
+        anvil_wasm::network::DestinationKind::Node,
     )
     .unwrap();
     assert_report_shape(&report);
@@ -849,7 +856,7 @@ fn broadcast_review_report_states_the_destination_and_the_txid() {
     );
     assert_eq!(
         row_value(&report, "Destination"),
-        "http://192.168.1.46:8332"
+        "http://198.51.100.10:8332"
     );
     assert_eq!(row_value(&report, "Chain profile"), "Mainnet");
     // The armed gate's facts: the txid, the cannot-recall warning,
@@ -876,9 +883,10 @@ fn broadcast_review_report_states_the_destination_and_the_txid() {
 #[test]
 fn broadcast_review_report_refuses_garbage_before_any_send() {
     let error = anvil_wasm::network::broadcast_review_report(
-        "http://192.168.1.46:8332",
+        "http://198.51.100.10:8332",
         "not-hex",
         "Mainnet",
+        anvil_wasm::network::DestinationKind::Node,
     )
     .expect_err("garbage is refused before any send question arises");
     assert!(!error.detail.is_empty());
@@ -920,7 +928,7 @@ fn the_broadcast_and_probe_doors_refuse_an_unknown_profile() {
 #[test]
 fn a_malformed_destination_refuses_both_doors_without_a_request() {
     let mut destination = probe_destination();
-    destination.url = "192.168.1.46:8332".to_string();
+    destination.url = "198.51.100.10:8332".to_string();
     let outcome = drive_to_completion(anvil_wasm::network::node_connection_probe_typed(
         &destination,
         "Mainnet",
@@ -968,4 +976,92 @@ fn malformed_input_is_a_rejected_sentence_not_a_crash() {
     let error = parse_profile("").expect_err("empty profile refused");
     assert!(!error.detail.is_empty());
     let _ = WasmError::msg("shape check");
+}
+
+/// The Sparrow round trip at the door: a built transaction's PSBT
+/// export carries the source PSBT's per-input maps -- the witness
+/// script the signer's tool supplied rides the added-output edit,
+/// and the export parses back to it (the five-times-reported
+/// missing-WitnessScript failure is this test's refusal).
+#[test]
+fn the_psbt_export_carries_the_source_witness_script() {
+    use anvil_wasm::build::built_psbt_roundtrip_view;
+
+    let input = &fixture("tx-build-sign/build-unsigned-p2pkh.json")["input"];
+    let view = build_tx_typed(&BuildArgs {
+        inputs: vec![InputRow {
+            previous_txid: input["prevout_txid"].as_str().unwrap().into(),
+            previous_vout: u32::try_from(input["prevout_index"].as_u64().unwrap()).unwrap(),
+            value_sats: 100_000_000,
+            script_pubkey_hex: input["prevout_script_hex"].as_str().unwrap().into(),
+            script_sig_hex: String::new(),
+            witness_items: Vec::new(),
+            sequence: 0xffffffff,
+        }],
+        outputs: vec![OutputRow {
+            value_sats: 99_900_000,
+            destination: DestinationSpec::Address {
+                address: input["spend_address"].as_str().unwrap().into(),
+            },
+        }],
+        version: 1,
+        locktime: 0,
+        profile_id: "Mainnet".into(),
+    })
+    .unwrap();
+
+    // The source PSBT: the same transaction with the input's map
+    // carrying a witness script and the UTXO (the updater role's
+    // facts a loaded Sparrow PSBT brings).
+    let mut base = anvil_psbt::parse_base64(fixture_psbt_base64().trim())
+        .map_err(|error| panic!("the fixture parses: {error}"))
+        .unwrap();
+    let witness_script = bitcoin::ScriptBuf::from_hex(
+        "2103c1af1e5ec2a1c46a2c7a3a00d05aab0501c40e9cdafcdaeaa27f5a8cebe4ac",
+    )
+    .expect("a push-only witness script");
+    base.inputs[0].witness_script = Some(witness_script.clone());
+    base.inputs[0].witness_utxo = Some(bitcoin::TxOut {
+        value: bitcoin::Amount::from_sat(100_000_000),
+        script_pubkey: bitcoin::ScriptBuf::from_hex(input["prevout_script_hex"].as_str().unwrap())
+            .expect("the fixture's script"),
+    });
+
+    // The edit: the built transaction with one OP_RETURN output added.
+    let mut edited: bitcoin::Transaction = bitcoin::consensus::deserialize(
+        &anvil_wasm::support::hex_bytes(&view.unsigned_tx_hex).unwrap(),
+    )
+    .unwrap();
+    edited.output.push(bitcoin::TxOut {
+        value: bitcoin::Amount::from_sat(0),
+        script_pubkey: bitcoin::ScriptBuf::from_hex("6a05616e76696c")
+            .expect("the OP_RETURN script"),
+    });
+    let built_hex = anvil_wasm::support::tx_to_hex(&edited);
+
+    let round = built_psbt_roundtrip_view(&base.to_string(), &built_hex).unwrap();
+    assert_eq!(round.carried_inputs, 1);
+    assert_eq!(round.input_count, 1);
+    let exported = anvil_psbt::parse_base64(round.psbt_base64.trim())
+        .map_err(|error| panic!("the export parses back: {error}"))
+        .unwrap();
+    assert_eq!(
+        exported.inputs[0].witness_script.as_ref(),
+        Some(&witness_script),
+        "the WitnessScript must ride the export"
+    );
+    assert!(
+        exported.inputs[0].witness_utxo.is_some(),
+        "the UTXO map must ride the export"
+    );
+    // The unsigned form: the export's global tx carries the edit and
+    // no scriptSigs or witnesses (BIP 174's boundary).
+    assert_eq!(exported.unsigned_tx.output.len(), edited.output.len());
+    assert!(
+        exported
+            .unsigned_tx
+            .input
+            .iter()
+            .all(|txin| txin.script_sig.is_empty() && txin.witness.is_empty())
+    );
 }

@@ -100,6 +100,7 @@ pub fn wire(doc: &Document) {
         let doc = doc_handle.clone();
         if doc.hidden() {
             re_mask_secrets(&doc);
+            super::re_mask_all_reveals(&doc);
         }
     });
     on_submit_and_click(doc, "new-address", move |doc| {
@@ -332,7 +333,7 @@ fn private_in_xpub_report() -> InspectionReport {
             conclusion: "This is an extended PRIVATE key, not an xpub.".into(),
             reason: "The key's version bytes name the private form, and the xpub field accepts public material only: nothing pasted here is ever saved.".into(),
             evidence: vec![],
-            next_action: "Paste it in the private field above, or use Seed Generation to make a fresh wallet.".into(),
+            next_action: "Paste it in the private field above, or use Seed tools to make a fresh wallet.".into(),
         },
     }
 }
@@ -409,7 +410,7 @@ fn xkey_derive_view(doc: &Document) -> Result<InspectionReport, ClassifiedRefusa
                         "The xpub field holds an extended PRIVATE key: the page derives from public material only.",
                     ),
                     field: "new-xpub",
-                    corrective: "Paste it in the private field above, or use Seed Generation to make a fresh wallet.",
+                    corrective: "Paste it in the private field above, or use Seed tools to make a fresh wallet.",
                 });
             }
             (xpub, "new-xpub")

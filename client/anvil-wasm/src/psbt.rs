@@ -115,6 +115,9 @@ fn warning_sentence(warning: &anvil_psbt::EditWarning) -> String {
         }
         anvil_psbt::EditWarning::NonstandardOpReturnPayload => "the OP_RETURN payload exceeds the 80-byte standardness limit; nodes may refuse to relay".into(),
         anvil_psbt::EditWarning::NonstandardBareMultisigKeys => "the bare multisig output has more than 3 keys; consensus-valid but nonstandard to relay".into(),
+        anvil_psbt::EditWarning::UnknownSignatureMaterial => {
+            "some input's signature material could not be read; the verdicts make no claim about it -- check in the signer".into()
+        }
     }
 }
 

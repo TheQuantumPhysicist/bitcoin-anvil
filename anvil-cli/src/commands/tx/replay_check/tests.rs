@@ -38,7 +38,7 @@ fn parse_fixture(hex: &str) -> bitcoin::Transaction {
 /// anvil-core replay-mark seam.
 fn marked_hex() -> String {
     let original = parse_fixture(COINBIN_MAINNET_UNSIGNED_HEX);
-    let marked = anvil_core::replay_mark(&original, &anvil_core::REPLAY_MARK_DEFAULT_PAYLOAD, &[])
+    let marked = anvil_core::replay_mark(&original, &anvil_core::REPLAY_MARK_DEFAULT_PAYLOAD)
         .expect("the mark appends one output")
         .transaction;
     bitcoin::consensus::serialize(&marked).as_hex().to_string()
@@ -105,7 +105,7 @@ fn recipe_round_trip_marked_candidate_against_original() {
 #[test]
 fn custom_payload_is_an_other_mark() {
     let original = parse_fixture(COINBIN_MAINNET_UNSIGNED_HEX);
-    let marked = anvil_core::replay_mark(&original, b"custom mark", &[])
+    let marked = anvil_core::replay_mark(&original, b"custom mark")
         .expect("the mark appends one output")
         .transaction;
     let marked_hex = bitcoin::consensus::serialize(&marked).as_hex().to_string();

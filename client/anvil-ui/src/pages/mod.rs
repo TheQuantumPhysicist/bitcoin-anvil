@@ -24,7 +24,9 @@ use anvil_wasm::error::WasmError;
 use anvil_wasm::key::WifRefusal;
 use anvil_wasm::report::InspectionReport;
 use wasm_bindgen::JsCast;
-use web_sys::{Document, HtmlInputElement, HtmlSelectElement, HtmlTextAreaElement};
+use web_sys::{
+    Document, HtmlButtonElement, HtmlInputElement, HtmlSelectElement, HtmlTextAreaElement,
+};
 // The row groups' specs, shared with the persistence table (the same
 // const wires the group and names its storage surface, D-2-9).
 pub use create_tx::reset_rate_selection as rewind_rate_draft_pref;
@@ -44,6 +46,7 @@ pub use trace::STACK_GROUP;
 /// stale results: the sync re-derives the stage visibilities and the
 /// primary button from the DOM facts the edit left behind.
 pub fn wire_all(doc: &Document) {
+    wire_secret_reveals(doc);
     open_wallet::wire(doc);
     seed_gen::wire(doc);
     new_address::wire(doc);
@@ -106,6 +109,9 @@ pub fn on_page_shown(doc: &Document, page: &str) {
     if page != "new-address" {
         new_address::re_mask_secrets(doc);
     }
+    // The global sweep: every data-reveal-for field re-masks on any
+    // navigation (the entry fields' reveals are not session state).
+    re_mask_all_reveals(doc);
     if page == "create-tx" {
         // The boot-time restore lays the rows down while the page is
         // hidden and the shared invalidation is held off, so the
@@ -221,6 +227,69 @@ pub fn u64_of(
                 bounds.end()
             ))
         })
+}
+
+/// Every password field's reveal, ONE wiring: each
+/// `button[data-reveal-for]` toggles its field's mask and its own
+/// label (the button sits attached on the field's right, the
+/// field-with-button layout). The re-mask sweep below is the other
+/// half: a revealed secret never survives a navigation, a tab
+/// switch, or a visibility loss (the round-17/18 rule, extended
+/// app-wide; the seed and New Address pages' own labeled lists keep
+/// running beside it).
+pub fn wire_secret_reveals(doc: &Document) {
+    let buttons = doc
+        .query_selector_all("button[data-reveal-for]")
+        .expect("the reveal buttons query");
+    for node in crate::dom::nodes(&buttons) {
+        let Some(button) = node.dyn_ref::<HtmlButtonElement>() else {
+            continue;
+        };
+        let Some(field_id) = button.get_attribute("data-reveal-for") else {
+            continue;
+        };
+        let doc_handle = doc.clone();
+        crate::dom::listen(button, "click", move |_: web_sys::Event| {
+            toggle_secret_reveal(&doc_handle, &field_id);
+        });
+    }
+}
+
+/// One field's mask toggle: the type flips, the button's label
+/// follows, and the revealed state is marked for the re-mask sweep.
+fn toggle_secret_reveal(doc: &Document, field_id: &str) {
+    let field = element::<HtmlInputElement>(doc, field_id);
+    let reveal = field.type_() == "password";
+    field.set_type(if reveal { "text" } else { "password" });
+    if let Some(button) = doc
+        .query_selector(&format!("button[data-reveal-for=\"{field_id}\"]"))
+        .ok()
+        .flatten()
+        .and_then(|node| node.dyn_into::<HtmlButtonElement>().ok())
+    {
+        button.set_text_content(Some(if reveal { "Hide" } else { "Reveal" }));
+    }
+}
+
+/// The GLOBAL re-mask: every revealed secret behind a
+/// `data-reveal-for` button re-masks (the label back to Reveal). One
+/// sweep covers every page's fields; the seed and New Address
+/// pages' own lists keep running beside it (their labels differ).
+pub fn re_mask_all_reveals(doc: &Document) {
+    let buttons = doc
+        .query_selector_all("button[data-reveal-for]")
+        .expect("the reveal buttons query");
+    for node in crate::dom::nodes(&buttons) {
+        let Some(button) = node.dyn_ref::<HtmlButtonElement>() else {
+            continue;
+        };
+        let Some(field_id) = button.get_attribute("data-reveal-for") else {
+            continue;
+        };
+        let field = element::<HtmlInputElement>(doc, &field_id);
+        field.set_type("password");
+        button.set_text_content(Some("Reveal"));
+    }
 }
 
 /// Parses a `TXID:VOUT:SATS` spec line for the analysis page.
@@ -464,8 +533,13 @@ pub fn reset_page(doc: &Document, page: &str) {
         .set_hidden(true);
     next_state(doc, page, "empty", &initial_action(doc, page));
     if let Some(form) = doc.get_element_by_id(&format!("{page}-form")) {
+        // The load-state inputs are NOT carry fields: the evidence
+        // (the loaded transaction's own hex) and the export's PSBT
+        // source must survive the ordinary-edit resets -- only a form
+        // reset (a profile change, which owns the invalidation)
+        // clears them.
         let list = form
-            .query_selector_all("input[type=hidden]")
+            .query_selector_all("input[type=hidden]:not([data-load-evidence])")
             .expect("the carry-fields query");
         for node in crate::dom::nodes(&list) {
             if let Some(input) = node.dyn_ref::<HtmlInputElement>() {

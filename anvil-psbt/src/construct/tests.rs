@@ -1,7 +1,7 @@
 //! Construct-seam tests: BIP 174 creator semantics over the BIP 143
 //! fixture and randomized unsigned transactions.
 
-use super::from_unsigned_tx;
+use super::{carry_input_maps, from_unsigned_tx};
 use crate::construct::ConstructError;
 use crate::fixtures::{
     BIP174_INPUT1_SIGHASH_ALL_HEX, BIP174_INPUT1_UTXO_STAGE_BASE64, BIP174_INPUT2_KEYPATHS_HEX,
@@ -180,4 +180,97 @@ fn randomized_unsigned_shape_violations_are_refused(random_seed: u64) {
             }
         }
     }
+}
+
+/// The round-trip the workbench's PSBT export needs: an edit over a
+/// loaded PSBT exports as THE SAME PSBT edited -- the base's per-input
+/// maps (the witness script a signer's tool supplied) ride onto the
+/// rebuilt transaction, matched by previous outpoint.
+#[test]
+fn carried_input_maps_ride_witness_script_through_an_edit() {
+    let mut rng = rng_from(0xC0FFEE);
+    let tx = random_unsigned_tx(&mut rng);
+    let mut base = from_unsigned_tx(&tx).expect("the fixture builds");
+    let witness_script =
+        ScriptBuf::from_hex("2103c1af1e5ec2a1c46a2c7a3a00d05aab0501c40e9cdafcdaeaa27f5a8cebe4ac")
+            .expect("a push-only witness script");
+    base.inputs[0] = psbt::Input {
+        witness_utxo: base.unsigned_tx.output.first().cloned(),
+        witness_script: Some(witness_script.clone()),
+        ..base.inputs[0].clone()
+    };
+    // The edit: the same transaction with one OP_RETURN output added
+    // (the workbench's add-output edit over the loaded PSBT).
+    let mut edited = base.unsigned_tx.clone();
+    edited.output.push(bitcoin::TxOut {
+        value: bitcoin::Amount::from_sat(0),
+        script_pubkey: ScriptBuf::from_hex("6a05616e76696c").expect("the OP_RETURN script"),
+    });
+    // The built transaction's evidence may apply the final material
+    // (the load round trip's own normalization): the PSBT's unsigned
+    // form strips it back out and the map carries it.
+    edited.input[0].witness = Witness::from_slice(&[&[0u8; 71][..]]);
+    // The built transaction's evidence may apply material the maps
+    // do not hold (a page-edited stack): the carry counts that
+    // divergence -- the export re-derives from the maps, so its wire
+    // form differs from the built hex.
+    edited.input[0].witness = Witness::from_slice(&[&[0u8; 71][..]]);
+    let outcome = carry_input_maps(&base, &edited).expect("the round trip builds");
+    let round = outcome.psbt;
+    assert_eq!(
+        outcome.carried,
+        base.unsigned_tx.input.len(),
+        "every base input's map rides when every outpoint matches"
+    );
+    assert_eq!(
+        outcome.diverged, 1,
+        "a built witness the map's final fields lack is reported, never silent"
+    );
+    // The load round trip's own contract: when the map's final
+    // material IS the built serialization's material (the load
+    // applied it), no divergence is reported.
+    base.inputs[0].final_script_witness = Some(edited.input[0].witness.clone());
+    let aligned = carry_input_maps(&base, &edited).expect("the aligned builds");
+    assert_eq!(
+        aligned.diverged, 0,
+        "the map's final material matching the built hex reports none"
+    );
+    assert_eq!(round.unsigned_tx.output.len(), edited.output.len());
+    assert_eq!(
+        round.inputs[0].witness_script.as_ref(),
+        Some(&witness_script),
+        "the witness script must ride the export"
+    );
+    assert!(
+        round.inputs[0].witness_utxo.is_some(),
+        "the UTXO map must ride the export"
+    );
+    for (index, input) in round.inputs.iter().enumerate().skip(1) {
+        assert_eq!(
+            input.witness_script, None,
+            "input {index} matched no base input and invents nothing"
+        );
+    }
+    // A built input whose outpoint matches NO base input starts
+    // empty and the carried count stays at the matched truth.
+    let mut unmatched = edited.clone();
+    use bitcoin::hashes::Hash as _;
+    unmatched.input.push(bitcoin::TxIn {
+        previous_output: bitcoin::OutPoint::new(bitcoin::Txid::from_byte_array([7u8; 32]), 0),
+        ..edited.input[0].clone()
+    });
+    let extra = carry_input_maps(&base, &unmatched).expect("the extra input builds");
+    assert_eq!(
+        extra.carried, outcome.carried,
+        "the unmatched input invents no map and reports no carry"
+    );
+    assert_eq!(
+        extra
+            .psbt
+            .inputs
+            .last()
+            .expect("the extra input")
+            .witness_script,
+        None,
+    );
 }

@@ -24,6 +24,7 @@ network, no real servers):
 """
 
 import base64
+import contextlib
 import hashlib
 import http.server
 import json
@@ -78,6 +79,9 @@ class StaticHandler(http.server.SimpleHTTPRequestHandler):
 
     def do_GET(self):
         path = self.path.split("?", 1)[0]
+        if path == "/mock-mempool/api/blocks/tip/height":
+            self.send_text(200, "201")
+            return
         if path.startswith("/mock-esplora-redirect/tx/"):
             self.send_response(302)
             self.send_header("Location", path.replace("-redirect", "", 1))
@@ -113,6 +117,37 @@ class StaticHandler(http.server.SimpleHTTPRequestHandler):
 
     def do_POST(self):
         path = self.path.split("?", 1)[0]
+        if path == "/mock-mempool/api/tx":
+            if self.headers.get("Authorization") is not None:
+                # The client must never attach credentials to a
+                # mempool REST push (the instance takes none): a
+                # header arriving here is a leak.
+                self.send_text(400, "credentials sent")
+                return
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+                raw_hex = self.rfile.read(length).decode().strip()
+                txid = txid_of(raw_hex)
+            except (ValueError, UnicodeDecodeError):
+                self.send_text(400, "tx decode failed")
+                return
+            if txid == PARENT_TXID:
+                # The duplicate/reject leg: the same fixture the node
+                # mock names already-known for.
+                self.send_text(400, "sendrawtransaction RPC error: " + NODE_REJECT_MESSAGE)
+                return
+            self.send_text(200, txid)
+            return
+        if path == "/mock-mempool-liar/api/tx":
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+                self.rfile.read(length)
+            except ValueError:
+                pass
+            # A well-formed but WRONG txid: the client must not claim
+            # acceptance for a transaction the instance never named.
+            self.send_text(200, "0000000000000000000000000000000000000000000000000000000000000000")
+            return
         if path != "/mock-node":
             self.send_text(404, "no such mock")
             return
@@ -138,10 +173,8 @@ class StaticHandler(http.server.SimpleHTTPRequestHandler):
             # The client cannot know whether the node processed the
             # send -- the outcome-unknown state.
             self.close_connection = True
-            try:
+            with contextlib.suppress(OSError):
                 self.connection.close()
-            except OSError:
-                pass
             return
         if method == "getblockchaininfo":
             self.send_json(

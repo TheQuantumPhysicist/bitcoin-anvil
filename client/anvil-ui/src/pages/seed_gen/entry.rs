@@ -1,18 +1,17 @@
 //! The Seed tab: the progressive workbench's entry stages. Entropy
 //! (the OS draw, the recorded observations, the hex paste), the
-//! mnemonic words' grid or the import field, and the passphrase pair.
+//! one words field (the generate fills it, the import types into
+//! it), and the passphrase pair.
 //! The mixed entropy behind the generated mnemonic renders masked
 //! beside it, with the standard reveal control: it is as secret as
 //! the mnemonic (D-1-6) and absent from the persistence table.
 
 use super::{dispatch, reset_downstream};
-use crate::dom::{el, el_text, element, listen, result_panel};
+use crate::dom::{element, listen, result_panel};
 use crate::pages::text_of;
 use crate::report_view::{render, render_error};
 use anvil_wasm::error::WasmError;
-use anvil_wasm::report::{Badge, BadgeKind, InspectionReport, Row, Verdict};
 use anvil_wasm::seed::{CoinOutcome, ObservationEntry};
-use wasm_bindgen::JsCast;
 use web_sys::{Document, HtmlButtonElement, HtmlElement, HtmlInputElement, HtmlSelectElement};
 
 /// The observation controls: each click appends one token to the
@@ -29,41 +28,26 @@ const OBSERVATION_BUTTONS: [(&str, &str); 8] = [
 ];
 
 pub fn wire(doc: &Document) {
-    // Entry mode: a switch resets everything downstream of the words.
-    for id in ["seed-mode-generate", "seed-mode-import"] {
+    // The entropy sources (the transcript, the hex paste, the
+    // strength) feed only the NEXT Generate draw: they are inputs to
+    // the fill action, not facts of the words already in the field
+    // (the user's two-step flow -- the field's words stand until the
+    // user replaces or regenerates them). They still disarm the
+    // armed clear (any seed edit does; the safe default), and the
+    // persistence write and the counts' re-render ride sync.
+    for id in ["seed-transcript", "seed-hex-paste"] {
         let doc_handle = doc.clone();
         listen(
             &element::<HtmlInputElement>(doc, id),
-            "change",
-            move |_: web_sys::Event| {
-                reset_downstream(&doc_handle);
-                if id == "seed-mode-import" {
-                    render_import_verdict(&doc_handle);
-                }
-            },
+            "input",
+            move |_: web_sys::Event| super::disarm_clear(&doc_handle),
         );
     }
-    // Entropy edits reset the stages below them: any transcript,
-    // paste, or strength change kills the words and everything
-    // derived from them. (The counts and the progress line re-render
-    // in sync.)
-    let doc_handle = doc.clone();
-    listen(
-        &element::<HtmlInputElement>(doc, "seed-transcript"),
-        "input",
-        move |_: web_sys::Event| reset_downstream(&doc_handle),
-    );
-    let doc_handle = doc.clone();
-    listen(
-        &element::<HtmlInputElement>(doc, "seed-hex-paste"),
-        "input",
-        move |_: web_sys::Event| reset_downstream(&doc_handle),
-    );
     let doc_handle = doc.clone();
     listen(
         &element::<HtmlSelectElement>(doc, "seed-strength"),
         "change",
-        move |_: web_sys::Event| reset_downstream(&doc_handle),
+        move |_: web_sys::Event| super::disarm_clear(&doc_handle),
     );
     // The observation buttons append one token each and fire the
     // transcript's own input event, so the persistence write, the
@@ -90,23 +74,9 @@ pub fn wire(doc: &Document) {
         },
     );
     wire_entropy_reveal(doc);
+    wire_words_copy(doc);
     wire_reveal_grid(doc);
-    // The passphrase pair's edits are DRAFT edits: nothing re-derives
-    // per keystroke. The Apply commit (the primary, mod.rs) is the
-    // one point where a passphrase change reaches the session.
-    // The import review's toggle (the failed check's corrective, D-2-6):
-    // the phrase expands into a numbered list of editable single-word
-    // fields, each masked with its own reveal.
-    let doc_handle = doc.clone();
-    listen(
-        &element::<HtmlButtonElement>(doc, "seed-review-words"),
-        "click",
-        move |_: web_sys::Event| {
-            let doc = doc_handle.clone();
-            toggle_word_review(&doc);
-        },
-    );
-    // Import: the words' check runs as they are typed. The verdict
+    // The words' check runs as they are typed. The verdict
     // lives in the stage's own slot -- the shared invalidation hides
     // the page's result panel on every edit, and it must not eat a
     // live check (the fill panel's slot pattern).
@@ -116,56 +86,30 @@ pub fn wire(doc: &Document) {
         "input",
         move |_: web_sys::Event| {
             let doc = doc_handle.clone();
-            // The review, when open, re-reads the phrase the main
-            // field now holds; the caret is in the main field, so
-            // rebuilding the rows cannot interrupt row typing.
-            let review_open = !element::<HtmlElement>(&doc, "seed-word-review").hidden();
             reset_downstream(&doc);
             render_import_verdict(&doc);
-            if review_open && !super::import_words(&doc).is_empty() {
-                build_word_review(&doc);
-                update_word_review_states(&doc);
-                element::<HtmlElement>(&doc, "seed-word-review").set_hidden(false);
-                let toggle = element::<HtmlButtonElement>(&doc, "seed-review-words");
-                toggle.set_hidden(false);
-                toggle.set_text_content(Some("Hide word review"));
-            }
         },
     );
 }
 
 /// The Seed tab's sync pass: the observation counts and progress
-/// line, the mode's stage swap, the stages behind their gates, and
-/// the primary button's state, label, and gate. The passphrase editor
-/// shows the moment the words are a VALID mnemonic (generated words
-/// are valid by construction; import checks live) -- the other tabs
-/// derive from the same words with no further gate.
+/// stages behind their gates. The words' display and the passphrase
+/// editor show the moment the field holds a VALID mnemonic (the
+/// generate's draw is valid by construction; the typed phrase checks
+/// live) -- the other tabs derive from the same words with no
+/// further gate.
 pub fn sync_entry(doc: &Document) {
     render_observations(doc);
-    let import_mode = element::<HtmlInputElement>(doc, "seed-mode-import").checked();
-    element::<HtmlElement>(doc, "seed-entropy-stage").set_hidden(import_mode);
-    element::<HtmlElement>(doc, "seed-import-stage").set_hidden(!import_mode);
-    let words_present = if import_mode {
-        !super::import_words(doc).is_empty()
-    } else {
-        !super::grid_words(doc).is_empty()
-    };
-    let valid = words_present
-        && super::current_words(doc)
-            .is_some_and(|words| anvil_wasm::seed::mnemonic_check_typed(words).valid);
-    element::<HtmlElement>(doc, "seed-words-stage").set_hidden(import_mode || !words_present);
+    // The TWO-STEP flow (the user's order): STEP 1 = the fill, in any
+    // way (type, paste, entropy, QR, or the Generate draw) -- the one
+    // words field + the generate source, always visible. STEP 2 =
+    // the view: once the field holds a VALID mnemonic, the words'
+    // display (the copy, the reveal, the draw's entropy) and the
+    // passphrase stage show.
+    let valid = super::current_words(doc)
+        .is_some_and(|words| anvil_wasm::seed::mnemonic_check_typed(words).valid);
+    element::<HtmlElement>(doc, "seed-words-stage").set_hidden(!valid);
     element::<HtmlElement>(doc, "seed-passphrase-stage").set_hidden(!valid);
-    let (state, label, disabled) = if !import_mode && !words_present {
-        ("empty", "Generate mnemonic", false)
-    } else if !valid {
-        ("blocked", "Apply passphrase", true)
-    } else {
-        ("apply", "Apply passphrase", false)
-    };
-    let button = element::<HtmlButtonElement>(doc, "seed-gen-action");
-    button.set_disabled(disabled);
-    button.set_text_content(Some(label));
-    button.set_attribute("data-state", state).ok();
 }
 
 // --- stage A: entropy -------------------------------------------------------
@@ -312,7 +256,7 @@ fn render_observations(doc: &Document) {
 // --- stage B: the mnemonic words --------------------------------------------
 
 /// The primary action's entropy state: generate the mnemonic through
-/// the engine door, render the masked grid, and report the outcome.
+/// the engine door, fill the words field, and report the outcome.
 pub fn generate(doc: &Document) {
     let panel = result_panel(doc, "seed-gen");
     let strength: u32 = text_of(doc, "seed-strength").parse().unwrap_or(128);
@@ -330,16 +274,18 @@ pub fn generate(doc: &Document) {
     };
     match anvil_wasm::seed::generate_mnemonic_from_entries(strength, &entries) {
         Ok(seed) => {
-            // The fresh draw invalidates everything downstream of it;
-            // the new grid renders after the reset.
-            reset_downstream(doc);
-            render_word_grid(doc, &seed.mnemonic_words);
+            // The fresh draw FILLS THE FIELD (the one words input,
+            // the user's order: the generate and the import = the
+            // same shape), then rides the field's own input path:
+            // the checksum verdict, the passphrase stage, and every
+            // view follow like a typed phrase would.
+            element::<HtmlInputElement>(doc, "seed-import-words")
+                .set_value(&seed.mnemonic_words.join(" "));
+            super::dispatch(doc, "seed-import-words", "input");
+            // The draw's own entropy renders after the dispatch: the
+            // input's reset_downstream clears the block it belongs to.
             render_entropy_reveal(doc, &seed);
-            let check = anvil_wasm::seed::mnemonic_check_typed(seed.mnemonic_words.clone());
-            panel.set_class_name("result");
-            render(&panel, &generated_report(&seed, &check));
             crate::nav::dismiss_profile_notice(doc);
-            super::sync(doc);
         }
         Err(error) => render_error(
             &panel,
@@ -382,6 +328,17 @@ pub fn clear_entropy_reveal(doc: &Document) {
         .set_text_content(Some("Reveal entropy"));
 }
 
+/// The one-click words copy: the click reads the page's CURRENT
+/// words field and writes them through the shared clipboard helper. No
+/// words yet reads the honest "Could not copy" flip.
+fn wire_words_copy(doc: &Document) {
+    let button = element::<web_sys::HtmlButtonElement>(doc, "seed-words-copy");
+    let doc = doc.clone();
+    crate::dom::wire_clipboard_copy(&button, move || {
+        super::current_words(&doc).map(|words| words.join(" "))
+    });
+}
+
 fn wire_entropy_reveal(doc: &Document) {
     let doc_handle = doc.clone();
     listen(
@@ -409,73 +366,6 @@ fn wire_entropy_reveal(doc: &Document) {
     );
 }
 
-fn generated_report(
-    seed: &anvil_wasm::seed::GeneratedSeed,
-    check: &anvil_wasm::seed::MnemonicCheck,
-) -> InspectionReport {
-    let count = seed.mnemonic_words.len();
-    InspectionReport {
-        heading: "Mnemonic generated".into(),
-        badge: Badge::new(
-            BadgeKind::Verified,
-            if check.valid {
-                "Checksum valid"
-            } else {
-                "Checksum NOT valid"
-            },
-        ),
-        rows: vec![
-            Row::text("Word count", count.to_string()),
-            Row::text("Entropy strength", format!("{} bits", seed.entropy_bits)),
-            Row::text("Supplemental entropy", seed.supplemental_note.clone()),
-        ],
-        evidence: vec![],
-        verdict: Verdict {
-            conclusion: format!(
-                "A {count}-word mnemonic was generated locally; its BIP 39 checksum is valid."
-            ),
-            reason: "The entropy is the operating system's CSPRNG draw, mixed with any recorded observations; the words exist only on this page."
-                .into(),
-            evidence: vec![seed.supplemental_note.clone()],
-            next_action: "Write the words on paper and tick the confirmation under the grid."
-                .into(),
-        },
-    }
-}
-
-/// Renders the numbered word grid, masked (D-1-6): one password-style
-/// readonly input per word, re-masked on every fresh draw.
-fn render_word_grid(doc: &Document, words: &[String]) {
-    let grid = element::<HtmlElement>(doc, "seed-words-grid");
-    super::clear_secret_rows(&grid);
-    for (position, word) in words.iter().enumerate() {
-        let cell = el(doc, "label", "seed-word-cell");
-        cell.append_child(&el_text(
-            doc,
-            "span",
-            "seed-word-num",
-            &position.to_string(),
-        ))
-        .ok();
-        let input = doc
-            .create_element("input")
-            .expect("an input creates")
-            .dyn_into::<HtmlInputElement>()
-            .expect("an input is an input");
-        input.set_type("password");
-        input.set_class_name("seed-word");
-        input.set_id(&format!("seed-word-{position}"));
-        input.set_read_only(true);
-        input.set_autocomplete("off");
-        input.set_attribute("spellcheck", "false").ok();
-        input.set_value(word);
-        cell.append_child(&input).ok();
-        grid.append_child(&cell).ok();
-    }
-    element::<HtmlElement>(doc, "seed-words-stage").set_hidden(false);
-    element::<HtmlButtonElement>(doc, "seed-reveal").set_text_content(Some("Reveal mnemonic"));
-}
-
 fn wire_reveal_grid(doc: &Document) {
     let doc_handle = doc.clone();
     listen(
@@ -483,20 +373,9 @@ fn wire_reveal_grid(doc: &Document) {
         "click",
         move |_: web_sys::Event| {
             let doc = doc_handle.clone();
-            let list = element::<HtmlElement>(&doc, "seed-words-grid")
-                .query_selector_all("input.seed-word")
-                .expect("the word inputs query");
-            let inputs = crate::dom::nodes(&list);
-            let reveal = inputs.first().is_some_and(|input| {
-                input
-                    .dyn_ref::<HtmlInputElement>()
-                    .is_some_and(|field| field.type_() == "password")
-            });
-            for node in &inputs {
-                if let Some(field) = node.dyn_ref::<HtmlInputElement>() {
-                    field.set_type(if reveal { "text" } else { "password" });
-                }
-            }
+            let field = element::<HtmlInputElement>(&doc, "seed-import-words");
+            let reveal = field.type_() == "password";
+            field.set_type(if reveal { "text" } else { "password" });
             element::<HtmlButtonElement>(&doc, "seed-reveal").set_text_content(Some(if reveal {
                 "Hide mnemonic"
             } else {
@@ -506,7 +385,7 @@ fn wire_reveal_grid(doc: &Document) {
     );
 }
 
-/// The import entry mode's live checksum verdict (D-2-5): valid,
+/// The words field's live checksum verdict (D-2-5): valid,
 /// wrong word count, or failed checksum each name their fix. The
 /// verdict never echoes the words.
 /// The import field's tokens, entropy-mapped: a single hex token of a
@@ -538,155 +417,4 @@ fn render_import_verdict(doc: &Document) {
     let report = anvil_wasm::seed::mnemonic_inspection_typed(words);
     slot.set_class_name("fill-report");
     render(&slot, &report);
-    let closed = element::<HtmlElement>(doc, "seed-word-review").hidden();
-    element::<HtmlButtonElement>(doc, "seed-review-words")
-        .set_hidden(closed && report.badge.kind == BadgeKind::Verified);
 }
-
-// --- the import review (the failed check's corrective) -----------------------
-
-/// The review's toggle: the phrase expands into a numbered list of
-/// editable single-word fields (each masked, each with its own
-/// reveal), built from the masked main field's words.
-fn toggle_word_review(doc: &Document) {
-    let review = element::<HtmlElement>(doc, "seed-word-review");
-    if review.hidden() {
-        build_word_review(doc);
-        update_word_review_states(doc);
-        review.set_hidden(false);
-        element::<HtmlButtonElement>(doc, "seed-review-words")
-            .set_text_content(Some("Hide word review"));
-    } else {
-        super::clear_secret_rows(&review);
-        review.set_hidden(true);
-        render_import_verdict(doc);
-        element::<HtmlButtonElement>(doc, "seed-review-words")
-            .set_text_content(Some("Review words"));
-    }
-}
-
-/// Rebuilds the review's rows from the main field's current words.
-fn build_word_review(doc: &Document) {
-    let review = element::<HtmlElement>(doc, "seed-word-review");
-    super::clear_secret_rows(&review);
-    for (position, word) in super::import_words(doc).into_iter().enumerate() {
-        let row = el(doc, "div", "seed-review-row");
-        row.set_attribute("data-word-position", &position.to_string())
-            .ok();
-        row.append_child(&el_text(
-            doc,
-            "span",
-            "seed-word-num",
-            &position.to_string(),
-        ))
-        .ok();
-        let input = doc
-            .create_element("input")
-            .expect("an input creates")
-            .dyn_into::<HtmlInputElement>()
-            .expect("an input is an input");
-        input.set_type("password");
-        input.set_class_name("seed-review-word");
-        input.set_autocomplete("off");
-        input.set_attribute("spellcheck", "false").ok();
-        input.set_value(&word);
-        let doc_handle = doc.clone();
-        listen(&input.clone(), "input", move |_: web_sys::Event| {
-            let doc = doc_handle.clone();
-            review_row_edited(&doc);
-        });
-        row.append_child(&input).ok();
-        let reveal = doc
-            .create_element("button")
-            .expect("a button creates")
-            .dyn_into::<HtmlButtonElement>()
-            .expect("a button is a button");
-        reveal.set_type("button");
-        reveal.set_class_name("secondary seed-review-reveal");
-        reveal.set_text_content(Some("Reveal"));
-        let input_handle = input.clone();
-        let button_handle = reveal.clone();
-        listen(&reveal, "click", move |_: web_sys::Event| {
-            let reveal_now = input_handle.type_() == "password";
-            input_handle.set_type(if reveal_now { "text" } else { "password" });
-            button_handle.set_text_content(Some(if reveal_now { "Hide" } else { "Reveal" }));
-        });
-        row.append_child(&reveal).ok();
-        row.append_child(&el(doc, "span", "seed-review-state")).ok();
-        review.append_child(&row).ok();
-    }
-}
-
-/// The review's rows' words, in order.
-fn review_words(doc: &Document) -> Vec<String> {
-    let list = element::<HtmlElement>(doc, "seed-word-review")
-        .query_selector_all("input.seed-review-word")
-        .expect("the review word inputs query");
-    crate::dom::nodes(&list)
-        .iter()
-        .filter_map(|node| node.dyn_ref::<HtmlInputElement>())
-        .map(|input| input.value())
-        .collect()
-}
-
-/// One review row's edit: the rows are the phrase's source while the
-/// review is open. The main masked field re-joins them, the verdict
-/// re-renders, every row's word-list state re-checks, and the
-/// workbench re-syncs. The main field's own listener does NOT fire
-/// (its edit path rebuilds the rows, which would pull the row out
-/// from under the typing caret).
-fn review_row_edited(doc: &Document) {
-    let rows = review_words(doc);
-    element::<HtmlInputElement>(doc, "seed-import-words").set_value(&rows.join(" "));
-    // Keep the typing caret only while every row still matches its token.
-    if rows != super::import_words(doc) {
-        build_word_review(doc);
-    }
-    super::invalidate_word_outputs(doc);
-    render_import_verdict(doc);
-    update_word_review_states(doc);
-    super::sync(doc);
-}
-
-/// Re-checks every row's word against the BIP 39 English word list:
-/// an unknown word is named on its own row, immediately. The checksum
-/// is never a per-row fact (it is computed over the whole phrase, so
-/// no row can carry it).
-fn update_word_review_states(doc: &Document) {
-    let list = element::<HtmlElement>(doc, "seed-word-review")
-        .query_selector_all(".seed-review-row")
-        .expect("the review rows query");
-    for node in crate::dom::nodes(&list) {
-        let Some(row) = node.dyn_ref::<HtmlElement>() else {
-            continue;
-        };
-        let word = row
-            .query_selector("input.seed-review-word")
-            .ok()
-            .flatten()
-            .and_then(|input| input.dyn_into::<HtmlInputElement>().ok())
-            .map(|input| input.value())
-            .unwrap_or_default();
-        let verdict = if word.is_empty() {
-            "the word is missing"
-        } else if anvil_wasm::seed::word_known_typed(&word) {
-            ""
-        } else {
-            "not in the BIP 39 word list"
-        };
-        if let Some(state) = row
-            .query_selector(".seed-review-state")
-            .ok()
-            .flatten()
-            .and_then(|state| state.dyn_into::<HtmlElement>().ok())
-        {
-            state.set_text_content(Some(verdict));
-        }
-    }
-}
-
-// --- stage C: the passphrase editor -------------------------------------------
-//
-// The editor's fields are a DRAFT pair; the Apply commit lives in
-// mod.rs (apply_passphrase) -- it is the session-level operation, not
-// the Seed tab's own step.

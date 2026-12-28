@@ -78,6 +78,12 @@ pub struct InputRow {
     pub value_sats: u64,
     /// The spent output's scriptPubKey, hex (sighash/verification needs it).
     pub script_pubkey_hex: String,
+    /// The input's scriptSig, hex: empty for an unsigned build, the
+    /// loaded transaction's material when the load carried it.
+    pub script_sig_hex: String,
+    /// The input's witness stack, one hex string per item: empty for
+    /// an unsigned build, the loaded stack when the load carried it.
+    pub witness_items: Vec<String>,
     pub sequence: u32,
 }
 
@@ -110,6 +116,32 @@ pub struct BuildView {
     /// lock-time warning).
     pub version: i32,
     pub locktime: u32,
+    /// What the built transaction's inputs carry: the report's
+    /// material sentence and its size labels branch on this (a
+    /// rebuild carrying loaded signature material is never
+    /// "unsigned", and its size is the transaction's own, not an
+    /// estimate).
+    pub material: BuiltMaterial,
+}
+
+/// The built transaction's signature-material state, read from the
+/// validity layer over the built bytes. Closed: a new state must
+/// decide the report's sentence and labels.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub enum BuiltMaterial {
+    /// No input carries signature material: signing grows the
+    /// transaction, so the size labels keep the estimate honesty.
+    Unsigned,
+    /// Every input carries signature material: the built bytes are
+    /// the transaction's own size, no growth coming.
+    Signed,
+    /// Some inputs signed, some not: the signed count names the
+    /// carried material; the unsigned inputs' signatures will grow
+    /// the size.
+    PartiallySigned { signed_inputs: u64 },
+    /// An input's material could not be read; the report makes no
+    /// claim about it (the Unknown honesty, I-7).
+    UnreadableMaterial { unreadable_inputs: u64 },
 }
 
 /// The over-spend verdict over the typed rows: the first output row
@@ -473,6 +505,47 @@ pub fn unsigned_tx_psbt_base64(tx_hex: &str) -> Result<String, WasmError> {
     Ok(anvil_psbt::to_base64(&psbt))
 }
 
+/// The PSBT export's round-trip view: the built transaction wrapped
+/// as a PSBT whose per-input maps came from the loaded source PSBT.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PsbtRoundtripView {
+    /// The built transaction's PSBT, base64.
+    pub psbt_base64: String,
+    /// How many of the built transaction's inputs carried a per-input
+    /// map from the source PSBT.
+    pub carried_inputs: u64,
+    /// The built transaction's input count.
+    pub input_count: u64,
+    /// Carried inputs whose page-applied material the PSBT's maps do
+    /// not hold: the export re-derives those inputs from the maps, so
+    /// the exported PSBT's wire form differs from the built hex.
+    pub diverged_inputs: u64,
+}
+
+/// Wraps the built transaction as a PSBT that carries the loaded
+/// source PSBT's per-input maps (matched by previous outpoint). This
+/// is the export a Sparrow-style round trip needs: the witness and
+/// redeem scripts, UTXO data, derivations, and signatures the
+/// signer's tool supplied must ride the edit, or the re-imported
+/// PSBT reports a missing WitnessScript and cannot sign.
+pub fn built_psbt_roundtrip_view(
+    source_psbt_base64: &str,
+    built_tx_hex: &str,
+) -> Result<PsbtRoundtripView, WasmError> {
+    let base = anvil_psbt::parse_base64(source_psbt_base64.trim()).map_err(WasmError::rejected)?;
+    let tx = crate::support::parse_tx_hex(built_tx_hex.trim())?;
+    // The count comes from the carry itself (consume-on-match), so a
+    // duplicated outpoint cannot over-report a map that rode once.
+    let outcome = anvil_psbt::carry_input_maps(&base, &tx)
+        .map_err(|error| WasmError::msg(format!("{error}")))?;
+    Ok(PsbtRoundtripView {
+        psbt_base64: anvil_psbt::to_base64(&outcome.psbt),
+        carried_inputs: widen(outcome.carried),
+        input_count: widen(tx.input.len()),
+        diverged_inputs: widen(outcome.diverged),
+    })
+}
+
 /// The typed door: build the transaction through the edit surface.
 pub fn build_tx_typed(args: &BuildArgs) -> Result<BuildView, WasmError> {
     let profile = crate::profile::parse_profile(&args.profile_id)?;
@@ -499,7 +572,45 @@ pub fn build_tx_typed(args: &BuildArgs) -> Result<BuildView, WasmError> {
         vsize: widen(decode.vsize),
         version: args.version,
         locktime: args.locktime,
+        material: built_material(&tx, widen(tx.input.len())),
     })
+}
+
+/// The built transaction's material state over the validity layer's
+/// per-input statuses. Any unreadable input dominates the sentence
+/// (no claim is made about it); a fully signed build is the
+/// transaction's own size; a partial one names what it carries.
+fn built_material(tx: &Transaction, total_inputs: u64) -> BuiltMaterial {
+    use anvil_core::{SignatureLayer, SignatureStatus as Status};
+    let report = anvil_core::validity(&bitcoin::consensus::serialize(tx));
+    let statuses = match &report.signatures {
+        SignatureLayer::PerInput(statuses) => statuses,
+        // The parse layer built this transaction; the signature
+        // layer's absence is itself unreadable material.
+        SignatureLayer::NotReached => {
+            return BuiltMaterial::UnreadableMaterial {
+                unreadable_inputs: total_inputs,
+            };
+        }
+    };
+    let mut signed_inputs = 0u64;
+    let mut unreadable_inputs = 0u64;
+    for status in statuses {
+        match status {
+            Status::Signed { evidence: _ } => signed_inputs += 1,
+            Status::Unsigned => {}
+            Status::Unknown { reason: _ } => unreadable_inputs += 1,
+        }
+    }
+    if unreadable_inputs > 0 {
+        BuiltMaterial::UnreadableMaterial { unreadable_inputs }
+    } else if signed_inputs == widen(statuses.len()) {
+        BuiltMaterial::Signed
+    } else if signed_inputs == 0 {
+        BuiltMaterial::Unsigned
+    } else {
+        BuiltMaterial::PartiallySigned { signed_inputs }
+    }
 }
 
 /// The outpoint and sequence one draft input contributes to the
@@ -509,6 +620,8 @@ struct DraftSpend {
     previous_txid: String,
     previous_vout: u32,
     sequence: u32,
+    script_sig_hex: String,
+    witness_items: Vec<String>,
 }
 
 /// Assembles the unsigned transaction the rows describe through the
@@ -523,6 +636,8 @@ fn assemble_rows_tx(args: &BuildArgs, profile: ChainProfile) -> Result<String, W
             previous_txid: row.previous_txid.clone(),
             previous_vout: row.previous_vout,
             sequence: row.sequence,
+            script_sig_hex: row.script_sig_hex.clone(),
+            witness_items: row.witness_items.clone(),
         })
         .collect();
     assemble_draft_tx(&spends, &args.outputs, args.version, args.locktime, profile)
@@ -575,12 +690,16 @@ pub fn section_vbytes(
     outputs: &[OutputRow],
     profile: ChainProfile,
 ) -> Result<(u64, u64), WasmError> {
+    // The skeleton, unsigned: the input side's signed weights ride the
+    // carried per-input figures, never this reassembly.
     let spends: Vec<DraftSpend> = inputs
         .iter()
         .map(|row| DraftSpend {
             previous_txid: row.previous_txid.clone(),
             previous_vout: row.previous_vout,
             sequence: row.sequence,
+            script_sig_hex: String::new(),
+            witness_items: Vec::new(),
         })
         .collect();
     let weight_of = |rows: &[OutputRow]| -> Result<u64, WasmError> {
@@ -633,12 +752,10 @@ fn assemble_draft_tx(
             &crate::tx::InputSpec {
                 previous_txid: row.previous_txid.clone(),
                 previous_vout: row.previous_vout,
-                // An unsigned transaction carries no scriptSig.
-                script_sig_hex: String::new(),
+                script_sig_hex: row.script_sig_hex.clone(),
                 sequence: row.sequence,
-                witness_items: Vec::new(),
+                witness_items: row.witness_items.clone(),
             },
-            &[],
         )?;
         tx_hex = outcome_report_hex(&outcome);
     }
@@ -648,16 +765,15 @@ fn assemble_draft_tx(
             &tx_hex,
             row.value_sats,
             &script_pubkey.as_bytes().as_hex().to_string(),
-            &[],
         )?;
         tx_hex = outcome_report_hex(&outcome);
     }
     // The requested version and locktime are set on the built tx: the
     // page's fields are facts about the transaction, never ignored
     // inputs (the base tx's defaults stand only when never asked).
-    let outcome = crate::tx::tx_edit_set_version_typed(&tx_hex, version, &[])?;
+    let outcome = crate::tx::tx_edit_set_version_typed(&tx_hex, version)?;
     let tx_hex = outcome_report_hex(&outcome);
-    let outcome = crate::tx::tx_edit_set_locktime_typed(&tx_hex, locktime, &[])?;
+    let outcome = crate::tx::tx_edit_set_locktime_typed(&tx_hex, locktime)?;
     Ok(outcome_report_hex(&outcome))
 }
 
@@ -834,6 +950,14 @@ pub struct BalanceView {
     /// a serialized transaction reads ITS rate here - never the
     /// selected editing rate beside it.
     pub effective_rate_milli: Option<u64>,
+    /// The actual fee over the ESTIMATED signed size (the class
+    /// canonicals' growth applied), on the same milli basis: present
+    /// at the estimate basis when the real fee is known. The rate box
+    /// adopts it on import -- an unsigned load's size is estimable
+    /// without signatures (the UTXO's script class names the
+    /// witness/scriptSig shape), and the estimate label on the strip
+    /// says so; this is never the "effective" truth figure.
+    pub estimated_effective_rate_milli: Option<u64>,
     /// The excessive-fee warning's sentence, present exactly when
     /// `checks.fee_not_excessive` is Failed (one computation, the
     /// engine's): the actual fee against the guardrail factor of the
@@ -894,6 +1018,8 @@ pub fn balance_view_typed(
             previous_txid: row.previous_txid.clone(),
             previous_vout: row.previous_vout,
             sequence: row.sequence,
+            script_sig_hex: String::new(),
+            witness_items: Vec::new(),
         })
         .collect();
     let not_known = || TransactionChecks {
@@ -920,6 +1046,7 @@ pub fn balance_view_typed(
             fee,
             vsize_unsigned,
             effective_rate_milli: None,
+            estimated_effective_rate_milli: None,
             excessive_fee_warning: None,
             checks,
             suggestion,
@@ -1078,6 +1205,15 @@ pub fn balance_view_typed(
             .filter(|_| vsize_unsigned > 0),
         FeeBasis::Estimated => None,
     };
+    // The estimate basis's own figure: the real fee over the grown
+    // estimate (never rendered as the "effective" truth; the box's
+    // adoption reads it on an unsigned load).
+    let estimated_effective_rate_milli = match basis {
+        FeeBasis::Exact { actual_vsize: _ } => None,
+        FeeBasis::Estimated => actual_fee
+            .map(|fee| fee * 1_000 / vsize_unsigned)
+            .filter(|_| vsize_unsigned > 0),
+    };
     let (fee, state, suggestion) = match actual_fee {
         None => {
             // The deficit: the outputs exceed the inputs outright, no
@@ -1188,11 +1324,11 @@ pub fn balance_view_typed(
             (fee, state, suggestion)
         }
     };
-    // The coverage row references the TARGET fee basis (the estimate
-    // at the selected rate), never the actual: the payments plus the
-    // fee at the chosen rate must fit the inputs. A draft balancing
-    // at a lower actual fee fails the row honestly; a draft over its
-    // own target fails it too.
+    // The coverage row references the fee the draft TARGETS: at the
+    // estimate basis that is the estimate at the selected rate; at
+    // the exact basis the draft's own actual fee is the target (the
+    // loaded truth). The payments plus that fee must fit the inputs;
+    // both sides of a disagreement fail the row honestly (D-2-11).
     let coverage = coverage_state(basis, actual_fee, total_in, total_out, estimated_fee);
     // The excessive-fee row: the actual fee against the guardrail
     // factor of the selected-rate estimate. The warning sentence is
@@ -1214,6 +1350,7 @@ pub fn balance_view_typed(
         fee,
         vsize_unsigned,
         effective_rate_milli,
+        estimated_effective_rate_milli,
         excessive_fee_warning: excessive_warning,
         checks: TransactionChecks {
             input_amounts_known: CheckState::Passed,
@@ -1299,7 +1436,6 @@ pub fn change_plan_typed(
         &base_hex,
         stand_in,
         &change_script.as_bytes().as_hex().to_string(),
-        &[],
     )?;
     let enlarged_hex = outcome_report_hex(&outcome);
     let enlarged = anvil_core::decode_hex(&enlarged_hex).map_err(WasmError::rejected)?;
@@ -1435,14 +1571,28 @@ fn outcome_report_hex(outcome: &anvil_core::EditOutcome) -> String {
     tx_to_hex(&outcome.transaction)
 }
 
-/// The builder's input rows from the page's field vectors: five
+/// The builder's input rows from the page's field vectors: seven
 /// cells per row (txid, output index, sats, scriptPubKey hex,
-/// sequence), trimmed; a short row or a non-number is a refusal
-/// naming the cell's mistake (D-2-6).
+/// scriptSig hex, witness items, sequence), trimmed; a short row or
+/// a non-number is a refusal naming the cell's mistake (D-2-6).
+/// The witness stack cell's items: hex items separated by commas.
+/// shortcut: the comma form cannot EXPRESS an empty item inside the
+/// stack (a real wallet's stack never carries one); an empty cell
+/// between commas arrives here and the assemble step refuses it with
+/// its position -- never a silent 0-byte element.
+fn witness_cell_items(cell: &str) -> Vec<String> {
+    if cell.trim().is_empty() {
+        return Vec::new();
+    }
+    cell.split(',')
+        .map(|item| item.trim().to_string())
+        .collect()
+}
+
 pub fn parse_input_rows(rows: &[Vec<String>]) -> Result<Vec<InputRow>, WasmError> {
     rows.iter()
         .map(|fields| match fields.as_slice() {
-            [txid, vout, sats, script, sequence] => {
+            [txid, vout, sats, script, script_sig, witness, sequence] => {
                 let vout = vout.trim().parse::<u32>().map_err(|_| {
                     WasmError::msg(format!(
                         "Output index must be a whole number, not {vout:?}."
@@ -1463,11 +1613,13 @@ pub fn parse_input_rows(rows: &[Vec<String>]) -> Result<Vec<InputRow>, WasmError
                     previous_vout: vout,
                     value_sats: sats,
                     script_pubkey_hex: script.trim().to_string(),
+                    script_sig_hex: script_sig.trim().to_string(),
+                    witness_items: witness_cell_items(witness),
                     sequence,
                 })
             }
             _ => Err(WasmError::msg(
-                "every input row needs all five fields filled in.",
+                "every input row needs all seven fields filled in.",
             )),
         })
         .collect()
@@ -1481,7 +1633,7 @@ pub fn parse_input_rows(rows: &[Vec<String>]) -> Result<Vec<InputRow>, WasmError
 pub fn parse_balance_inputs(rows: &[Vec<String>]) -> Result<Vec<BalanceInput>, WasmError> {
     rows.iter()
         .map(|fields| match fields.as_slice() {
-            [txid, vout, sats, script, sequence] => {
+            [txid, vout, sats, script, _script_sig, _witness, sequence] => {
                 let vout = vout.trim().parse::<u32>().map_err(|_| {
                     WasmError::msg(format!(
                         "Output index must be a whole number, not {vout:?}."
@@ -1513,7 +1665,7 @@ pub fn parse_balance_inputs(rows: &[Vec<String>]) -> Result<Vec<BalanceInput>, W
                 })
             }
             _ => Err(WasmError::msg(
-                "every input row needs all five fields filled in.",
+                "every input row needs all seven fields filled in.",
             )),
         })
         .collect()
@@ -1824,14 +1976,61 @@ fn reduction_row(
 }
 
 /// The build as an inspection report (Card 4's result panel). The fee
-/// figure carries both units; the rate is an estimate because the
-/// unsigned size grows once signatures land (D-2-5's honesty).
+/// figure carries both units; the size labels branch on the built
+/// transaction's material state -- an unsigned build's size still
+/// grows once signatures land, a material-carrying build's size is
+/// the transaction's own (D-2-5's honesty).
 pub fn build_report(view: &BuildView) -> InspectionReport {
     let rate_text = crate::support::fee_rate_hundredths_text(view.fee_sats, view.vsize)
         .unwrap_or_else(|| "unavailable".into());
+    // The material sentence and the size labels: an unsigned build
+    // keeps the estimate honesty (signing grows it); a build whose
+    // inputs carry signature material states it -- its size is the
+    // built bytes' own, and signatures riding a changed output set
+    // no longer commit (the signer re-checks).
+    let (material_sentence, size_label, rate_qualifier, size_evidence) = match &view.material {
+        BuiltMaterial::Unsigned => (
+            "The transaction is built and unsigned; the fee is exact because every input carried its value.".to_string(),
+            "Estimated size (vbytes)",
+            format!("{rate_text} sats/vByte, estimated size"),
+            crate::support::UNSIGNED_SIZE_ESTIMATE.to_string(),
+        ),
+        // The Fee row's qualifier rides each state's honesty; the
+        // unsigned form is pinned by the build e2e legs.
+        BuiltMaterial::Signed => (
+            "The transaction is built and every input carries signature material; if the outputs changed from what those signatures committed to, they no longer commit -- re-check in the signer before broadcasting.".to_string(),
+            "Size (vbytes)",
+            format!("{rate_text} sats/vByte"),
+            "the built transaction's own size, signature material included".to_string(),
+        ),
+        BuiltMaterial::PartiallySigned { signed_inputs } => (
+            format!(
+                "The transaction is built and {} of {} inputs carry signature material; the unsigned inputs' signatures will grow the size, and if the outputs changed from what the carried signatures committed to, they no longer commit -- re-check in the signer.",
+                crate::support::grouped(*signed_inputs),
+                crate::support::grouped(view.input_count)
+            ),
+            "Size (vbytes)",
+            format!("{rate_text} sats/vByte"),
+            format!(
+                "the built transaction's own size; {} of {} inputs carry signature material, and signing the rest grows it",
+                crate::support::grouped(*signed_inputs),
+                crate::support::grouped(view.input_count)
+            ),
+        ),
+        BuiltMaterial::UnreadableMaterial { unreadable_inputs } => (
+            format!(
+                "The transaction is built and {} of {} inputs carry material the validity layer cannot read; the report makes no claim about them (check in the signer).",
+                crate::support::grouped(*unreadable_inputs),
+                crate::support::grouped(view.input_count)
+            ),
+            "Size (vbytes)",
+            format!("{rate_text} sats/vByte"),
+            "the built transaction's own size; some material could not be read".to_string(),
+        ),
+    };
     // The version-1 lock-time warning rides the verdict's conclusion
     // (D-2-5: the honest verdict names the trap beside the facts).
-    let mut conclusion = "The transaction is built and unsigned; the fee is exact because every input carried its value.".to_string();
+    let mut conclusion = material_sentence;
     if let Some(warning) = lock_time_version_warning(view.version, view.locktime) {
         conclusion.push(' ');
         conclusion.push_str(&warning);
@@ -1849,36 +2048,34 @@ pub fn build_report(view: &BuildView) -> InspectionReport {
             Row::sats("Total output", view.total_out_sats),
             Row::text(
                 "Fee",
-                format!(
-                    "{} sats ({} sats/vByte, estimated size)",
-                    crate::support::grouped(view.fee_sats),
-                    rate_text
-                ),
+                format!("{} sats ({})", crate::support::grouped(view.fee_sats), rate_qualifier),
             ),
-            Row::number("Estimated size (vbytes)", view.vsize),
+            Row::number(size_label, view.vsize),
         ],
         evidence: vec![],
         verdict: Verdict {
             conclusion,
             reason: "The build applied pure edit operations to an empty base transaction, the same rules everywhere in Anvil.".into(),
             evidence: vec![format!(
-                "fee {} sats at {} sats/vByte ({})",
+                "fee {} sats at {} ({})",
                 crate::support::grouped(view.fee_sats),
-                rate_text,
-                crate::support::UNSIGNED_SIZE_ESTIMATE
+                rate_qualifier,
+                size_evidence
             )],
             next_action: "Verify the transaction, then sign every input before broadcasting.".into(),
         },
     }
 }
 
-/// One loaded input row: only the facts a serialized transaction
-/// carries. A serialized transaction contains neither the previous
-/// outputs' amounts nor their scriptPubKeys, so those two builder
-/// fields are absent here by construction -- the UI leaves them empty
-/// with their hints intact and the fee math names what is missing
-/// (D-2-5). Witness data and scriptSigs are not carried either: the
-/// builder assembles unsigned transactions.
+/// One loaded input row: the facts the load brings. A raw
+/// transaction's serialization carries neither the previous outputs'
+/// amounts nor their scriptPubKeys, so those two fields fill only
+/// when the import knows them (a PSBT's UTXO maps) -- the UI leaves
+/// them empty with their hints intact and the fee math names what is
+/// missing (D-2-5). The scriptSig and witness fields carry the
+/// loaded transaction's signature material (from the serialization,
+/// or a PSBT's finalized maps) and the rebuild reproduces it;
+/// empty cells build unsigned.
 ///
 /// The ordering is the loaded-match's multiset key order, not a
 /// semantic one: a row's content sorts so either side of the match
@@ -1888,6 +2085,17 @@ pub struct LoadInputRow {
     pub previous_txid: String,
     pub previous_vout: u32,
     pub sequence: u32,
+    /// The loaded input's scriptSig, hex (its signature push when the
+    /// transaction was signed through it).
+    pub script_sig_hex: String,
+    /// The loaded input's witness stack, one hex string per item.
+    pub witness_items: Vec<String>,
+    /// The spent output's exact value when the import knows it (a
+    /// PSBT's UTXO maps carry it; a raw transaction never does).
+    pub amount_sats: Option<u64>,
+    /// The spent output's scriptPubKey, hex, when the import knows
+    /// it (same boundary as the amount).
+    pub script_pubkey_hex: String,
 }
 
 /// One loaded output row, already in the builder row's own forms: the
@@ -1917,6 +2125,22 @@ pub struct TxLoadView {
     pub locktime: u32,
     pub inputs: Vec<LoadInputRow>,
     pub outputs: Vec<LoadOutputRow>,
+    /// The load evidence the page stores as its load state: the
+    /// transaction's own serialized hex. The PSBT import's shape
+    /// normalizes here -- every downstream fee-basis consumer (the
+    /// exact basis's decode, the loaded spend weights, the prevout
+    /// fill's pairing, persistence) decodes RAW transaction hex, so a
+    /// PSBT import must land as one, or the filled UTXO cells compute
+    /// an exact fee the basis refuses to claim.
+    pub unsigned_tx_hex: String,
+    /// The load's source PSBT, normalized to canonical base64 (empty
+    /// for a raw-transaction load). The built transaction's PSBT
+    /// export re-attaches this PSBT's per-input maps -- witness and
+    /// redeem scripts, UTXOs, derivations, signatures -- so a
+    /// Sparrow-style round trip returns THE PSBT edited, not a
+    /// creator-form skeleton that drops every script the signer's
+    /// tool supplied.
+    pub source_psbt_base64: String,
 }
 
 /// The typed door behind "Load from transaction": decode through the
@@ -1929,6 +2153,10 @@ pub fn tx_load_view_typed(tx_hex: &str, profile: ChainProfile) -> Result<TxLoadV
     let report = crate::tx::tx_decode_typed(tx_hex)?;
     Ok(TxLoadView {
         txid: report.txid.to_string(),
+        // The raw shape IS the load evidence the page stores.
+        unsigned_tx_hex: tx_hex.trim().to_string(),
+        // A raw load has no PSBT source for the export to carry.
+        source_psbt_base64: String::new(),
         version: report.version.0,
         locktime: report.locktime.to_consensus_u32(),
         inputs: report
@@ -1938,6 +2166,11 @@ pub fn tx_load_view_typed(tx_hex: &str, profile: ChainProfile) -> Result<TxLoadV
                 previous_txid: input.previous_txid.to_string(),
                 previous_vout: input.previous_vout,
                 sequence: input.sequence,
+                script_sig_hex: input.script_sig_hex.clone(),
+                witness_items: input.witness_items.clone(),
+                // A raw serialization carries neither UTXO fact.
+                amount_sats: None,
+                script_pubkey_hex: String::new(),
             })
             .collect(),
         outputs: report
@@ -1958,6 +2191,97 @@ pub fn tx_load_view_typed(tx_hex: &str, profile: ChainProfile) -> Result<TxLoadV
     })
 }
 
+/// The load import's PSBT shape: base64 (Sparrow's default copy) or
+/// wire hex. The PSBT's per-input maps supply what a serialization
+/// cannot: the FINALIZED signature material (final_script_sig /
+/// final_script_witness -- a signed export's signatures) applies to
+/// the transaction and the load evidence normalizes to that
+/// serialization, so the rows carry the material exactly as a
+/// signed raw-hex load brings it; the UTXO maps also fill each
+/// input's exact amount and prevout script, with the consistency
+/// refusal when a map describes a different outpoint. Partial
+/// material applies per input (the evidence is the transaction as
+/// it stands). The derivation maps and any partial (unfinalized)
+/// signatures stay in the PSBT; nothing signs here.
+pub fn tx_load_view_from_psbt_typed(
+    psbt_text: &str,
+    profile: ChainProfile,
+) -> Result<TxLoadView, WasmError> {
+    let text = psbt_text.trim();
+    let psbt = if text.starts_with("70736274ff") || text.starts_with("70736274FF") {
+        anvil_psbt::parse_hex(text)
+    } else {
+        anvil_psbt::parse_base64(text)
+    }
+    .map_err(WasmError::rejected)?;
+    // The signature material the PSBT FINALIZED into its per-input
+    // maps (Sparrow's signed export) rides the view the same way a
+    // signed raw-hex load brings it: the evidence normalizes to the
+    // transaction WITH that material applied, so the rows carry the
+    // witness stacks and the exact basis's decode, the spend
+    // weights, the pairing, and persistence all read the transaction
+    // as it stands, material included. Cropping the material here
+    // rebuilt the transaction with empty witnesses. Partial material
+    // applies per input: the evidence describes the transaction as
+    // it stands, the same semantics a raw half-signed load has.
+    let mut signed = psbt.unsigned_tx.clone();
+    for (txin, input) in signed.input.iter_mut().zip(&psbt.inputs) {
+        if let Some(script_sig) = &input.final_script_sig {
+            txin.script_sig = script_sig.clone();
+        }
+        if let Some(witness) = &input.final_script_witness {
+            txin.witness = witness.clone();
+        }
+    }
+    let evidence_hex = crate::support::tx_to_hex(&signed);
+    let mut view = tx_load_view_typed(&evidence_hex, profile)?;
+    view.unsigned_tx_hex = evidence_hex;
+    // The export's source: THIS parsed PSBT, canonicalized once here,
+    // so the built transaction's PSBT export carries the original's
+    // per-input maps instead of rebuilding a creator-form skeleton.
+    view.source_psbt_base64 = anvil_psbt::to_base64(&psbt);
+    for (index, input) in psbt.inputs.iter().enumerate() {
+        let Some(row) = view.inputs.get_mut(index) else {
+            break;
+        };
+        let mut utxo = input.witness_utxo.as_ref();
+        if let Some(spent) = &input.non_witness_utxo {
+            // The legacy map must describe THE outpoint the row
+            // spends (the workbench's own refusal, mirrored): a
+            // crafted or buggy PSBT must not fill the amount cells
+            // with data for a different transaction -- the strip
+            // would render that fee under the exact-truth "Fee:"
+            // label. When both maps ride one input they must agree.
+            let point = psbt
+                .unsigned_tx
+                .input
+                .get(index)
+                .map(|txin| txin.previous_output)
+                .ok_or_else(|| {
+                    WasmError::msg("The PSBT's input maps outrun its unsigned transaction.")
+                })?;
+            let spent_output = spent
+                .output
+                .get(
+                    usize::try_from(point.vout)
+                        .map_err(|_| WasmError::msg("the input's output index overflows"))?,
+                )
+                .ok_or_else(|| WasmError::msg("Previous output index out of range."))?;
+            if spent.compute_txid() != point.txid || utxo.is_some_and(|other| other != spent_output)
+            {
+                return Err(WasmError::msg(
+                    "Embedded previous outputs disagree with the transaction.",
+                ));
+            }
+            utxo = Some(spent_output);
+        }
+        let Some(utxo) = utxo else { continue };
+        row.amount_sats = Some(utxo.value.to_sat());
+        row.script_pubkey_hex = utxo.script_pubkey.as_bytes().as_hex().to_string();
+    }
+    Ok(view)
+}
+
 /// Whether the draft's rows still hold exactly the loaded
 /// transaction's content, POSITION-INSENSITIVE for the rows the
 /// reorder arrows move. The inputs pair by identity: every draft
@@ -1973,10 +2297,29 @@ pub fn draft_rows_match_loaded(
     draft_outputs: &[LoadOutputRow],
     loaded: &TxLoadView,
 ) -> bool {
+    let draft_keys: Vec<(&String, u32, u32, &String, &Vec<String>)> =
+        draft_inputs.iter().map(input_pairing_key).collect();
+    let loaded_keys: Vec<(&String, u32, u32, &String, &Vec<String>)> =
+        loaded.inputs.iter().map(input_pairing_key).collect();
     draft_inputs.len() == loaded.inputs.len()
         && draft_outputs.len() == loaded.outputs.len()
-        && multiset_equal(draft_inputs, &loaded.inputs)
+        && multiset_equal(&draft_keys, &loaded_keys)
         && multiset_equal(draft_outputs, &loaded.outputs)
+}
+
+/// The input pairing's key: the fields a load actually set and an
+/// edit can move. The UTXO columns (the amount, the prevout script)
+/// are OUT on purpose: a raw-transaction load leaves them empty for
+/// the user to fill, and a PSBT load's filled cells describe the
+/// same spend the empty cells do.
+fn input_pairing_key(row: &LoadInputRow) -> (&String, u32, u32, &String, &Vec<String>) {
+    (
+        &row.previous_txid,
+        row.previous_vout,
+        row.sequence,
+        &row.script_sig_hex,
+        &row.witness_items,
+    )
 }
 
 /// Multiset equality by sort: the same rows on both sides in any
@@ -2019,10 +2362,15 @@ pub fn draft_is_loaded_unedited(
     let draft_inputs: Option<Vec<LoadInputRow>> = input_rows
         .iter()
         .map(|fields| match fields.as_slice() {
-            [txid, vout, _sats, _script, sequence] => Some(LoadInputRow {
+            [txid, vout, _sats, _script, script_sig, witness, sequence] => Some(LoadInputRow {
                 previous_txid: txid.trim().to_string(),
                 previous_vout: vout.trim().parse().ok()?,
                 sequence: sequence.trim().parse().ok()?,
+                script_sig_hex: script_sig.trim().to_string(),
+                witness_items: witness_cell_items(witness),
+                // The pairing reads none of these.
+                amount_sats: None,
+                script_pubkey_hex: String::new(),
             }),
             _ => None,
         })
@@ -2047,12 +2395,12 @@ pub fn draft_is_loaded_unedited(
 /// Whether one input row still misses the prevout fill's targets:
 /// the amount or the script cell empty (the two columns a fill
 /// writes; the txid and vout are the outpoint the fill matches by).
-/// A row without the five builder cells has no target cells to miss
-/// and reads complete -- the shape verdict the render always gave a
-/// short row.
+/// A row without the seven builder cells has no target cells to
+/// miss and reads complete -- the shape verdict the render always
+/// gave a short row.
 pub fn row_misses_fill_details(fields: &[String]) -> bool {
     match fields {
-        [_txid, _vout, sats, script, _sequence] => {
+        [_txid, _vout, sats, script, _script_sig, _witness, _sequence] => {
             sats.trim().is_empty() || script.trim().is_empty()
         }
         _ => false,
@@ -2725,6 +3073,8 @@ mod tests {
             previous_vout: 0,
             value_sats: 90_000,
             script_pubkey_hex: "51".to_string(),
+            script_sig_hex: String::new(),
+            witness_items: Vec::new(),
             sequence: 0xFFFF_FFFF,
         }];
         let outputs = vec![OutputRow {
@@ -2932,6 +3282,8 @@ mod tests {
     fn loaded_two_output_view() -> TxLoadView {
         TxLoadView {
             txid: "3333333333333333333333333333333333333333333333333333333333333333".to_string(),
+            unsigned_tx_hex: String::new(),
+            source_psbt_base64: String::new(),
             version: 2,
             locktime: 0,
             inputs: vec![
@@ -2941,6 +3293,10 @@ mod tests {
                             .to_string(),
                     previous_vout: 0,
                     sequence: 0xff_ff_ff_fe,
+                    script_sig_hex: String::new(),
+                    witness_items: Vec::new(),
+                    amount_sats: None,
+                    script_pubkey_hex: String::new(),
                 },
                 LoadInputRow {
                     previous_txid:
@@ -2948,6 +3304,10 @@ mod tests {
                             .to_string(),
                     previous_vout: 1,
                     sequence: 0xff_ff_ff_fd,
+                    script_sig_hex: String::new(),
+                    witness_items: Vec::new(),
+                    amount_sats: None,
+                    script_pubkey_hex: String::new(),
                 },
             ],
             outputs: vec![
@@ -3799,6 +4159,8 @@ mod tests {
                 previous_vout: 0,
                 value_sats: in_sats,
                 script_pubkey_hex: "51".into(),
+                script_sig_hex: String::new(),
+                witness_items: Vec::new(),
                 sequence: 0xff_ff_ff_ff,
             }],
             vec![OutputRow {
@@ -3852,6 +4214,8 @@ mod tests {
                 previous_txid: row.previous_txid.clone(),
                 previous_vout: row.previous_vout,
                 sequence: row.sequence,
+                script_sig_hex: String::new(),
+                witness_items: Vec::new(),
             })
             .collect();
         let tx_hex = assemble_draft_tx(
@@ -5110,6 +5474,8 @@ mod tests {
             previous_vout: 0,
             value_sats: 90_000,
             script_pubkey_hex: "76a914751e76e8199196d454941c45d1b3a323f1433bd688ac".to_string(),
+            script_sig_hex: String::new(),
+            witness_items: Vec::new(),
             sequence: 4294967295,
         }];
         let view = build_tx_typed(&BuildArgs {
@@ -5496,6 +5862,8 @@ mod tests {
             vout.into(),
             sats.into(),
             script.into(),
+            String::new(),
+            String::new(),
             sequence.into(),
         ]
     }
@@ -5724,6 +6092,8 @@ mod tests {
                 previous_vout: 0,
                 value_sats: 90_000,
                 script_pubkey_hex: "51".to_string(),
+                script_sig_hex: String::new(),
+                witness_items: Vec::new(),
                 sequence: 0xFFFF_FFFF,
             }],
             outputs: vec![
@@ -5882,15 +6252,17 @@ mod tests {
         );
     }
 
-    /// The input rows' parse: the five cells trim into the typed row;
+    /// The input rows' parse: the seven cells trim into the typed row;
     /// a short row and a non-number refuse with the cell's mistake.
     #[test]
-    fn the_input_row_parser_trims_the_five_cells_and_refuses_the_rest() {
+    fn the_input_row_parser_trims_the_seven_cells_and_refuses_the_rest() {
         let rows = vec![vec![
             " 1111111111111111111111111111111111111111111111111111111111111111 ".into(),
             " 0 ".into(),
             " 90_000_no ".into(),
             " 51 ".into(),
+            String::new(),
+            String::new(),
             " 4294967295 ".into(),
         ]];
         let error = parse_input_rows(&rows).expect_err("a non-number amount refuses");
@@ -5903,20 +6275,318 @@ mod tests {
         let error = parse_input_rows(&rows).expect_err("a short row refuses");
         assert_eq!(
             error.detail,
-            "every input row needs all five fields filled in."
+            "every input row needs all seven fields filled in."
         );
         let parsed = parse_input_rows(&[vec![
             " 1111111111111111111111111111111111111111111111111111111111111111 ".into(),
             " 3 ".into(),
             " 90000 ".into(),
             " 51 ".into(),
+            " 47304402 ".into(),
+            " 02 , 03 ".into(),
             " 4294967295 ".into(),
         ]])
-        .expect("five trimmed cells parse");
+        .expect("seven trimmed cells parse");
         assert_eq!(parsed[0].previous_vout, 3);
         assert_eq!(parsed[0].value_sats, 90_000);
         assert_eq!(parsed[0].script_pubkey_hex, "51");
+        assert_eq!(parsed[0].script_sig_hex, "47304402");
+        assert_eq!(parsed[0].witness_items, vec!["02", "03"]);
         assert_eq!(parsed[0].sequence, 0xff_ff_ff_ff);
+        // An empty witness cell is the unsigned stack, not one empty item.
+        let unsigned = parse_input_rows(&[vec![
+            "1111".into(),
+            "0".into(),
+            "90000".into(),
+            "51".into(),
+            String::new(),
+            String::new(),
+            "4294967295".into(),
+        ]])
+        .expect("the unsigned row parses");
+        assert!(unsigned[0].witness_items.is_empty());
+        assert!(unsigned[0].script_sig_hex.is_empty());
+    }
+
+    /// The user's Sparrow flow, PSBT shape: the load field accepts the
+    /// PSBT (base64) alongside the raw hex, the rows fill their amount
+    /// and prevout-script cells from the PSBT's UTXO maps, and the
+    /// loaded-unedited pairing ignores those two cells (the user's
+    /// fill of a raw-loaded row describes the same spend).
+    #[test]
+    fn the_psbt_load_fills_the_utxo_columns_the_raw_hex_cannot() {
+        // BIP 174's creator test vector: input 0 carries a
+        // non-witness UTXO (a legacy spend), input 1 a witness UTXO.
+        const BIP174_PSBT: &str = "cHNidP8BAHUCAAAAASaBcTce3/KF6Tet7qSze3gADAVmy7OtZGQXE8pCFxv2AAAAAAD+////AtPf9QUAAAAAGXapFNDFmQPFusKGh2DpD9UhpGZap2UgiKwA4fUFAAAAABepFDVF5uM7gyxHBQ8k0+65PJwDlIvHh7MuEwAAAQD9pQEBAAAAAAECiaPHHqtNIOA3G7ukzGmPopXJRjr6Ljl/hTPMti+VZ+UBAAAAFxYAFL4Y0VKpsBIDna89p95PUzSe7LmF/////4b4qkOnHf8USIk6UwpyN+9rRgi7st0tAXHmOuxqSJC0AQAAABcWABT+Pp7xp0XpdNkCxDVZQ6vLNL1TU/////8CAMLrCwAAAAAZdqkUhc/xCX/Z4Ai7NK9wnGIZeziXikiIrHL++E4sAAAAF6kUM5cluiHv1irHU6m80GfWx6ajnQWHAkcwRAIgJxK+IuAnDzlPVoMR3HyppolwuAJf3TskAinwf4pfOiQCIAGLONfc0xTnNMkna9b7QPZzMlvEuqFEyADS8vAtsnZcASED0uFWdJQbrUqZY3LLh+GFbTZSYG2YVi/jnF6efkE/IQUCSDBFAiEA0SuFLYXc2WHS9fSrZgZU327tzHlMDDPOXMMJ/7X85Y0CIGczio4OFyXBl/saiK9Z9R5E5CVbIBZ8hoQDHAXR8lkqASECI7cr7vCWXRC+B3jv7NYfysb3mk6haTkzgHNEZPhPKrMAAAAAAAAA";
+        let view = tx_load_view_from_psbt_typed(
+            BIP174_PSBT,
+            crate::profile::parse_profile("Mainnet").expect("the mainnet profile parses"),
+        )
+        .expect("the PSBT loads");
+        assert_eq!(view.inputs.len(), 1, "the vector's single input loads");
+        for (index, row) in view.inputs.iter().enumerate() {
+            assert!(
+                row.amount_sats.is_some(),
+                "input {index}: the PSBT's UTXO map supplies the amount"
+            );
+            assert!(
+                !row.script_pubkey_hex.is_empty(),
+                "input {index}: the PSBT's UTXO map supplies the prevout script"
+            );
+        }
+        // The wire-hex shape loads the same view.
+        let wire_hex =
+            anvil_psbt::to_hex(&anvil_psbt::parse_base64(BIP174_PSBT).expect("the vector parses"));
+        let from_hex = tx_load_view_from_psbt_typed(
+            &wire_hex,
+            crate::profile::parse_profile("Mainnet").expect("the mainnet profile parses"),
+        )
+        .expect("the wire-hex PSBT loads");
+        assert_eq!(view, from_hex, "both PSBT encodings load identically");
+        // The load evidence the page stores normalizes to the unsigned
+        // transaction's own hex: every fee-basis consumer reads the
+        // load box as raw transaction hex, so the stored value must be
+        // decodable by the SAME door the raw shape uses -- and the
+        // normalized view must pair with the PSBT-loaded rows (the
+        // UTXO columns are out of the key).
+        let normalized = tx_load_view_typed(
+            &view.unsigned_tx_hex,
+            crate::profile::parse_profile("Mainnet").expect("the mainnet profile parses"),
+        )
+        .expect("the stored load evidence decodes as a raw transaction");
+        assert_eq!(
+            normalized.txid, view.txid,
+            "the stored evidence is the same transaction"
+        );
+        // The pairing: the draft rows carry different UTXO cells (the
+        // user's fill of a raw-loaded row) and still pair with the
+        // loaded row -- the UTXO columns are out of the key.
+        let draft_row = LoadInputRow {
+            previous_txid: view.inputs[0].previous_txid.clone(),
+            previous_vout: view.inputs[0].previous_vout,
+            sequence: view.inputs[0].sequence,
+            script_sig_hex: view.inputs[0].script_sig_hex.clone(),
+            witness_items: view.inputs[0].witness_items.clone(),
+            amount_sats: Some(1_000_000),
+            script_pubkey_hex: "51".into(),
+        };
+        let outputs: Vec<LoadOutputRow> = view
+            .outputs
+            .iter()
+            .map(|output| LoadOutputRow {
+                kind: output.kind.clone(),
+                destination: output.destination.clone(),
+                value_sats: output.value_sats,
+            })
+            .collect();
+        assert!(
+            draft_rows_match_loaded(std::slice::from_ref(&draft_row), &outputs, &view),
+            "the pairing ignores the UTXO columns: the user's fill is not an edit"
+        );
+        // Editing the signature material DOES break the pairing.
+        let edited = LoadInputRow {
+            witness_items: vec!["deadbeef".into()],
+            ..draft_row.clone()
+        };
+        assert!(
+            !draft_rows_match_loaded(std::slice::from_ref(&edited), &outputs, &view),
+            "an edited witness cell is an edit: the exact basis must fall back"
+        );
+    }
+
+    /// The user's Sparrow flow end to end: a SIGNED segwit transaction
+    /// loads, its signature material lands in the builder rows, and the
+    /// The user's Sparrow flow, engine side: a SIGNED PSBT's export
+    /// carries the signatures in the per-input maps
+    /// (final_script_witness), NOT in the unsigned transaction's
+    /// serialization. The load must carry that material into the
+    /// rows AND normalize the load evidence to the signed
+    /// serialization -- cropping it rebuilt the transaction with
+    /// empty witnesses.
+    #[test]
+    fn the_signed_psbt_load_carries_the_finalized_material_and_normalizes_the_evidence() {
+        use bitcoin::amount::Amount;
+        use bitcoin::consensus::Decodable as _;
+        // The signed BIP 143 native-P2WPKH example (the official
+        // vector; its prevout is 6 000 000 sats at the example's
+        // P2WPKH script).
+        const SIGNED: &str = "01000000000101db6b1b20aa0fd7b23880be2ecbd4a98130974cf4748fb66092ac4d3ceb1a5477010000001716001479091972186c449eb1ded22b78e40d009bdf0089feffffff02b8b4eb0b000000001976a914a457b684d7f0d539a46a45bbc043f35b59d0d96388ac0008af2f000000001976a914fd270b1ee6abcaea97fea7ad0402e8bd8ad6d77c88ac02473044022047ac8e878352d3ebbde1c94ce3a10d057c24175747116f8288e5d794d12d482f0220217f36a485cae903c713331d877c1f64677e3622ad4010726870540656fe9dcb012103ad1d8e89212f0b92c74d23bb710c00662ad1470198ac48c43f7d6f93a2a2687392040000";
+        let signed_tx = bitcoin::Transaction::consensus_decode(&mut std::io::Cursor::new(
+            <Vec<u8> as bitcoin::hex::FromHex>::from_hex(SIGNED).expect("vector hex"),
+        ))
+        .expect("the vector parses");
+        let prevout_witness = signed_tx.input[0].witness.clone();
+        // The PSBT's global map carries the UNSIGNED transaction: the
+        // same transaction with the material stripped.
+        let mut unsigned = signed_tx.clone();
+        for txin in &mut unsigned.input {
+            txin.script_sig = Default::default();
+            txin.witness = bitcoin::Witness::default();
+        }
+        let mut psbt = bitcoin::psbt::Psbt::from_unsigned_tx(unsigned)
+            .expect("the stripped transaction builds a PSBT");
+        psbt.inputs[0].witness_utxo = Some(bitcoin::TxOut {
+            value: Amount::from_sat(6_000_000),
+            script_pubkey: bitcoin::ScriptBuf::from_hex(
+                "001479091972186c449eb1ded22b78e40d009bdf0089",
+            )
+            .expect("the example's prevout script"),
+        });
+        psbt.inputs[0].final_script_witness = Some(prevout_witness.clone());
+        let psbt_text = psbt.serialize_hex();
+        let view = tx_load_view_from_psbt_typed(&psbt_text, anvil_chain::ChainProfile::Mainnet)
+            .expect("the signed PSBT loads");
+        assert_eq!(
+            view.inputs[0].witness_items,
+            prevout_witness
+                .iter()
+                .map(|item| item.as_hex().to_string())
+                .collect::<Vec<_>>(),
+            "the finalized witness stack rides the row"
+        );
+        // The load evidence normalizes to the SIGNED serialization:
+        // every consumer (the exact basis's decode, the spend
+        // weights, the pairing, persistence) reads the transaction as
+        // it stands, material included -- and the UTXO data the
+        // serialization cannot carry still fills the amount cells.
+        let evidence =
+            tx_load_view_typed(&view.unsigned_tx_hex, anvil_chain::ChainProfile::Mainnet)
+                .expect("the stored evidence decodes as a raw transaction");
+        assert_eq!(
+            evidence.inputs[0].witness_items, view.inputs[0].witness_items,
+            "the evidence is the signed serialization"
+        );
+        assert_eq!(evidence.txid, view.txid, "the same transaction");
+        assert_eq!(
+            view.inputs[0].amount_sats,
+            Some(6_000_000),
+            "the PSBT's UTXO map still supplies the amount"
+        );
+    }
+
+    /// rebuild reproduces every input byte-exactly (the scriptSig and
+    /// the witness stack included), so the per-signature verdicts have
+    /// the real material to judge.
+    #[test]
+    fn a_signed_load_keeps_the_signature_material_through_a_rebuild() {
+        // The BIP 143 native-P2WPKH example's SIGNED serialization
+        // (the official vector; pinned verbatim in
+        // anvil-core's edit/sighash fixtures).
+        let hex = "01000000000101db6b1b20aa0fd7b23880be2ecbd4a98130974cf4748fb66092ac4d3ceb1a5477010000001716001479091972186c449eb1ded22b78e40d009bdf0089feffffff02b8b4eb0b000000001976a914a457b684d7f0d539a46a45bbc043f35b59d0d96388ac0008af2f000000001976a914fd270b1ee6abcaea97fea7ad0402e8bd8ad6d77c88ac02473044022047ac8e878352d3ebbde1c94ce3a10d057c24175747116f8288e5d794d12d482f0220217f36a485cae903c713331d877c1f64677e3622ad4010726870540656fe9dcb012103ad1d8e89212f0b92c74d23bb710c00662ad1470198ac48c43f7d6f93a2a2687392040000";
+        let view = tx_load_view_typed(hex, anvil_chain::ChainProfile::Mainnet)
+            .expect("a signed transaction loads");
+        let loaded = view.inputs[0].clone();
+        assert!(
+            !loaded.witness_items.is_empty(),
+            "the loaded input carries its witness stack"
+        );
+        // The row cells the load writes (the page's own layout: the
+        // material columns between the prevout script and the sequence;
+        // the amount and prevout script stay empty, as the
+        // serialization holds neither).
+        // The amount column is the one cell the serialization cannot
+        // supply (the official vector's prevout value, 6 000 000 sats,
+        // as the user's fill panel would provide it).
+        let row = vec![
+            loaded.previous_txid.clone(),
+            loaded.previous_vout.to_string(),
+            "6000000".to_string(),
+            String::new(),
+            loaded.script_sig_hex.clone(),
+            loaded.witness_items.join(","),
+            loaded.sequence.to_string(),
+        ];
+        let rows = parse_input_rows(&[row]).expect("the loaded row parses");
+        assert_eq!(
+            rows[0].witness_items, loaded.witness_items,
+            "the witness cell round trips item for item"
+        );
+        // The build door's own assembly carries the material in.
+        let tx_hex = assemble_rows_tx(
+            &BuildArgs {
+                inputs: rows,
+                outputs: vec![OutputRow {
+                    value_sats: 5_900_000,
+                    destination: DestinationSpec::Address {
+                        address: "1BgGZ9tcN4rm9KBzDn7KprQz87SZ26SAMH".to_string(),
+                    },
+                }],
+                version: view.version,
+                locktime: view.locktime,
+                profile_id: "Mainnet".to_string(),
+            },
+            anvil_chain::ChainProfile::Mainnet,
+        )
+        .expect("the draft rebuilds");
+        let rebuilt = crate::support::parse_tx_hex(&tx_hex).expect("the rebuild decodes");
+        let original = crate::support::parse_tx_hex(hex).expect("the load hex decodes");
+        // The outpoints and the signature material survive; the outputs
+        // are the builder's own (the load's fee-theft checks own them).
+        assert_eq!(
+            rebuilt.input[0].previous_output, original.input[0].previous_output,
+            "the outpoint survives"
+        );
+        assert_eq!(
+            rebuilt.input[0].script_sig, original.input[0].script_sig,
+            "the scriptSig survives"
+        );
+        assert_eq!(
+            rebuilt.input[0].witness, original.input[0].witness,
+            "the witness stack survives byte for byte"
+        );
+        assert_eq!(
+            rebuilt.input[0].sequence, original.input[0].sequence,
+            "the sequence survives"
+        );
+    }
+
+    /// THE USER'S FLOW: load a Sparrow-signed transaction, add an
+    /// OP_RETURN output, export. The witness stack must survive.
+    #[test]
+    fn repro_sparrow_op_return_flow_keeps_witness() {
+        let hex = "01000000000101db6b1b20aa0fd7b23880be2ecbd4a98130974cf4748fb66092ac4d3ceb1a5477010000001716001479091972186c449eb1ded22b78e40d009bdf0089feffffff02b8b4eb0b000000001976a914a457b684d7f0d539a46a45bbc043f35b59d0d96388ac0008af2f000000001976a914fd270b1ee6abcaea97fea7ad0402e8bd8ad6d77c88ac02473044022047ac8e878352d3ebbde1c94ce3a10d057c24175747116f8288e5d794d12d482f0220217f36a485cae903c713331d877c1f64677e3622ad4010726870540656fe9dcb012103ad1d8e89212f0b92c74d23bb710c00662ad1470198ac48c43f7d6f93a2a2687392040000";
+        let view = tx_load_view_typed(hex, anvil_chain::ChainProfile::Mainnet).unwrap();
+        let row = vec![
+            view.inputs[0].previous_txid.clone(),
+            view.inputs[0].previous_vout.to_string(),
+            "6000000".to_string(),
+            String::new(),
+            view.inputs[0].script_sig_hex.clone(),
+            view.inputs[0].witness_items.join(","),
+            view.inputs[0].sequence.to_string(),
+        ];
+        let rows = parse_input_rows(&[row]).unwrap();
+        let args = BuildArgs {
+            inputs: rows,
+            outputs: vec![
+                OutputRow {
+                    value_sats: 5_900_000,
+                    destination: DestinationSpec::Address {
+                        address: "1BgGZ9tcN4rm9KBzDn7KprQz87SZ26SAMH".to_string(),
+                    },
+                },
+                OutputRow {
+                    value_sats: 0,
+                    destination: DestinationSpec::OpReturn {
+                        data_hex: "deadbeef".to_string(),
+                    },
+                },
+            ],
+            version: view.version,
+            locktime: view.locktime,
+            profile_id: "Mainnet".to_string(),
+        };
+        let built = build_tx_typed(&args).unwrap();
+        let original = crate::support::parse_tx_hex(hex).unwrap();
+        let rebuilt = crate::support::parse_tx_hex(&built.unsigned_tx_hex).unwrap();
+        assert_eq!(
+            rebuilt.input[0].witness, original.input[0].witness,
+            "witness survives OP_RETURN add"
+        );
+        assert!(
+            !rebuilt.input[0].witness.to_vec().is_empty(),
+            "witness non-empty"
+        );
     }
 
     /// The balance strip's input parse: the amount is optional (a
@@ -5928,6 +6598,8 @@ mod tests {
             "0".into(),
             "".into(),
             "".into(),
+            "".into(),
+            "".into(),
             "4294967295".into(),
         ]])
         .expect("an empty amount is the loaded state");
@@ -5937,6 +6609,8 @@ mod tests {
             "0".into(),
             " 90000 ".into(),
             "".into(),
+            "".into(),
+            "".into(),
             "4294967295".into(),
         ]])
         .expect("an amount parses");
@@ -5945,6 +6619,8 @@ mod tests {
             "1111".into(),
             "0".into(),
             "x".into(),
+            "".into(),
+            "".into(),
             "".into(),
             "4294967295".into(),
         ]])
@@ -5995,6 +6671,8 @@ mod tests {
                 "3".into(),
                 sats.into(),
                 script.into(),
+                view.inputs[0].script_sig_hex.clone(),
+                view.inputs[0].witness_items.join(","),
                 "4294967293".into(),
             ]]
         };
@@ -6362,6 +7040,8 @@ mod tests {
                             input.previous_vout.to_string(),
                             String::new(),
                             String::new(),
+                            input.script_sig_hex.clone(),
+                            input.witness_items.join(","),
                             input.sequence.to_string(),
                         ]
                     })

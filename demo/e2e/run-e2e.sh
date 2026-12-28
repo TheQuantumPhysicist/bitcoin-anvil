@@ -36,8 +36,10 @@ trap cleanup EXIT
 # The built app must exist (trunk build --release produces it).
 [ -f "$BUILD_WEB/index.html" ] || fail "no built app at $BUILD_WEB (run: cd client/anvil-ui && trunk build --release)"
 
-# The driver binary (host-native aarch64; cargo build on demand).
-[ -x "$DRIVER_BIN" ] || cargo build --manifest-path "$SCRIPT_DIR/driver/Cargo.toml"
+# The driver binary (host-native aarch64): built UNCONDITIONALLY (a
+# no-op rebuild is cheap; a stale driver silently ran old legs and
+# cost two wasted full runs).
+cargo build --manifest-path "$SCRIPT_DIR/driver/Cargo.toml"
 [ -x "$DRIVER_BIN" ] || fail "driver binary missing at $DRIVER_BIN"
 
 # Chromium image, built once.

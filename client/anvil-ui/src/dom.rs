@@ -95,6 +95,102 @@ pub fn set_button(doc: &Document, page: &str, label: &str) {
         .set_text_content(Some(label));
 }
 
+/// One click-to-copy wiring: the click writes the provider's text
+/// through the browser's async clipboard and flips the button's own
+/// label to the honest outcome ("Copied ✓", or "Could not copy" for
+/// a refused write: a denied permission or a non-secure context).
+/// The text is read AT CLICK TIME, so a button can copy the page's
+/// live value.
+/// The non-secure-context copy: a temporary textarea holds the text,
+/// the document's execCommand runs the browser's own copy on the
+/// selection. Returns whether the browser accepted it.
+fn fallback_copy(text: &str) -> bool {
+    let Some(window) = web_sys::window() else {
+        return false;
+    };
+    let Some(document) = window.document() else {
+        return false;
+    };
+    let area = document
+        .create_element("textarea")
+        .ok()
+        .and_then(|node| node.dyn_into::<web_sys::HtmlTextAreaElement>().ok());
+    let Some(area) = area else {
+        return false;
+    };
+    area.set_value(text);
+    // The style attribute is cosmetic (an offscreen scratch field);
+    // a refused set changes nothing about the copy.
+    let _ignored = area.set_attribute("style", "position:fixed;opacity:0");
+    let appended = document
+        .body()
+        .is_some_and(|body| body.append_child(&area).is_ok());
+    area.select();
+    // The deprecated-but-universal document copy: the only copy the
+    // browser honors off a secure context.
+    let copied = appended
+        && document
+            .dyn_into::<web_sys::HtmlDocument>()
+            .ok()
+            .and_then(|html_document| html_document.exec_command("copy").ok())
+            .unwrap_or(false);
+    area.remove();
+    copied
+}
+
+pub fn wire_clipboard_copy<F: Fn() -> Option<String> + 'static>(
+    button: &web_sys::HtmlButtonElement,
+    text: F,
+) {
+    let click_button = button.clone();
+    listen(
+        button
+            .dyn_ref::<web_sys::EventTarget>()
+            .expect("a button is an event target"),
+        "click",
+        move |_: web_sys::Event| {
+            let Some(text) = text() else {
+                click_button.set_text_content(Some("Could not copy"));
+                return;
+            };
+            // The clipboard object is undefined off a secure context:
+            // calling into it would throw, so the absence reads the
+            // honest flip first.
+            let Some(clipboard) = web_sys::window()
+                .map(|window| window.navigator().clipboard())
+                .filter(|clipboard| {
+                    let raw: &wasm_bindgen::JsValue = clipboard.as_ref();
+                    !raw.is_undefined() && !raw.is_null()
+                })
+            else {
+                // Off a secure context (an http LAN address): the
+                // deprecated execCommand fallback, the one copy the
+                // browser still honors there. A failed fallback reads
+                // the honest flip.
+                if fallback_copy(&text) {
+                    click_button.set_text_content(Some("Copied \u{2713}"));
+                } else {
+                    click_button.set_text_content(Some("Could not copy"));
+                }
+                return;
+            };
+            // The write's fate is the label's own flip: the promise
+            // is awaited on the local task (the settled ack or the
+            // honest refusal), so the flip cannot die with a dropped
+            // closure and a rejection is never unhandled.
+            let promise = clipboard.write_text(&text);
+            let on_ok = click_button.clone();
+            let on_err = click_button.clone();
+            wasm_bindgen_futures::spawn_local(async move {
+                match wasm_bindgen_futures::JsFuture::from(promise).await {
+                    Ok(_) => on_ok.set_text_content(Some("Copied \u{2713}")),
+                    Err(_) => on_err.set_text_content(Some("Could not copy")),
+                }
+            });
+        },
+    );
+}
+
 /// Focuses one field by id (D-2-6: the error focuses the offending
 /// field).
 pub fn focus(doc: &Document, id: &str) {

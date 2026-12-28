@@ -31,14 +31,21 @@ pub fn grouped(value_sat: u64) -> String {
     grouped
 }
 
-/// The fee rate as exact two-decimal text ("1.05"), floored at the
-/// hundredth: integer math over the engine's `FeeRate` (fee over the
-/// virtual size, itself the BIP 141 weight/4 ceil), never a float
+/// The fee rate as exact two-decimal text ("1.05"), rounded half-up
+/// at the hundredth: integer math over the engine's `FeeRate` (fee
+/// over the virtual size, itself the BIP 141 weight/4 ceil), never a
+/// float
 /// (D-1-5). `None` only for a zero vsize, which a real transaction
 /// never has.
 pub fn fee_rate_hundredths_text(fee_sat: u64, vsize: u64) -> Option<String> {
-    let rate = anvil_core::FeeRate::new(fee_sat, vsize)?;
-    let hundredths = rate.satoshis().checked_mul(100)? / rate.virtual_bytes();
+    // The rate to two decimals, ROUNDED half-up: the truncated
+    // 1.08 for a true 1.0882 read as 1.09 in Sparrow was exactly the
+    // off-by-one the user caught. The gate stays FeeRate's (a zero
+    // size has no rate); the arithmetic runs on u128 so the product
+    // cannot overflow.
+    anvil_core::FeeRate::new(fee_sat, vsize)?;
+    let vsize = u128::from(vsize);
+    let hundredths = (u128::from(fee_sat) * 200 + vsize) / (2 * vsize);
     Some(format!("{}.{:02}", hundredths / 100, hundredths % 100))
 }
 
@@ -160,10 +167,13 @@ mod tests {
     }
 
     #[test]
-    fn the_rate_text_is_exact_two_decimal_floor() {
-        assert_eq!(fee_rate_hundredths_text(1_000, 126), Some("7.93".into()));
+    fn the_rate_text_is_exact_two_decimal_rounded() {
+        assert_eq!(fee_rate_hundredths_text(1_000, 126), Some("7.94".into()));
+        // The user's rounding case: 111 over 102 is 1.0882..., which
+        // reads 1.09 (Sparrow's figure), not the truncated 1.08.
+        assert_eq!(fee_rate_hundredths_text(111, 102), Some("1.09".into()));
         assert_eq!(fee_rate_hundredths_text(0, 100), Some("0.00".into()));
         assert_eq!(fee_rate_hundredths_text(1_000, 0), None);
-        assert_eq!(fee_line_text(1_000, 126), "1,000 sats (7.93 sats/vByte)");
+        assert_eq!(fee_line_text(1_000, 126), "1,000 sats (7.94 sats/vByte)");
     }
 }

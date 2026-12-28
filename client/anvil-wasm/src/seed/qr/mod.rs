@@ -83,6 +83,9 @@ pub enum SeedQrSource {
 )]
 #[strum(serialize_all = "snake_case")]
 pub enum SeedQrVariant {
+    /// The full words, space-joined plain text (the form every
+    /// standards-following wallet scans back in directly).
+    FullWords,
     /// The 4-letter space-joined abbreviation form (the words QR the
     /// reference signer emits for small displays).
     StandardWords,
@@ -769,6 +772,13 @@ fn unrecognized_payload(payload: &[u8]) -> SeedQrRefusal {
     }
 }
 
+/// Encode door 0: the full words, space-joined (no abbreviation).
+pub fn full_words_payload(mnemonic: &Mnemonic) -> SeedQrPayload {
+    SeedQrPayload::Text(Zeroizing::new(
+        mnemonic.words().collect::<Vec<_>>().join(" "),
+    ))
+}
+
 /// Encode door 1: the 4-letter space-joined form.
 pub fn standard_words_payload(mnemonic: &Mnemonic) -> SeedQrPayload {
     let text: String = mnemonic
@@ -822,6 +832,7 @@ pub fn canonical_compact_payload(mnemonic: &Mnemonic) -> SeedQrPayload {
 /// variant-aware surfaces share).
 fn payload_for(mnemonic: &Mnemonic, variant: SeedQrVariant) -> SeedQrPayload {
     match variant {
+        SeedQrVariant::FullWords => full_words_payload(mnemonic),
         SeedQrVariant::StandardWords => standard_words_payload(mnemonic),
         SeedQrVariant::Numeric => numeric_payload(mnemonic),
         SeedQrVariant::CompactEntropy => compact_entropy_payload(mnemonic),

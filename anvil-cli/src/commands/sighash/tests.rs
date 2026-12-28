@@ -326,7 +326,7 @@ fn single_beyond_outputs_is_data_error(#[case] name: &str) {
     // instead of the legacy one-hash behavior (spec section 20).
     let raw = Vec::from_hex(COINBIN_MAINNET_SIGNED_HEX).expect("hex");
     let tx = anvil_core::parse_tx(&raw).expect("parses");
-    let outcome = anvil_core::add_input(&tx, tx.input[0].clone(), &[]).expect("append applies");
+    let outcome = anvil_core::add_input(&tx, tx.input[0].clone()).expect("append applies");
     let two_input_hex = bitcoin::consensus::serialize(&outcome.transaction).to_lower_hex_string();
     let error = explain(parse_explain_args(&[
         "explain",

@@ -140,7 +140,20 @@ pub fn wire(doc: &Document) {
             show_page(&doc_handle, page_name);
         });
     }
-    show_page(doc, "open-wallet");
+    // The boot page is the nav's FIRST entry (the header's order is
+    // the user-facing one; deriving it here keeps one source of
+    // truth), falling back to the section list's first on a markup
+    // slip.
+    let boot_page = doc
+        .get_element_by_id("nav")
+        .and_then(|nav| {
+            nav.query_selector("button[data-page]")
+                .ok()
+                .flatten()
+                .and_then(|button| button.get_attribute("data-page"))
+        })
+        .unwrap_or_else(|| PAGE_IDS[0].to_string());
+    show_page(doc, &boot_page);
     // The gate's baseline: the profile the boot settled on (the
     // persisted one, or the pre-boot pick above) is what a later
     // change is measured against.
@@ -305,6 +318,27 @@ pub fn show_page(doc: &Document, page: &str) {
 /// the persisted form state is cleared around the freshly stored
 /// profile (D-2-9's invalidation clause).
 fn invalidate_all(doc: &Document) {
+    reset_all_pages(doc);
+    let note = element::<web_sys::HtmlElement>(doc, "profile-note");
+    note.set_class_name(&format!(
+        "profile-note {}",
+        Severity::Warning.strip_classes()
+    ));
+    note.set_text_content(Some(
+        "Results cleared: the chain profile changed. Re-run any check before using it.",
+    ));
+    note.set_hidden(false);
+}
+
+/// The ONE shared reset every full-wipe path runs: the forms back to
+/// their markup defaults, the persisted-field state cleared, the
+/// Saved Data's armed claim and status re-rendered, every page's
+/// result state machine back to boot, the seed workbench's generated
+/// content and the rate pref rewound. The profile change runs it
+/// with the change notice; the Saved Data clear runs it WITHOUT that
+/// notice (a clear is not a profile change -- the notice's words
+/// would be false).
+pub fn reset_all_pages(doc: &Document) {
     for page in PAGE_IDS {
         // A page without a form (Saved Data keeps no form) resets
         // nothing here; its own reset still runs below.
@@ -325,15 +359,6 @@ fn invalidate_all(doc: &Document) {
     // profile change while that page is shown must not leave a stale
     // count on it (its show hook re-reads on return regardless).
     crate::pages::refresh_status(doc);
-    let note = element::<web_sys::HtmlElement>(doc, "profile-note");
-    note.set_class_name(&format!(
-        "profile-note {}",
-        Severity::Warning.strip_classes()
-    ));
-    note.set_text_content(Some(
-        "Results cleared: the chain profile changed. Re-run any check before using it.",
-    ));
-    note.set_hidden(false);
     for page in PAGE_IDS {
         crate::pages::reset_page(doc, page);
     }
@@ -346,4 +371,23 @@ fn invalidate_all(doc: &Document) {
     // change takes), never in the per-edit reset_artifacts -- a typed
     // rate must survive its own keystrokes' invalidations (D-2-2).
     crate::pages::rewind_rate_draft_pref(doc);
+}
+
+/// The Saved Data clear's landing: the storage is already erased; the
+/// applied profile rewinds to the boot default and the ONE shared
+/// reset clears every page's live state. NOT a profile change: the
+/// fake change event the old clear dispatched was a no-op whenever
+/// the applied profile already was the boot default (the select's
+/// own listener sees a re-pick and applies nothing), so the pages'
+/// drafts survived the clear and the next edit re-persisted them --
+/// the clear "took effect only after a reload".
+pub fn reset_after_storage_clear(doc: &Document) {
+    element::<HtmlSelectElement>(doc, "chain-profile").set_value("Mainnet");
+    set_applied_profile("Mainnet");
+    // A pending profile gate (opened before the clear) describes a
+    // switch the cleared storage no longer motivates: it dissolves
+    // here, not at the next edit's re-decision.
+    take_pending_profile();
+    hide_profile_gate(doc);
+    reset_all_pages(doc);
 }

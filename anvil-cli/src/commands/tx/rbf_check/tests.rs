@@ -50,7 +50,7 @@ fn prevout_spec(tx_hex: &str, input_index: usize, sats: u64) -> String {
 /// (0xfffffffd), built through the anvil-core edit seam.
 fn signaled_fixture_hex() -> String {
     let tx = parse_fixture(COINBIN_MAINNET_SIGNED_HEX);
-    let edited = anvil_core::set_sequence(&tx, 0, Sequence::from_consensus(0xFFFF_FFFD), &[])
+    let edited = anvil_core::set_sequence(&tx, 0, Sequence::from_consensus(0xFFFF_FFFD))
         .expect("valid edit");
     to_hex(&edited.transaction)
 }
@@ -67,7 +67,6 @@ fn bumped_fixture_hex(reduction: u64) -> String {
             value: Amount::from_sat(output.value.to_sat() - reduction),
             script_pubkey: output.script_pubkey.clone(),
         },
-        &[],
     )
     .expect("valid edit");
     to_hex(&bumped.transaction)
@@ -259,7 +258,6 @@ fn unconfirmed_new_input_is_reported_with_its_outpoint() {
             sequence: Sequence::MAX,
             witness: Witness::new(),
         },
-        &[],
     )
     .expect("valid edit")
     .transaction;
@@ -340,7 +338,6 @@ fn partially_covered_event_names_the_uncovered_outpoint() {
             sequence: Sequence::MAX,
             witness: Witness::new(),
         },
-        &[],
     )
     .expect("valid edit")
     .transaction;

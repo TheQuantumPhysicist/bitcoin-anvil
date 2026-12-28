@@ -9,8 +9,8 @@
 use super::{
     MAX_IMAGE_SIDE, SeedQrPayload, SeedQrRefusal, SeedQrSource, SeedQrVariant,
     canonical_compact_payload, compact_entropy_payload, decode_seed_qr_image_typed,
-    decode_seed_qr_typed, downscaled_dimensions, luma_plane, numeric_payload, payload_for,
-    render_seed_qr_typed, standard_words_payload,
+    decode_seed_qr_typed, downscaled_dimensions, full_words_payload, luma_plane, numeric_payload,
+    payload_for, render_seed_qr_typed, standard_words_payload,
 };
 use bip39::{Language, Mnemonic};
 use bitcoin::hex::FromHex;
@@ -25,6 +25,26 @@ use zeroize::Zeroizing;
 fn random_seed() -> u64 {
     use randomness::Rng as _;
     randomness::make_true_rng().next_u64()
+}
+
+// The full-words QR form: the QR text is the words space-joined and
+// it decodes back through the same chain as a typed phrase (the
+// source names the full-words form).
+#[test]
+fn full_words_qr_round_trips_through_the_decode_chain() {
+    // The published all-abandon vector: a VALID checksum by
+    // construction.
+    let words12 = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
+    let mnemonic =
+        Mnemonic::parse_in_normalized(Language::English, words12).expect("the words parse");
+    let payload = full_words_payload(&mnemonic);
+    let SeedQrPayload::Text(text) = payload else {
+        panic!("the full-words form is text");
+    };
+    assert_eq!(text.as_str(), words12);
+    let decoded = decode_seed_qr_typed(&text).expect("the full-words text decodes");
+    assert!(matches!(decoded.source, SeedQrSource::Words));
+    assert_eq!(decoded.mnemonic_words.join(" "), words12);
 }
 
 // Uniform random value from an inclusive range (the workspace's

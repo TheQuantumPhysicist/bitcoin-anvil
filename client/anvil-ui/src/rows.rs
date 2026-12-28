@@ -52,6 +52,70 @@ pub enum FieldKind {
     Choice(&'static [&'static str]),
 }
 
+/// One number cell's own refusal (D-2-6 at the field): a negative, a
+/// fraction, or junk text never sits silently -- the cell's hint
+/// names the refusal while it stands, `aria-invalid` says so to
+/// assistive tech, and both restore the moment the cell is legal
+/// again. The browser's own validity check is the rule (an empty
+/// field is legal; junk typed into a number input reads as badInput
+/// even though its sanitized value is empty), and the mark runs once
+/// at wire time so a restored draft's saved amount is judged like a
+/// typed one. The followed-hint's text (a choice-driven swap) is
+/// saved aside on the first mark and restored on the clean; the
+/// choice itself must never target a Number field while this mark
+/// can hold saved text (sync_followed_hints would overwrite the
+/// hint and strand the saved restore).
+fn wire_number_cell_refusal(field: &web_sys::Element) {
+    let field_for_listen = field.clone();
+    let field = field.clone();
+    paint_number_cell(&field);
+    let mark = move |_: web_sys::Event| {
+        paint_number_cell(&field);
+    };
+    crate::dom::listen(&field_for_listen, "input", mark);
+}
+
+/// The one paint the cell's listener and the wire-time check share.
+fn paint_number_cell(field: &web_sys::Element) {
+    let Some(input) = field
+        .query_selector("input")
+        .ok()
+        .flatten()
+        .and_then(|node| node.dyn_into::<web_sys::HtmlInputElement>().ok())
+    else {
+        return;
+    };
+    // `check_validity` runs the browser's whole rule set (min, step,
+    // bad input) without the ValidityState feature surface.
+    let illegal = !input.check_validity();
+    let hint = field.query_selector(".hint").ok().flatten();
+    let Some(hint) = hint else { return };
+    let hint = hint
+        .dyn_ref::<web_sys::HtmlElement>()
+        .expect("a hint is an element");
+    if illegal {
+        if !field.has_attribute("data-error-hint") {
+            let current = hint.text_content().unwrap_or_default();
+            field.set_attribute("data-error-hint", &current).ok();
+        }
+        hint.set_text_content(Some(
+            "Enter a whole number: no minus sign, no decimals, no separators.",
+        ));
+        hint.set_class_name(&format!(
+            "hint {}",
+            crate::severity::Severity::Error.strip_classes()
+        ));
+        input.set_attribute("aria-invalid", "true").ok();
+    } else {
+        if let Some(saved) = field.get_attribute("data-error-hint") {
+            hint.set_text_content(Some(&saved));
+            field.remove_attribute("data-error-hint").ok();
+        }
+        hint.set_class_name("hint");
+        input.remove_attribute("aria-invalid").ok();
+    }
+}
+
 /// A followed hint inside one row: one field's teaching follows
 /// another field's choice (D-2-3). The output row's Destination
 /// instructions follow the row's Output type: the omnibus sentence
@@ -202,18 +266,21 @@ pub fn form_changed(doc: &Document, spec: &GroupSpec) {
 pub fn add_row(doc: &Document, spec: &'static GroupSpec, values: &[String]) {
     let container = element::<Element>(doc, spec.rows_id);
     take_empty(&container);
-    let row = el(
-        doc,
-        "div",
-        &format!("{ROW_CLASS} cols-{}", spec.fields.len()),
-    );
-    // A group's column template override (the output row's wider
-    // Destination column): a CSS variable, so the narrow-viewport
-    // override of grid-template-columns in the stylesheet still wins.
-    if !spec.columns.is_empty() {
-        row.set_attribute("style", &format!("--row-template: {}", spec.columns))
-            .ok();
-    }
+    let row = el(doc, "div", ROW_CLASS);
+    // The row's column count rides inline (any field count works; a
+    // per-count CSS ladder would cap the shape). A group's column
+    // template override (the output row's wider Destination column)
+    // replaces the count: the explicit template wins.
+    let style = if spec.columns.is_empty() {
+        format!("--row-cols: {}", spec.fields.len())
+    } else {
+        format!(
+            "--row-cols: {}; --row-template: {}",
+            spec.fields.len(),
+            spec.columns
+        )
+    };
+    row.set_attribute("style", &style).ok();
     // The row's visible index: first child (a full-width stamp above
     // the fields), text stamped by renumber below. The verdicts'
     // "input N" references name the same numbers the row cards show.
@@ -639,10 +706,27 @@ pub fn clear(doc: &Document, spec: &'static GroupSpec) {
 
 /// Rebuilds the group from the persistence encoding's row values
 /// (D-2-9's restore and the load control's populate).
+///
+/// A stored row whose cell count no longer matches the group's field
+/// count is a dead shape (a column set changed across versions):
+/// restoring it positionally would pour an old cell into a new
+/// column -- a saved sequence landing in a hex cell. Such rows are
+/// dropped, never reshaped; the group starts from the rows that
+/// still match.
 pub fn restore(doc: &Document, spec: &'static GroupSpec, rows: &[Vec<String>]) {
     clear(doc, spec);
+    let mut restored = 0;
     for row in rows {
+        if row.len() != spec.fields.len() {
+            continue;
+        }
         add_row(doc, spec, row);
+        restored += 1;
+    }
+    // Rows were dropped above: the empty/complete states resync (a
+    // clear already synced, an addRow does not).
+    if restored < rows.len() {
+        sync_empty(doc, spec);
     }
 }
 
@@ -858,12 +942,19 @@ fn field_el(doc: &Document, field: &RowField, value: &str) -> Element {
         FieldKind::Number => {
             let input = doc.create_element("input").expect("input creates");
             input.set_attribute("type", "number").ok();
+            // A negative, a fraction, or junk is refused at the cell
+            // (D-2-6 at the field): min and step give the browser the
+            // rule, the listener paints the refusal, the strip and
+            // build gates stay as the second line.
+            input.set_attribute("min", "0").ok();
+            input.set_attribute("step", "1").ok();
             input.set_class_name("mono");
             input.set_attribute("spellcheck", "false").ok();
             if !value.is_empty() {
                 input.set_attribute("value", value).ok();
             }
             label.append_child(&input).ok();
+            wire_number_cell_refusal(&label);
         }
         FieldKind::Text => {
             let input = doc.create_element("input").expect("input creates");

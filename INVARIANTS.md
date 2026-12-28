@@ -15,13 +15,19 @@
 ## Invariants (the non-negotiables)
 
 - I-1 Offline by default: fully functional offline; networking optional,
-  explicit, user-named; no third-party APIs, ever.
+  explicit, user-named; no third-party APIs, ever. The one recorded
+  exception: the Broadcast page's mempool.space lane (user-ordered,
+  endpoint user-named, D-1-4's ledger).
 - I-2 No telemetry: nothing about usage leaves the machine.
 - I-3 No auto-broadcast: broadcasting is a separate explicit command/confirm
   flow (the dry run dials nothing; `--yes` sends exactly once); never on
   import/decode/edit/sign.
 - I-4 No secret transmission: secrets never cross any I/O path, never in argv
-  (stdin-only key slots), URLs, logs, errors, or clipboard automation.
+  (stdin-only key slots), URLs, logs, errors, or clipboard automation. The
+  words-copy button writes the mnemonic to the clipboard ONLY on the user's
+  explicit press, with the on-page warning that browser extensions or the
+  device may expose it -- the user-initiated copy the wire_words_copy flow
+  warns about; no automation ever touches the clipboard.
 - I-5 No float money: integer satoshi arithmetic everywhere.
 - I-6 No homegrown crypto: reviewed, established primitives only (the
   rust-bitcoin/secp256k1 engine; any addition through DESIGN.md's
@@ -47,6 +53,45 @@
 - I-13 Documented reality: documentation reflects actual implementation
   status; nothing here has been audited; do not trust it with funds
   (spec section 22).
+- I-14 Fee basis honesty: every fee figure a surface renders states its
+  basis. "Exact" only when the figure is the inputs-minus-outputs arithmetic
+  over every supplied prevout amount; "estimated" (with the assumption
+  named: the selected rate, the size model) whenever any input amount is
+  absent. A bare fee number with no basis label is a defect.
+- I-15 Exact whenever computable: when every input row's amount is
+  supplied, the exact in-minus-out fee is shown; an estimate may render
+  beside it as a labeled target, never instead of it. An estimate-only
+  figure while all amounts are present is a defect; an "exact" claim while
+  any amount cell is empty is a defect.
+- I-16 One fill state: the fee basis reads the SAME cells the prevout fill
+  writes (the amount and prevout-script cells) through one pairing, with no
+  parallel state; the basis decision and the fill bar's completeness verdict
+  cannot disagree about whether an amount is supplied.
+- I-17 Integer sats at the fee surface: every fee figure is integer satoshi
+  arithmetic end to end (rate math on the fixed-point milli basis, ceil to
+  the whole sat, checked sums). I-5 applied to the fee chain.
+- I-18 No stale fee across an edit: any change that can move a fee (amounts,
+  outputs, size-affecting cells, signature-material cells, the selected
+  rate, the load state, the chain profile) recomputes or clears every
+  rendered fee figure in the same event; no async reply may overwrite a
+  draft that moved under it (the revision guard).
+- I-19 The load-to-build round trip keeps the basis: a loaded draft pairs to
+  its loaded state by the fields the load set; the load evidence itself must
+  be re-derivable from what the page persists, so the basis survives a
+  reload. Both import shapes of one transaction (raw hex, PSBT) must land in
+  the SAME coupling and agree on the basis -- a load that stores a value its
+  own fee coupling cannot decode silently downgrades the basis and is a
+  defect.
+- I-20 PSBT-imported UTXOs count as supplied amounts: a PSBT import fills
+  the amount and prevout-script cells wherever the PSBT carries UTXO data,
+  and those cells count toward the exact fee exactly as a manual fill does;
+  where it carries none, the estimate rules (I-15/I-16) hold for that input.
+- I-21 One fee authority: every fee figure a surface shows comes from the
+  wasm door's balance snapshot (`balance_view_typed`) computed at the ONE
+  held basis -- never from page-side arithmetic; a recompute at a different
+  basis is a defect. Apply/confirm paths recompute their proposal through
+  the same door at the strip's basis with the loaded spend facts before any
+  write.
 
 ## Threats and the invariants that enforce them
 

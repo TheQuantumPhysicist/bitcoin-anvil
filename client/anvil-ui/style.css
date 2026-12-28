@@ -260,7 +260,10 @@ fieldset.row-group { padding: 0; }
 .row-grid {
   display: grid;
   grid-template-columns: var(--row-template, repeat(var(--row-cols, 1), minmax(0, 1fr))) auto;
-  grid-template-rows: auto auto auto;
+  /* Four field tracks: name, control, hint, and the dynamic row note
+     (the sequence decomposition) -- a note is its own track, never a
+     fourth child overlapping the hint's track. */
+  grid-template-rows: auto repeat(4, auto);
   gap: 10px;
   align-items: start;
   padding: 10px 10px 12px;
@@ -282,16 +285,11 @@ fieldset.row-group { padding: 0; }
 }
 .row-grid .field {
   display: grid;
-  grid-row: 2 / 5;
+  grid-row: 2 / 6;
   grid-template-rows: subgrid;
   min-width: 0;
   margin-bottom: 0;
 }
-.cols-1 { --row-cols: 1; }
-.cols-2 { --row-cols: 2; }
-.cols-3 { --row-cols: 3; }
-.cols-4 { --row-cols: 4; }
-.cols-5 { --row-cols: 5; }
 /* The row's action cluster: the move pair (where the group declares
    reordering) and the remove cross, one compact icon group in the
    row's dedicated right-hand column, centered on the control row.
@@ -766,23 +764,7 @@ footer { color: var(--muted); font-size: 13px; padding: 12px 18px 30px; }
   font-weight: 600;
   margin: 6px 0;
 }
-.seed-words-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(10rem, 1fr)); gap: 6px; margin: 8px 0; }
-.seed-word-review { display: flex; flex-direction: column; gap: 4px; margin: 8px 0; }
-.seed-review-row { display: flex; gap: 8px; align-items: center; }
-.seed-review-row .seed-review-word { width: 12rem; padding: 2px 4px; font-size: 14px; background: transparent; border: 1px solid var(--line); border-radius: 4px; }
-.seed-review-row .seed-review-reveal { font-size: 13px; }
-.seed-review-row .seed-review-state { font-size: 12px; color: var(--bad); }
-.seed-word-cell {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  border: 1px solid var(--line);
-  border-radius: 6px;
-  padding: 4px 8px;
-  background: color-mix(in srgb, var(--paper) 55%, var(--card));
-}
-.seed-word-cell .seed-word-num { font-size: 12px; color: var(--muted); min-width: 1.6em; text-align: right; font-variant-numeric: tabular-nums; }
-.seed-word-cell input { padding: 2px 4px; font-size: 14px; background: transparent; border: 0; }
+.seed-clipboard-note { font-size: 12px; color: var(--muted); margin: 4px 0 6px; }
 .seed-address-row { padding: 6px 0; border-bottom: 1px dashed var(--line); }
 .seed-address-row:last-child { border-bottom: 0; }
 .seed-address-row .seed-address-label { font-weight: 600; font-size: 13px; color: var(--muted); margin-right: 10px; }
@@ -905,3 +887,8 @@ details.seed-card > summary { cursor: pointer; font-weight: 600; font-size: 14px
 .kind-row .kind-label { font-size: 11px; color: var(--muted, #9a9a9a); }
 .kind-row .kind-address { font-size: 12px; word-break: break-all; cursor: pointer; }
 .kind-row .kind-keys { grid-column: 1 / -1; }
+
+/* The camera preview: the video capped and stacked above its stop
+   button (the button flowed beside the video's corner otherwise). */
+#seed-qr-camera-live { display: flex; flex-direction: column; align-items: flex-start; gap: 8px; }
+#seed-qr-camera-video { width: 100%; max-width: 480px; border-radius: 8px; background: #000; display: block; }

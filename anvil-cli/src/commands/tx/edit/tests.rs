@@ -243,7 +243,11 @@ fn set_version_and_locktime_and_sequence_take_effect() {
 }
 
 #[test]
-fn set_version_reports_field_edit_for_tracked_signatures() {
+fn set_version_reports_the_field_edit_for_the_legacy_signature() {
+    // The COINBIN fixture signs under SIGHASH_ALL in the legacy era,
+    // and the legacy preimage is the modified full serialization: its
+    // FIRST bytes are the version, so the version edit invalidates it
+    // exactly as any era's would (Core interpreter.cpp).
     let output = run(with_tx(
         |tx_source| EditOp::SetVersion {
             tx_source,

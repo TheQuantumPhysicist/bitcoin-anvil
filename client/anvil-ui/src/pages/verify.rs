@@ -22,6 +22,16 @@ pub fn wire(doc: &Document) {
         let secret_kind = super::text_of(doc, "verify-kind") == "WIF";
         element::<web_sys::HtmlElement>(doc, "verify-data").set_hidden(secret_kind);
         element::<web_sys::HtmlElement>(doc, "verify-data-secret").set_hidden(!secret_kind);
+        // The reveal's span (the button with it) dies with the field:
+        // a Reveal control over an invisible field is a dead control.
+        if let Some(span) = element::<web_sys::HtmlElement>(doc, "verify-data-secret")
+            .closest("span.field-with-button")
+            .ok()
+            .flatten()
+            .and_then(|span| span.dyn_into::<web_sys::HtmlElement>().ok())
+        {
+            span.set_hidden(!secret_kind);
+        }
         element::<web_sys::HtmlElement>(doc, "verify-secret-panel").set_hidden(!secret_kind);
     });
     on_submit_and_click(doc, "verify", move |doc| {

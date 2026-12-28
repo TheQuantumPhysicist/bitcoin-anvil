@@ -7,7 +7,6 @@ use super::{
 };
 use crate::fixtures::COINBIN_MAINNET_UNSIGNED_HEX;
 use crate::test_util::{random_bytes, random_range, random_seed, rng_from};
-use crate::{InvalidatedInput, InvalidationReason};
 use bitcoin::Amount;
 use bitcoin::Transaction;
 use bitcoin::consensus::Decodable as _;
@@ -102,16 +101,11 @@ fn op_return_warnings_table() {
 #[test]
 fn add_op_return_appends_and_reports_invalidation() {
     let tx = base_tx();
-    let signed = [0_usize];
-    let outcome = add_op_return_with_value(&tx, b"memo", Amount::ZERO, &signed).unwrap();
+    let outcome = add_op_return_with_value(&tx, b"memo", Amount::ZERO).unwrap();
     assert_eq!(outcome.transaction.output.len(), tx.output.len() + 1);
-    assert_eq!(
-        outcome.report.invalidated_inputs,
-        vec![InvalidatedInput {
-            index: 0,
-            reason: InvalidationReason::OutputSetChanged,
-        }]
-    );
+    // base_tx is unsigned: the serialization carries no signatures, so
+    // the invalidation report names none.
+    assert!(outcome.report.invalidated_inputs.is_empty());
     assert!(outcome.report.warnings.is_empty());
     // Existing outputs keep their order; the OP_RETURN is last.
     assert_eq!(
@@ -123,7 +117,7 @@ fn add_op_return_appends_and_reports_invalidation() {
 #[test]
 fn replay_mark_appends_the_zero_value_op_return() {
     let tx = base_tx();
-    let outcome = replay_mark(&tx, b"my mark", &[]).unwrap();
+    let outcome = replay_mark(&tx, b"my mark").unwrap();
     let appended = outcome.transaction.output.last().unwrap();
     assert_eq!(appended.value, Amount::ZERO);
     assert_eq!(
@@ -141,7 +135,7 @@ fn replay_mark_default_payload_is_the_documented_81_bytes() {
         "the ASCII domain tag prefixes the padding"
     );
     let tx = base_tx();
-    let outcome = replay_mark(&tx, &REPLAY_MARK_DEFAULT_PAYLOAD, &[]).unwrap();
+    let outcome = replay_mark(&tx, &REPLAY_MARK_DEFAULT_PAYLOAD).unwrap();
     let appended = outcome.transaction.output.last().unwrap();
     assert_eq!(appended.script_pubkey.len(), 84);
     // Above the 80-byte standardness limit: the warning fires.
@@ -155,8 +149,8 @@ fn replay_mark_default_payload_is_the_documented_81_bytes() {
 fn edits_are_pure() {
     let tx = base_tx();
     let raw = bitcoin::consensus::serialize(&tx);
-    let _ = add_op_return_with_value(&tx, b"data", Amount::ZERO, &[]).unwrap();
-    let _ = replay_mark(&tx, &REPLAY_MARK_DEFAULT_PAYLOAD, &[]).unwrap();
+    let _ = add_op_return_with_value(&tx, b"data", Amount::ZERO).unwrap();
+    let _ = replay_mark(&tx, &REPLAY_MARK_DEFAULT_PAYLOAD).unwrap();
     assert_eq!(bitcoin::consensus::serialize(&tx), raw);
 }
 
@@ -188,7 +182,7 @@ fn randomized_payloads_follow_the_minimal_push_rule(random_seed: u64) {
         .filter_map(|(fires, warning)| fires.then_some(warning))
         .collect();
         assert_eq!(warnings, expected_warnings);
-        let outcome = replay_mark(&tx, &data, &[]).unwrap();
+        let outcome = replay_mark(&tx, &data).unwrap();
         Transaction::consensus_decode(&mut Cursor::new(bitcoin::consensus::serialize(
             &outcome.transaction,
         )))

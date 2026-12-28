@@ -58,6 +58,7 @@ pub fn show(doc: &Document, panel: &str) {
         tab.set_tab_index(if active { 0 } else { -1 });
     }
     super::re_mask_secrets(doc);
+    crate::pages::re_mask_all_reveals(doc);
     super::refresh_session(doc);
     persist::save_seed_tab(panel);
 }

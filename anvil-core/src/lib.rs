@@ -27,6 +27,11 @@ pub use decode::{
     DecodeError, DecodeReport, InputReport, OutputReport, ScriptClass, classify, decode,
     decode_hex, parse_tx,
 };
+pub use edit::sighash::{
+    Commitment, CommitmentBreak, EditKind, InputSignatureReport, OutputEditShape, SigEra,
+    SighashBase, SighashKind, SignatureReport, SignatureVerdict, input_signature_kinds,
+    input_signatures, signature_verdicts,
+};
 pub use edit::{
     EditError, EditOutcome, EditReport, EditWarning, EditedField, InvalidatedInput,
     InvalidationReason, OP_RETURN_PUSH_MAX, OP_RETURN_STANDARD_PAYLOAD_MAX,

@@ -2,20 +2,27 @@
 //! and error cases.
 
 use super::{
-    EditError, EditOutcome, EditReport, EditedField, InvalidatedInput, InvalidationReason,
-    add_input, add_op_return_with_value, add_output, remove_input, remove_output, reorder_input,
+    EditError, EditOutcome, EditReport, InvalidatedInput, InvalidationReason, add_input,
+    add_op_return_with_value, add_output, remove_input, remove_output, reorder_input,
     reorder_output, replace_input, replace_output, set_locktime, set_sequence, set_version,
 };
 use crate::fixtures::COINBIN_MAINNET_UNSIGNED_HEX;
 use crate::test_util::{random_range, random_seed, random_transaction, rng_from};
 use bitcoin::absolute::LockTime;
 use bitcoin::blockdata::transaction::Version;
-use bitcoin::consensus::deserialize;
+use bitcoin::consensus::{Decodable, deserialize};
 use bitcoin::hashes::Hash;
 use bitcoin::hex::FromHex;
 use bitcoin::{Amount, OutPoint, ScriptBuf, Sequence, Transaction, TxIn, TxOut};
 use rstest::rstest;
 use strum::IntoEnumIterator;
+
+/// Decode one of the sighash module's real fixture transactions.
+fn fixture_tx(hex: &str) -> Transaction {
+    let bytes: Vec<u8> =
+        bitcoin::hex::FromHex::from_hex(hex.trim()).expect("a fixture hex decodes");
+    Transaction::consensus_decode(&mut bytes.as_slice()).expect("a fixture tx decodes")
+}
 
 fn base_tx() -> Transaction {
     deserialize::<Transaction>(&Vec::from_hex(COINBIN_MAINNET_UNSIGNED_HEX).unwrap()).unwrap()
@@ -138,19 +145,19 @@ enum Op {
 }
 
 impl Op {
-    fn apply(&self, tx: &Transaction, signed: &[usize]) -> Result<EditOutcome, EditError> {
+    fn apply(&self, tx: &Transaction) -> Result<EditOutcome, EditError> {
         match self {
-            Self::AddInput => add_input(tx, dummy_input(9), signed),
-            Self::RemoveInput => remove_input(tx, 0, signed),
-            Self::ReplaceInput => replace_input(tx, 0, dummy_input(9), signed),
-            Self::ReorderInput => reorder_input(tx, 0, 2, signed),
-            Self::AddOutput => add_output(tx, dummy_output(9), signed),
-            Self::RemoveOutput => remove_output(tx, 0, signed),
-            Self::ReplaceOutput => replace_output(tx, 0, dummy_output(9), signed),
-            Self::ReorderOutput => reorder_output(tx, 0, 2, signed),
-            Self::SetVersion => set_version(tx, Version::TWO, signed),
-            Self::SetLocktime => set_locktime(tx, LockTime::from_consensus(500), signed),
-            Self::SetSequence => set_sequence(tx, 1, Sequence::from_consensus(5), signed),
+            Self::AddInput => add_input(tx, dummy_input(9)),
+            Self::RemoveInput => remove_input(tx, 0),
+            Self::ReplaceInput => replace_input(tx, 0, dummy_input(9)),
+            Self::ReorderInput => reorder_input(tx, 0, 2),
+            Self::AddOutput => add_output(tx, dummy_output(9)),
+            Self::RemoveOutput => remove_output(tx, 0),
+            Self::ReplaceOutput => replace_output(tx, 0, dummy_output(9)),
+            Self::ReorderOutput => reorder_output(tx, 0, 2),
+            Self::SetVersion => set_version(tx, Version::TWO),
+            Self::SetLocktime => set_locktime(tx, LockTime::from_consensus(500)),
+            Self::SetSequence => set_sequence(tx, 1, Sequence::from_consensus(5)),
         }
     }
 }
@@ -162,7 +169,7 @@ impl Op {
 fn never_reorders_untouched_entries() {
     let tx = three_by_three();
     for op in Op::iter() {
-        let outcome = op.apply(&tx, &[]).unwrap();
+        let outcome = op.apply(&tx).unwrap();
         let edited = &outcome.transaction;
         assert!(
             deserialize::<Transaction>(&bitcoin::consensus::serialize(edited)).is_ok(),
@@ -243,143 +250,199 @@ fn never_reorders_untouched_entries() {
 #[test]
 fn reorder_moves_and_shifts() {
     let tx = three_by_three();
-    let outcome = reorder_input(&tx, 0, 2, &[]).unwrap();
+    let outcome = reorder_input(&tx, 0, 2).unwrap();
     assert_eq!(input_order(&outcome.transaction), vec![2, 3, 1]);
     assert_eq!(output_order(&outcome.transaction), output_order(&tx));
 
-    let outcome = reorder_output(&tx, 2, 0, &[]).unwrap();
+    let outcome = reorder_output(&tx, 2, 0).unwrap();
     assert_eq!(output_order(&outcome.transaction), vec![3, 1, 2]);
     assert_eq!(input_order(&outcome.transaction), input_order(&tx));
 
     // Same index is a valid no-op.
-    let outcome = reorder_input(&tx, 1, 1, &[]).unwrap();
+    let outcome = reorder_input(&tx, 1, 1).unwrap();
     assert_eq!(input_order(&outcome.transaction), input_order(&tx));
 }
 
-/// Signature invalidation table, pinned per spec section 8 semantics:
-/// every signature commits to the input vector's length and outpoint
-/// order (hashPrevouts / txIn serialization) and to the output
-/// serialization, so ANY set change -- add, remove, replace, or reorder
-/// on either side -- invalidates all tracked signatures.
+/// The signature invalidation table, pinned against the REAL BIP 143
+/// fixture transactions: the six-sighash witness carries all six DER
+/// sighash types on one input, so the matrix's cells are exercised with
+/// the chain's own signature bytes, not synthetic guesses.
 #[test]
 fn invalidation_table() {
-    let tx = three_by_three();
-    let signed = [0usize, 2];
+    use super::sighash::{CommitmentBreak, SighashBase, SignatureVerdict, signature_verdicts};
 
-    let outcome = replace_output(&tx, 1, dummy_output(7), &signed).unwrap();
+    let tx = fixture_tx(super::sighash::P2WSH_SIX_SIGHASH_BIP143);
+    let kinds = signature_verdicts(&tx, super::sighash::EditKind::VersionEdited)
+        .remove(0)
+        .signatures
+        .into_iter()
+        .map(|s| s.kind)
+        .collect::<Vec<_>>();
+    assert_eq!(kinds.len(), 6, "the fixture carries six signatures");
+
+    // An appended output: the ALL-like signatures break; NONE and
+    // SINGLE (with or without ANYONECANPAY) survive, and the survivors
+    // name what they commit to.
+    let outcome = add_output(&tx, dummy_output(7)).unwrap();
+    let verdicts = &outcome.report.signature_verdicts;
+    assert_eq!(verdicts.len(), 1, "only input 0 carries signatures");
+    assert_eq!(verdicts[0].input_index, 0);
+    let by_base = |b: SighashBase| {
+        verdicts[0]
+            .signatures
+            .iter()
+            .find(|s| s.kind.base == b)
+            .unwrap_or_else(|| panic!("missing kind {b:?}"))
+    };
     assert_eq!(
-        outcome.report,
-        EditReport {
-            invalidated_inputs: vec![
-                InvalidatedInput {
-                    index: 0,
-                    reason: InvalidationReason::OutputSetChanged
-                },
-                InvalidatedInput {
-                    index: 2,
-                    reason: InvalidationReason::OutputSetChanged
-                },
-            ],
-            warnings: vec![],
+        by_base(SighashBase::All).verdict,
+        SignatureVerdict::Invalidated {
+            reason: CommitmentBreak::OutputCommitmentChanged
         }
     );
-    for op in [
-        add_output(&tx, dummy_output(7), &signed).unwrap(),
-        remove_output(&tx, 1, &signed).unwrap(),
-    ] {
-        let indices: Vec<usize> = op
+    assert!(matches!(
+        by_base(SighashBase::None).verdict,
+        SignatureVerdict::Unaffected { .. }
+    ));
+    assert!(matches!(
+        by_base(SighashBase::Single).verdict,
+        SignatureVerdict::Unaffected { .. }
+    ));
+    // The coarse projection: input 0 appears as invalidated.
+    assert_eq!(
+        outcome.report.invalidated_inputs,
+        vec![InvalidatedInput {
+            index: 0,
+            reason: InvalidationReason::OutputSetChanged
+        }]
+    );
+
+    // A locktime edit breaks every signature in every era.
+    let outcome = set_locktime(&tx, LockTime::from_consensus(600)).unwrap();
+    assert!(
+        outcome
+            .report
+            .signature_verdicts
+            .iter()
+            .flat_map(|i| i.signatures.iter())
+            .all(|s| matches!(s.verdict, SignatureVerdict::Invalidated { .. })),
+        "locktime is committed by every sighash type and era"
+    );
+
+    // The edited input's own sequence breaks all six of its signatures.
+    let outcome = set_sequence(&tx, 0, Sequence::from_consensus(9)).unwrap();
+    assert!(outcome.report.signature_verdicts.len() == 1);
+    assert!(
+        outcome
+            .report
+            .signature_verdicts
+            .iter()
+            .flat_map(|i| i.signatures.iter())
+            .all(|s| matches!(s.verdict, SignatureVerdict::Invalidated { .. })),
+        "every sighash type commits to its own sequence"
+    );
+
+    // A version edit: the six-sighash fixture signs through a segwit
+    // v0 witness, whose preimage commits to nVersion - all six break.
+    let outcome = set_version(&tx, Version::ONE).unwrap();
+    let sigs = &outcome.report.signature_verdicts[0].signatures;
+    assert!(
+        sigs.iter()
+            .all(|s| matches!(s.verdict, SignatureVerdict::Invalidated { .. })),
+        "the fixture's signatures are all segwit v0-era: every one commits to the version"
+    );
+
+    // The legacy-era scriptSig signature breaks under a version edit
+    // too: the legacy preimage is the modified full serialization, and
+    // its first bytes ARE the version (Core interpreter.cpp).
+    let legacy_tx = fixture_tx(super::sighash::P2SH_P2WPKH_BIP143);
+    let outcome = set_version(&legacy_tx, Version::ONE).unwrap();
+    let legacy_report = outcome
+        .report
+        .signature_verdicts
+        .iter()
+        .find(|i| i.era == super::sighash::SigEra::Legacy)
+        .expect("the P2SH fixture carries a legacy scriptSig signature");
+    assert!(matches!(
+        legacy_report.signatures[0].verdict,
+        SignatureVerdict::Invalidated {
+            reason: CommitmentBreak::FieldChanged { field: "version" }
+        }
+    ));
+
+    // The segwit-era version edit breaks signatures: the P2WPKH
+    // fixture's witness signature commits to nVersion (BIP 143).
+    let segwit_tx = fixture_tx(super::sighash::P2WPKH_BIP143);
+    let outcome = set_version(&segwit_tx, Version::ONE).unwrap();
+    assert!(matches!(
+        outcome.report.signature_verdicts[0].signatures[0].verdict,
+        SignatureVerdict::Invalidated { .. }
+    ));
+
+    // An unsigned synthetic transaction: the report speaks about no
+    // signatures, because the serialization carries none.
+    let unsigned = three_by_three();
+    let outcome = add_output(&unsigned, dummy_output(7)).unwrap();
+    assert!(
+        outcome.report.signature_verdicts.is_empty(),
+        "an unsigned transaction carries no signatures to report"
+    );
+    assert!(outcome.report.invalidated_inputs.is_empty());
+}
+
+/// Field edits over the two-input BIP 143 P2SH-P2WPKH fixture: both
+/// inputs' signatures are detected (one legacy scriptSig, one witness)
+/// and both break under an input-set change. A same-index reorder
+/// changes no committed byte and reports nothing.
+#[test]
+fn field_edits_invalidate_detected_signatures() {
+    let tx = fixture_tx(super::sighash::P2SH_P2WPKH_BIP143);
+    assert_eq!(
+        tx.input.len(),
+        2,
+        "the fixture pins a two-input transaction"
+    );
+
+    let outcome = remove_input(&tx, 0).unwrap();
+    let indices: Vec<usize> = outcome
+        .report
+        .signature_verdicts
+        .iter()
+        .map(|entry| entry.input_index)
+        .collect();
+    assert_eq!(indices, vec![0, 1]);
+    assert!(
+        outcome
             .report
             .invalidated_inputs
             .iter()
-            .map(|entry| entry.index)
-            .collect();
-        assert_eq!(indices, vec![0, 2]);
-        assert!(
-            op.report
-                .invalidated_inputs
-                .iter()
-                .all(|entry| entry.reason == InvalidationReason::OutputSetChanged)
-        );
-    }
+            .all(|entry| entry.reason == InvalidationReason::InputSetChanged)
+    );
 
-    // Add/reorder are no different: the input vector they committed to
-    // (length, outpoint order) or the output serialization moved under
-    // every tracked signature. An identity reorder changes no bytes and
-    // reports nothing.
-    for (outcome, reason) in [
-        (
-            add_input(&tx, dummy_input(9), &signed).unwrap(),
-            InvalidationReason::InputSetChanged,
-        ),
-        (
-            reorder_input(&tx, 0, 2, &signed).unwrap(),
-            InvalidationReason::InputSetChanged,
-        ),
-        (
-            reorder_output(&tx, 0, 2, &signed).unwrap(),
-            InvalidationReason::OutputSetChanged,
-        ),
-    ] {
-        assert_eq!(
-            outcome.report.invalidated_inputs,
-            vec![
-                InvalidatedInput { index: 0, reason },
-                InvalidatedInput { index: 2, reason },
-            ]
-        );
-    }
+    let outcome = replace_input(&tx, 1, dummy_input(5)).unwrap();
     assert_eq!(
-        reorder_input(&tx, 1, 1, &signed).unwrap().report,
+        outcome.report.invalidated_inputs,
+        vec![
+            InvalidatedInput {
+                index: 0,
+                reason: InvalidationReason::InputSetChanged
+            },
+            InvalidatedInput {
+                index: 1,
+                reason: InvalidationReason::InputSetChanged
+            }
+        ]
+    );
+
+    let outcome = reorder_input(&tx, 1, 1).unwrap();
+    assert_eq!(
+        outcome.report,
         EditReport {
             invalidated_inputs: vec![],
+            signature_verdicts: vec![],
             warnings: vec![],
         }
     );
-    assert_eq!(
-        reorder_output(&tx, 1, 1, &signed).unwrap().report,
-        EditReport {
-            invalidated_inputs: vec![],
-            warnings: vec![],
-        }
-    );
-}
-
-/// Field and input-set edits invalidate all tracked signatures with their
-/// typed reasons.
-#[test]
-fn field_edits_invalidate_all() {
-    let tx = three_by_three();
-    let signed = [1usize, 2];
-    for (outcome, reason) in [
-        (
-            set_version(&tx, Version::TWO, &signed).unwrap(),
-            InvalidationReason::FieldEdited(EditedField::Version),
-        ),
-        (
-            set_locktime(&tx, LockTime::from_consensus(600), &signed).unwrap(),
-            InvalidationReason::FieldEdited(EditedField::LockTime),
-        ),
-        (
-            set_sequence(&tx, 0, Sequence::from_consensus(9), &signed).unwrap(),
-            InvalidationReason::FieldEdited(EditedField::Sequence),
-        ),
-        (
-            remove_input(&tx, 0, &signed).unwrap(),
-            InvalidationReason::InputSetChanged,
-        ),
-        (
-            replace_input(&tx, 0, dummy_input(5), &signed).unwrap(),
-            InvalidationReason::InputSetChanged,
-        ),
-    ] {
-        assert_eq!(
-            outcome.report.invalidated_inputs,
-            vec![
-                InvalidatedInput { index: 1, reason },
-                InvalidatedInput { index: 2, reason }
-            ]
-        );
-    }
 }
 
 /// Bad indices are typed errors, never panics.
@@ -387,25 +450,25 @@ fn field_edits_invalidate_all() {
 fn bad_indices_are_errors() {
     let tx = three_by_three();
     assert_eq!(
-        remove_input(&tx, 3, &[]),
+        remove_input(&tx, 3),
         Err(EditError::InputIndex {
             index: 3,
             input_count: 3
         })
     );
     assert_eq!(
-        replace_output(&tx, 3, dummy_output(1), &[]),
+        replace_output(&tx, 3, dummy_output(1)),
         Err(EditError::OutputIndex {
             index: 3,
             output_count: 3
         })
     );
     assert!(matches!(
-        reorder_input(&tx, 0, 5, &[]),
+        reorder_input(&tx, 0, 5),
         Err(EditError::InputIndex { .. })
     ));
     assert!(matches!(
-        set_sequence(&tx, 9, Sequence::MAX, &[]),
+        set_sequence(&tx, 9, Sequence::MAX),
         Err(EditError::InputIndex { .. })
     ));
 }
@@ -416,7 +479,7 @@ fn operations_are_pure() {
     let tx = three_by_three();
     let before = bitcoin::consensus::serialize(&tx);
     for op in Op::iter() {
-        let _ = op.apply(&tx, &[0]);
+        let _ = op.apply(&tx);
         assert_eq!(
             bitcoin::consensus::serialize(&tx),
             before,
@@ -448,7 +511,7 @@ fn randomized_ops_are_pure_and_decodable(random_seed: u64) {
         } else {
             three_by_three()
         };
-        let outcome = match op.apply(&target, &[0]) {
+        let outcome = match op.apply(&target) {
             Err(EditError::OutputSumAboveMaxMoney {
                 total_sats: _,
                 max_sats: _,
@@ -486,9 +549,9 @@ fn output_value_above_max_money_refused() {
         sats: above,
         max_sats: max_money_sats(),
     };
-    assert_eq!(add_output(&tx, output_with_sats(above), &[]), Err(expected));
+    assert_eq!(add_output(&tx, output_with_sats(above)), Err(expected));
     assert_eq!(
-        replace_output(&tx, 0, output_with_sats(above), &[]),
+        replace_output(&tx, 0, output_with_sats(above)),
         Err(expected)
     );
 }
@@ -500,10 +563,10 @@ fn output_value_above_max_money_refused() {
 fn output_value_exactly_max_money_accepted() {
     let tx = zero_outputs_tx();
     let cap = max_money_sats();
-    let outcome = replace_output(&tx, 0, output_with_sats(cap), &[]).unwrap();
+    let outcome = replace_output(&tx, 0, output_with_sats(cap)).unwrap();
     assert_eq!(outcome.transaction.output[0].value.to_sat(), cap);
 
-    let outcome = add_output(&outcome.transaction, output_with_sats(0), &[]).unwrap();
+    let outcome = add_output(&outcome.transaction, output_with_sats(0)).unwrap();
     assert_eq!(output_sum_sats(&outcome.transaction), u128::from(cap));
 }
 
@@ -515,22 +578,17 @@ fn output_sum_above_max_money_refused() {
     let cap = max_money_sats();
     let half_above = cap / 2 + 1;
     let tx = zero_outputs_tx();
-    let first = add_output(&tx, output_with_sats(half_above), &[]).unwrap();
+    let first = add_output(&tx, output_with_sats(half_above)).unwrap();
     assert_eq!(
-        add_output(&first.transaction, output_with_sats(half_above), &[]),
+        add_output(&first.transaction, output_with_sats(half_above)),
         Err(EditError::OutputSumAboveMaxMoney {
             total_sats: u128::from(cap) + 2,
             max_sats: u128::from(cap),
         })
     );
 
-    let split_first = add_output(&tx, output_with_sats(cap / 2), &[]).unwrap();
-    let split_both = add_output(
-        &split_first.transaction,
-        output_with_sats(cap - cap / 2),
-        &[],
-    )
-    .unwrap();
+    let split_first = add_output(&tx, output_with_sats(cap / 2)).unwrap();
+    let split_both = add_output(&split_first.transaction, output_with_sats(cap - cap / 2)).unwrap();
     assert_eq!(output_sum_sats(&split_both.transaction), u128::from(cap));
 }
 
@@ -541,7 +599,7 @@ fn op_return_value_above_max_money_refused() {
     let tx = zero_outputs_tx();
     let above = max_money_sats() + 1;
     assert_eq!(
-        add_op_return_with_value(&tx, &[0xa5; 80], Amount::from_sat(above), &[]),
+        add_op_return_with_value(&tx, &[0xa5; 80], Amount::from_sat(above)),
         Err(EditError::ValueAboveMaxMoney {
             sats: above,
             max_sats: max_money_sats(),
@@ -560,11 +618,11 @@ fn randomized_max_money_boundary(random_seed: u64) {
         let cap = max_money_sats();
         let first = random_range(&mut rng, 0..=cap);
         let tx = zero_outputs_tx();
-        let one = add_output(&tx, output_with_sats(first), &[]).unwrap();
-        let exact = add_output(&one.transaction, output_with_sats(cap - first), &[]).unwrap();
+        let one = add_output(&tx, output_with_sats(first)).unwrap();
+        let exact = add_output(&one.transaction, output_with_sats(cap - first)).unwrap();
         assert_eq!(output_sum_sats(&exact.transaction), u128::from(cap));
         // One sat above the remaining headroom: the per-output cap refuses
         // when first == 0, the sum cap otherwise.
-        assert!(add_output(&one.transaction, output_with_sats(cap - first + 1), &[]).is_err());
+        assert!(add_output(&one.transaction, output_with_sats(cap - first + 1)).is_err());
     }
 }

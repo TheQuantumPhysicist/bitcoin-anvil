@@ -153,7 +153,7 @@ pub fn clear_session_carry(doc: &Document) {
     sync_key_mode(doc);
 }
 
-/// The Seed Generation page's "Send this key to Sign" handoff (the
+/// The Seed tools page's "Send this key to Sign" handoff (the
 /// round-21 finding): the derived leaf's xprv, its full path, the
 /// address, and the profile id travel in the sign form's session-carry
 /// fields (`input[type=hidden]` marked `data-session-carry`: the same
@@ -400,7 +400,7 @@ fn authorize(doc: &Document, signing: bool) {
                 doc,
                 "sign",
                 "sign-key-mode-wif",
-                "Derive a key on Seed Generation and choose 'Send this key to Sign', or switch the key entry back to WIF.",
+                "Derive a key on Seed tools and choose 'Send this key to Sign', or switch the key entry back to WIF.",
                 &WasmError::msg("No derived key is carried in this session."),
             );
         }

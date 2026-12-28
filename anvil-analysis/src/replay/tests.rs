@@ -65,7 +65,7 @@ fn marked_candidate_carries_the_canonical_mark() {
     // canonical zero-value 81-byte OP_RETURN mark, built through the
     // replay-mark seam itself.
     let original = fixture_tx(COINBIN_MAINNET_UNSIGNED_HEX);
-    let marked = replay_mark(&original, &REPLAY_MARK_DEFAULT_PAYLOAD, &[])
+    let marked = replay_mark(&original, &REPLAY_MARK_DEFAULT_PAYLOAD)
         .expect("the mark appends one output")
         .transaction;
     let report = replay_exposure(&original, &marked, FIRST_PROFILE, SECOND_PROFILE);
@@ -92,7 +92,7 @@ fn custom_payload_is_an_other_mark() {
     // A zero-value OP_RETURN with a non-canonical payload is still a mark,
     // counted in the other-marks bucket.
     let original = fixture_tx(COINBIN_MAINNET_UNSIGNED_HEX);
-    let marked = replay_mark(&original, b"coinbin-test-18 custom mark", &[])
+    let marked = replay_mark(&original, b"coinbin-test-18 custom mark")
         .expect("the mark appends one output")
         .transaction;
     let report = replay_exposure(&original, &marked, FIRST_PROFILE, SECOND_PROFILE);
@@ -139,7 +139,6 @@ fn nonzero_op_return_is_not_a_mark() {
         &original,
         &REPLAY_MARK_DEFAULT_PAYLOAD,
         Amount::from_sat(1_000),
-        &[],
     )
     .expect("the output appends")
     .transaction;
@@ -158,7 +157,7 @@ fn removed_output_is_a_changed_relation() {
     // Dropping an output is neither identical nor an append: Changed, and
     // with no mark the pair stays replayable.
     let original = fixture_tx(COINBIN_MAINNET_UNSIGNED_HEX);
-    let candidate = remove_output(&original, 0, &[])
+    let candidate = remove_output(&original, 0)
         .expect("the fixture has an output to remove")
         .transaction;
     let report = replay_exposure(&original, &candidate, FIRST_PROFILE, SECOND_PROFILE);
@@ -171,7 +170,7 @@ fn mark_in_the_first_transaction_leaves_the_candidate_exposed() {
     // The mark protects the transaction that carries it: a candidate
     // WITHOUT the mark is replay-exposed even when the original was marked.
     let original = fixture_tx(COINBIN_MAINNET_UNSIGNED_HEX);
-    let marked = replay_mark(&original, &REPLAY_MARK_DEFAULT_PAYLOAD, &[])
+    let marked = replay_mark(&original, &REPLAY_MARK_DEFAULT_PAYLOAD)
         .expect("the mark appends one output")
         .transaction;
     let report = replay_exposure(&marked, &original, FIRST_PROFILE, SECOND_PROFILE);
@@ -243,7 +242,7 @@ fn randomized_marked_variant_is_always_marked(random_seed: u64) {
         let original = random_transaction(&mut rng, input_count, 1);
         let payload_len = random_range(&mut rng, 0..=80usize);
         let payload = random_bytes(&mut rng, payload_len);
-        let marked = replay_mark(&original, &payload, &[])
+        let marked = replay_mark(&original, &payload)
             .expect("the mark appends one output")
             .transaction;
         let report = replay_exposure(&original, &marked, FIRST_PROFILE, SECOND_PROFILE);
@@ -445,7 +444,7 @@ fn the_recipes_marked_tx_is_xbt_violated_and_bitcoin_satisfied() {
     // 83-byte OP_RETURN cap, Knots PR #359) and, on Bitcoin, at most a
     // standardness question (no consensus output-size rule exists there).
     let original = fixture_tx(COINBIN_MAINNET_UNSIGNED_HEX);
-    let marked = replay_mark(&original, &REPLAY_MARK_DEFAULT_PAYLOAD, &[])
+    let marked = replay_mark(&original, &REPLAY_MARK_DEFAULT_PAYLOAD)
         .expect("the mark appends one output")
         .transaction;
     let report = replay_exposure(&original, &marked, ChainProfile::Mainnet, ChainProfile::Xbt);
@@ -478,7 +477,7 @@ fn a_small_mark_stays_xbt_satisfied() {
     // A 19-byte payload makes a 21-byte OP_RETURN script, inside XBT's
     // 83-byte cap, so that mark alone does not break XBT replay.
     let original = fixture_tx(COINBIN_MAINNET_UNSIGNED_HEX);
-    let marked = replay_mark(&original, b"twenty-byte payload", &[])
+    let marked = replay_mark(&original, b"twenty-byte payload")
         .expect("the mark appends one output")
         .transaction;
     let report = replay_exposure(&original, &marked, ChainProfile::Mainnet, ChainProfile::Xbt);

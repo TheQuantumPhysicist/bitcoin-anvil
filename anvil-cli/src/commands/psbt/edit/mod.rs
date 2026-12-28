@@ -236,7 +236,7 @@ fn replace_input(
         .map_err(CliError::data)?
         .report;
     let outcome =
-        anvil_core::replace_input(&psbt.unsigned_tx, index, input, &[]).map_err(CliError::data)?;
+        anvil_core::replace_input(&psbt.unsigned_tx, index, input).map_err(CliError::data)?;
     let mut edited = psbt.clone();
     edited.unsigned_tx = outcome.transaction;
     // The one targeted write: the replaced input's own map entry.
@@ -269,8 +269,8 @@ fn replace_output(
     let report = anvil_psbt::remove_output(psbt, index)
         .map_err(CliError::data)?
         .report;
-    let outcome = anvil_core::replace_output(&psbt.unsigned_tx, index, output, &[])
-        .map_err(CliError::data)?;
+    let outcome =
+        anvil_core::replace_output(&psbt.unsigned_tx, index, output).map_err(CliError::data)?;
     let mut edited = psbt.clone();
     edited.unsigned_tx = outcome.transaction;
     // The one targeted write (see replace_input): the maps stay aligned by

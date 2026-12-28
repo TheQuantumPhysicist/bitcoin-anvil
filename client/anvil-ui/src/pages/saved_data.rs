@@ -15,7 +15,7 @@ use crate::dom::{element, listen};
 use crate::persist::DraftItem;
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, Ordering};
-use web_sys::{Document, HtmlButtonElement, HtmlElement, HtmlSelectElement};
+use web_sys::{Document, HtmlButtonElement, HtmlElement};
 
 /// The one empty-state sentence, rendered everywhere the storage
 /// holds no drafts: a fresh boot, a chain-profile change, and the
@@ -66,17 +66,15 @@ pub fn wire(doc: &Document) {
         listen(&clear, "click", move |_: web_sys::Event| {
             if ARMED.load(Ordering::Relaxed) {
                 // The confirm click: the claim is spent, the storage
-                // is erased, and the profile's own invalidation runs
-                // the same machinery a live chain-profile switch uses.
+                // is erased, and the shared reset clears every page's
+                // LIVE state in place (the profile rewinds to the boot
+                // default). The old dispatch of a fake change event
+                // was a no-op whenever Mainnet was already applied --
+                // the pages' drafts survived and the next edit
+                // re-persisted them.
                 ARMED.store(false, Ordering::Relaxed);
                 crate::persist::clear_saved();
-                let select = element::<HtmlSelectElement>(&doc_handle, "chain-profile");
-                select.set_value("Mainnet");
-                let init = web_sys::EventInit::new();
-                init.set_bubbles(true);
-                let change = web_sys::Event::new_with_event_init_dict("change", &init)
-                    .expect("a change event builds");
-                select.dispatch_event(&change).ok();
+                crate::nav::reset_after_storage_clear(&doc_handle);
                 button.set_text_content(Some(CLEAR_LABEL));
                 button.set_class_name("");
             } else {

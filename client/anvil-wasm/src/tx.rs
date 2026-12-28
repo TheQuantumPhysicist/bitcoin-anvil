@@ -91,6 +91,10 @@ fn prevout_row(label: String, spec: &Option<TxOutSpec>) -> Row {
 pub struct EditView {
     pub edited_tx_hex: String,
     pub invalidated_inputs: Vec<InvalidationRow>,
+    /// Per input, every signature the transaction actually carries,
+    /// with its verdict: broken signatures warn, surviving ones name
+    /// what they still commit to.
+    pub signature_verdicts: Vec<SignatureVerdictView>,
     pub warnings: Vec<String>,
 }
 
@@ -99,6 +103,16 @@ pub struct EditView {
 pub struct InvalidationRow {
     pub input: u64,
     pub reason: String,
+}
+
+/// One input's signatures and their per-signature verdicts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SignatureVerdictView {
+    pub input: u64,
+    /// The sighash preimage era the input signs under.
+    pub era: String,
+    /// One sentence per signature detected on the input.
+    pub signatures: Vec<String>,
 }
 
 fn edit_view(outcome: &anvil_core::EditOutcome) -> EditView {
@@ -113,12 +127,88 @@ fn edit_view(outcome: &anvil_core::EditOutcome) -> EditView {
                 reason: invalidation_sentence(&invalidated.reason),
             })
             .collect(),
+        signature_verdicts: outcome
+            .report
+            .signature_verdicts
+            .iter()
+            .map(|input_report| SignatureVerdictView {
+                input: widen(input_report.input_index),
+                era: era_name(input_report.era),
+                signatures: input_report
+                    .signatures
+                    .iter()
+                    .map(signature_sentence)
+                    .collect(),
+            })
+            .collect(),
         warnings: outcome
             .report
             .warnings
             .iter()
             .map(warning_sentence)
             .collect(),
+    }
+}
+
+/// The sighash preimage era's display name.
+fn era_name(era: anvil_core::SigEra) -> String {
+    match era {
+        anvil_core::SigEra::Legacy => "legacy".into(),
+        anvil_core::SigEra::SegwitV0 => "segwit v0".into(),
+        anvil_core::SigEra::Taproot => "taproot".into(),
+    }
+}
+
+/// The signature's sighash type as the flags' names (the type byte's
+/// own vocabulary: ALL, NONE, SINGLE, the ANYONECANPAY modifier,
+/// taproot's byteless DEFAULT).
+fn sighash_name(kind: anvil_core::SighashKind) -> String {
+    use anvil_core::SighashBase;
+    let base = match kind.base {
+        SighashBase::All => "SIGHASH_ALL",
+        SighashBase::None => "SIGHASH_NONE",
+        SighashBase::Single => "SIGHASH_SINGLE",
+        SighashBase::TaprootDefault => "SIGHASH_DEFAULT",
+    };
+    if kind.anyonecanpay {
+        format!("{base}|SIGHASH_ANYONECANPAY")
+    } else {
+        base.into()
+    }
+}
+
+/// One signature's verdict as one sentence: a break warns, a survivor
+/// names what it commits to (the user's order).
+fn signature_sentence(report: &anvil_core::SignatureReport) -> String {
+    use anvil_core::SignatureVerdict;
+    let name = sighash_name(report.kind);
+    match &report.verdict {
+        SignatureVerdict::Invalidated { reason } => {
+            format!(
+                "{name} signature NO LONGER COMMITS to the edited bytes: {}",
+                break_sentence(reason)
+            )
+        }
+        SignatureVerdict::Unaffected { commitment } => format!(
+            "{name} signature still commits to: {} ({}; {})",
+            commitment.outputs, commitment.inputs, commitment.also
+        ),
+    }
+}
+
+/// The break's reason as a fragment of the warning sentence.
+fn break_sentence(reason: &anvil_core::CommitmentBreak) -> String {
+    use anvil_core::CommitmentBreak;
+    match reason {
+        CommitmentBreak::OutputCommitmentChanged => {
+            "the outputs it commits to changed or moved".into()
+        }
+        CommitmentBreak::InputVectorChanged => "the input vector it commits to changed".into(),
+        CommitmentBreak::OwnOutpointChanged => "this input's own outpoint changed".into(),
+        CommitmentBreak::FieldChanged { field } => {
+            format!("the {field} field it commits to changed")
+        }
+        CommitmentBreak::OwnSequenceChanged => "this input's own sequence changed".into(),
     }
 }
 
@@ -152,26 +242,65 @@ fn warning_sentence(warning: &anvil_core::EditWarning) -> String {
         }
         anvil_core::EditWarning::NonstandardOpReturnPayload => "the OP_RETURN payload exceeds the 80-byte standardness limit; nodes may refuse to relay".into(),
         anvil_core::EditWarning::NonstandardBareMultisigKeys => "the bare multisig output has more than 3 keys; consensus-valid but nonstandard to relay".into(),
+        anvil_core::EditWarning::UnknownSignatureMaterial => {
+            "some input's signature material could not be read; the verdicts make no claim about it -- check in the signer".into()
+        }
     }
 }
 
 fn edit_report(outcome: &anvil_core::EditOutcome, what: &str) -> InspectionReport {
     let view = edit_view(outcome);
-    let (badge, conclusion) = if view.invalidated_inputs.is_empty() {
+    let any_broken = !view.invalidated_inputs.is_empty();
+    // The Unknown-material honesty: when the report carries the
+    // unknown-material warning, "no signatures" would be a false
+    // claim -- the badge names the silence.
+    let unknown_material = outcome.report.warnings.iter().any(|warning| match warning {
+        anvil_core::EditWarning::UnknownSignatureMaterial => true,
+        anvil_core::EditWarning::NonzeroOpReturnValue
+        | anvil_core::EditWarning::NonstandardOpReturnPayload
+        | anvil_core::EditWarning::NonstandardBareMultisigKeys => false,
+    });
+    let (badge, conclusion) = if !any_broken
+        && view.signature_verdicts.is_empty()
+        && !unknown_material
+    {
         (
             Badge::new(BadgeKind::Decoded, "Edited"),
-            format!("{what} applied cleanly."),
+            format!("{what} applied cleanly; the transaction carried no signatures."),
         )
-    } else {
+    } else if !any_broken && unknown_material {
+        (
+            Badge::new(BadgeKind::Decoded, "Edited, signature status unknown"),
+            format!(
+                "{what} applied; some input's signature material could not be read, so no verdict covers it. Check in the signer."
+            ),
+        )
+    } else if any_broken {
         (
             Badge::new(BadgeKind::Decoded, "Edited, signatures invalidated"),
             format!("{what} applied; existing signatures no longer commit to the edited bytes."),
+        )
+    } else {
+        (
+            Badge::new(BadgeKind::Decoded, "Edited, signatures unaffected"),
+            format!("{what} applied; the existing signatures still commit to what they signed."),
         )
     };
     let mut rows = vec![Row::hex(
         "Edited transaction (hex)",
         view.edited_tx_hex.clone(),
     )];
+    for verdicts in &view.signature_verdicts {
+        for (position, sentence) in verdicts.signatures.iter().enumerate() {
+            rows.push(Row::text(
+                format!(
+                    "Input #{} signature {} ({})",
+                    verdicts.input, position, verdicts.era
+                ),
+                sentence.clone(),
+            ));
+        }
+    }
     for invalidated in &view.invalidated_inputs {
         rows.push(Row::text(
             format!("Input #{} invalidated", invalidated.input),
@@ -181,6 +310,13 @@ fn edit_report(outcome: &anvil_core::EditOutcome, what: &str) -> InspectionRepor
     for warning in &view.warnings {
         rows.push(Row::text("Warning", warning.clone()));
     }
+    let reason = if any_broken {
+        "A signature commits to the bytes the edit changed, so those signatures are dead.".into()
+    } else if view.signature_verdicts.is_empty() {
+        "Nothing the edit touched was signed before it.".into()
+    } else {
+        "Every signature's sighash type commits to data the edit left alone; each names what it covers.".into()
+    };
     InspectionReport {
         heading: what.to_string(),
         badge,
@@ -188,16 +324,15 @@ fn edit_report(outcome: &anvil_core::EditOutcome, what: &str) -> InspectionRepor
         evidence: vec![],
         verdict: Verdict {
             conclusion,
-            reason: if view.invalidated_inputs.is_empty() {
-                "Nothing the edit touched was signed before it.".into()
-            } else {
-                "A signature commits to the bytes the edit changed, so those signatures are dead."
-                    .into()
-            },
+            reason,
             evidence: view
-                .invalidated_inputs
+                .signature_verdicts
                 .iter()
-                .map(|row| format!("input {}: {}", row.input, row.reason))
+                .flat_map(|row| {
+                    row.signatures
+                        .iter()
+                        .map(|s| format!("input {}: {s}", row.input))
+                })
                 .collect(),
             next_action: "Verify the edited transaction, then sign it again before broadcasting."
                 .into(),
@@ -446,7 +581,19 @@ fn parse_txin(
     let script_sig = ScriptBuf::from_hex(script_sig_hex).map_err(WasmError::rejected)?;
     let items: Result<Vec<Vec<u8>>, WasmError> = witness_items
         .iter()
-        .map(|item| Vec::from_hex(item).map_err(WasmError::rejected))
+        .enumerate()
+        .map(|(position, item)| {
+            // An empty cell decodes as a 0-byte element and would ride
+            // the transaction silently (spec 6: unexpected input is
+            // never silent corruption); the comma form cannot express
+            // an empty item, so it is refused with its position.
+            if item.trim().is_empty() {
+                return Err(WasmError::msg(format!(
+                    "the witness item at position {position} is empty; drop it from the list instead"
+                )));
+            }
+            Vec::from_hex(item).map_err(WasmError::rejected)
+        })
         .collect();
     let txid = previous_txid.parse().map_err(|_| {
         WasmError::msg(format!(
@@ -464,16 +611,11 @@ fn parse_txin(
     })
 }
 
-fn narrow_all(signed_indexes: &[u64]) -> Result<Vec<usize>, WasmError> {
-    signed_indexes.iter().map(|index| narrow(*index)).collect()
-}
-
 /// Adds an input. The added input carries no signature and must be
 /// signed later.
 pub fn tx_edit_add_input_typed(
     tx_hex: &str,
     spec: &InputSpec,
-    signed_indexes: &[u64],
 ) -> Result<anvil_core::EditOutcome, WasmError> {
     let tx = parse_tx_hex(tx_hex)?;
     let input = parse_txin(
@@ -483,17 +625,16 @@ pub fn tx_edit_add_input_typed(
         spec.sequence,
         &spec.witness_items,
     )?;
-    add_input(&tx, input, &narrow_all(signed_indexes)?).map_err(WasmError::rejected)
+    add_input(&tx, input).map_err(WasmError::rejected)
 }
 
 /// Removes the input at `index`.
 pub fn tx_edit_remove_input_typed(
     tx_hex: &str,
     index: u64,
-    signed_indexes: &[u64],
 ) -> Result<anvil_core::EditOutcome, WasmError> {
     let tx = parse_tx_hex(tx_hex)?;
-    remove_input(&tx, narrow(index)?, &narrow_all(signed_indexes)?).map_err(WasmError::rejected)
+    remove_input(&tx, narrow(index)?).map_err(WasmError::rejected)
 }
 
 /// Replaces the input at `index` in place.
@@ -501,7 +642,6 @@ pub fn tx_edit_replace_input_typed(
     tx_hex: &str,
     index: u64,
     spec: &InputSpec,
-    signed_indexes: &[u64],
 ) -> Result<anvil_core::EditOutcome, WasmError> {
     let tx = parse_tx_hex(tx_hex)?;
     let input = parse_txin(
@@ -511,8 +651,7 @@ pub fn tx_edit_replace_input_typed(
         spec.sequence,
         &spec.witness_items,
     )?;
-    replace_input(&tx, narrow(index)?, input, &narrow_all(signed_indexes)?)
-        .map_err(WasmError::rejected)
+    replace_input(&tx, narrow(index)?, input).map_err(WasmError::rejected)
 }
 
 /// Moves input `from` to position `to`.
@@ -520,16 +659,9 @@ pub fn tx_edit_reorder_input_typed(
     tx_hex: &str,
     from: u64,
     to: u64,
-    signed_indexes: &[u64],
 ) -> Result<anvil_core::EditOutcome, WasmError> {
     let tx = parse_tx_hex(tx_hex)?;
-    reorder_input(
-        &tx,
-        narrow(from)?,
-        narrow(to)?,
-        &narrow_all(signed_indexes)?,
-    )
-    .map_err(WasmError::rejected)
+    reorder_input(&tx, narrow(from)?, narrow(to)?).map_err(WasmError::rejected)
 }
 
 /// Appends an output paying a raw scriptPubKey.
@@ -537,7 +669,6 @@ pub fn tx_edit_add_output_typed(
     tx_hex: &str,
     value_sats: u64,
     script_pubkey_hex: &str,
-    signed_indexes: &[u64],
 ) -> Result<anvil_core::EditOutcome, WasmError> {
     let tx = parse_tx_hex(tx_hex)?;
     let script_pubkey = ScriptBuf::from_hex(script_pubkey_hex).map_err(WasmError::rejected)?;
@@ -547,7 +678,6 @@ pub fn tx_edit_add_output_typed(
             value: Amount::from_sat(value_sats),
             script_pubkey,
         },
-        &narrow_all(signed_indexes)?,
     )
     .map_err(WasmError::rejected)
 }
@@ -556,10 +686,9 @@ pub fn tx_edit_add_output_typed(
 pub fn tx_edit_remove_output_typed(
     tx_hex: &str,
     index: u64,
-    signed_indexes: &[u64],
 ) -> Result<anvil_core::EditOutcome, WasmError> {
     let tx = parse_tx_hex(tx_hex)?;
-    remove_output(&tx, narrow(index)?, &narrow_all(signed_indexes)?).map_err(WasmError::rejected)
+    remove_output(&tx, narrow(index)?).map_err(WasmError::rejected)
 }
 
 /// Replaces the output at `index` in place.
@@ -568,7 +697,6 @@ pub fn tx_edit_replace_output_typed(
     index: u64,
     value_sats: u64,
     script_pubkey_hex: &str,
-    signed_indexes: &[u64],
 ) -> Result<anvil_core::EditOutcome, WasmError> {
     let tx = parse_tx_hex(tx_hex)?;
     let script_pubkey = ScriptBuf::from_hex(script_pubkey_hex).map_err(WasmError::rejected)?;
@@ -579,7 +707,6 @@ pub fn tx_edit_replace_output_typed(
             value: Amount::from_sat(value_sats),
             script_pubkey,
         },
-        &narrow_all(signed_indexes)?,
     )
     .map_err(WasmError::rejected)
 }
@@ -589,41 +716,28 @@ pub fn tx_edit_reorder_output_typed(
     tx_hex: &str,
     from: u64,
     to: u64,
-    signed_indexes: &[u64],
 ) -> Result<anvil_core::EditOutcome, WasmError> {
     let tx = parse_tx_hex(tx_hex)?;
-    reorder_output(
-        &tx,
-        narrow(from)?,
-        narrow(to)?,
-        &narrow_all(signed_indexes)?,
-    )
-    .map_err(WasmError::rejected)
+    reorder_output(&tx, narrow(from)?, narrow(to)?).map_err(WasmError::rejected)
 }
 
 /// Sets the transaction version.
 pub fn tx_edit_set_version_typed(
     tx_hex: &str,
     version: i32,
-    signed_indexes: &[u64],
 ) -> Result<anvil_core::EditOutcome, WasmError> {
     let tx = parse_tx_hex(tx_hex)?;
-    set_version(&tx, Version(version), &narrow_all(signed_indexes)?).map_err(WasmError::rejected)
+    set_version(&tx, Version(version)).map_err(WasmError::rejected)
 }
 
 /// Sets the locktime (consensus form: height below 500000000, else time).
 pub fn tx_edit_set_locktime_typed(
     tx_hex: &str,
     locktime: u32,
-    signed_indexes: &[u64],
 ) -> Result<anvil_core::EditOutcome, WasmError> {
     let tx = parse_tx_hex(tx_hex)?;
-    set_locktime(
-        &tx,
-        bitcoin::absolute::LockTime::from_consensus(locktime),
-        &narrow_all(signed_indexes)?,
-    )
-    .map_err(WasmError::rejected)
+    set_locktime(&tx, bitcoin::absolute::LockTime::from_consensus(locktime))
+        .map_err(WasmError::rejected)
 }
 
 /// Sets the sequence of the input at `index`.
@@ -631,16 +745,10 @@ pub fn tx_edit_set_sequence_typed(
     tx_hex: &str,
     index: u64,
     sequence: u32,
-    signed_indexes: &[u64],
 ) -> Result<anvil_core::EditOutcome, WasmError> {
     let tx = parse_tx_hex(tx_hex)?;
-    set_sequence(
-        &tx,
-        narrow(index)?,
-        Sequence::from_consensus(sequence),
-        &narrow_all(signed_indexes)?,
-    )
-    .map_err(WasmError::rejected)
+    set_sequence(&tx, narrow(index)?, Sequence::from_consensus(sequence))
+        .map_err(WasmError::rejected)
 }
 
 /// The replay mark's payload: exactly one recipe (an enum, so an
@@ -660,7 +768,6 @@ pub enum MarkPayload {
 pub fn tx_replay_mark_typed(
     tx_hex: &str,
     payload: &MarkPayload,
-    signed_indexes: &[u64],
 ) -> Result<anvil_core::EditOutcome, WasmError> {
     let tx = parse_tx_hex(tx_hex)?;
     let data: Vec<u8> = match payload {
@@ -668,7 +775,7 @@ pub fn tx_replay_mark_typed(
         MarkPayload::Message(message) => message.as_bytes().to_vec(),
         MarkPayload::Default => anvil_core::REPLAY_MARK_DEFAULT_PAYLOAD.to_vec(),
     };
-    replay_mark(&tx, &data, &narrow_all(signed_indexes)?).map_err(WasmError::rejected)
+    replay_mark(&tx, &data).map_err(WasmError::rejected)
 }
 
 // --- report formation (pure; the UI renders these verbatim) ---------------

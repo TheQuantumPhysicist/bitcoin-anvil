@@ -17,7 +17,9 @@
 //!   (decode is not validation).
 
 mod op_return;
+pub mod sighash;
 
+use crate::validity::{SignatureLayer, SignatureStatus};
 use bitcoin::absolute::LockTime;
 use bitcoin::blockdata::transaction::Version;
 use bitcoin::{Amount, Sequence, Transaction, TxIn, TxOut};
@@ -38,20 +40,60 @@ pub struct EditOutcome {
     pub report: EditReport,
 }
 
-/// Which tracked input signatures an edit invalidated, with reasons.
+/// What an edit did to the signatures the transaction actually carries.
 ///
-/// "Tracked" means the caller supplied the indices of inputs that currently
-/// carry signatures. The report never claims a signature is valid; it only
-/// names which tracked signatures an edit destroyed or committed over.
+/// The signatures are detected from the transaction's own serialization
+/// (the scriptSig pushes and the witness items), so the report speaks about
+/// signatures that exist, with their sighash types read from the chain
+/// bytes. The report never claims a surviving signature is valid; it names
+/// what each one commits to and what the edit changed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct EditReport {
-    /// Tracked inputs whose signatures the edit invalidated.
+    /// Tracked inputs whose signatures the edit invalidated: the coarse
+    /// projection of `signature_verdicts` (one entry per input with at
+    /// least one broken signature -- the conservative direction).
     pub invalidated_inputs: Vec<InvalidatedInput>,
+    /// Per input, every detected signature with its verdict (the user's
+    /// order: warn when a signature breaks; when it survives, say what it
+    /// commits to).
+    pub signature_verdicts: Vec<sighash::InputSignatureReport>,
     /// Warnings the caller must surface (spec section 9: a nonzero value on
     /// an unspendable output cannot be recovered; a payload above a
     /// standardness limit is non-standard to relay). Empty unless the op
     /// constructs an output whose shape raises one.
     pub warnings: Vec<EditWarning>,
+}
+
+impl EditReport {
+    /// The report of an edit that changed nothing any signature commits
+    /// to (a same-index reorder).
+    fn empty() -> EditReport {
+        EditReport {
+            invalidated_inputs: Vec::new(),
+            signature_verdicts: Vec::new(),
+            warnings: Vec::new(),
+        }
+    }
+
+    /// The honesty boundary scan: the detector reads DER pushes and
+    /// witness items; material it cannot interpret (the validity
+    /// layer's Unknown) gets NO verdict. The warning makes a report
+    /// honest about that silence instead of a false "no signatures"
+    /// -- every edit report carries it, including a composed edit
+    /// whose verdict section starts empty.
+    pub fn unknown_material_warnings(tx: &Transaction) -> Vec<EditWarning> {
+        let mut warnings = Vec::new();
+        let raw = bitcoin::consensus::serialize(tx);
+        if let SignatureLayer::PerInput(statuses) = &crate::validity(&raw).signatures
+            && statuses.iter().any(|status| match status {
+                SignatureStatus::Unknown { reason: _ } => true,
+                SignatureStatus::Signed { evidence: _ } | SignatureStatus::Unsigned => false,
+            })
+        {
+            warnings.push(EditWarning::UnknownSignatureMaterial);
+        }
+        warnings
+    }
 }
 
 /// Non-fatal conditions an edit must surface (spec section 9: warn, never
@@ -70,12 +112,17 @@ pub enum EditWarning {
     /// A bare multisig output with more than 3 keys: consensus-valid, but
     /// standard relay policy rejects the output class above 3 keys.
     NonstandardBareMultisigKeys,
+    /// An input's signature material could not be read (the validity
+    /// layer's Unknown: scriptSig material that is not push-only).
+    /// The signature verdicts make no claim about such an input, and
+    /// this warning says so instead of a silent false "no signatures".
+    UnknownSignatureMaterial,
 }
 
-/// One tracked input's invalidated signature and why.
+/// One input whose detected signatures the edit invalidated, and why.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct InvalidatedInput {
-    /// Index of the input whose tracked signature was invalidated.
+    /// Index of the input whose signatures were invalidated.
     pub index: usize,
     /// Why the edit invalidated it.
     pub reason: InvalidationReason,
@@ -178,17 +225,18 @@ pub enum EditError {
 /// inputs' own fields are untouched.
 ///
 /// Pure function. The added input must later be signed.
-pub fn add_input(
-    tx: &Transaction,
-    input: TxIn,
-    signed: &[usize],
-) -> Result<EditOutcome, EditError> {
+pub fn add_input(tx: &Transaction, input: TxIn) -> Result<EditOutcome, EditError> {
     let mut edited = tx.clone();
     edited.input.push(input);
     validate_edited(&edited);
     Ok(EditOutcome {
         transaction: edited,
-        report: report(InvalidationScope::InputSet, signed),
+        report: report_for(
+            tx,
+            sighash::EditKind::InputSetEdited {
+                changed_outpoint_index: None,
+            },
+        ),
     })
 }
 
@@ -196,11 +244,7 @@ pub fn add_input(
 /// surviving inputs: the input vector they committed to is gone.
 ///
 /// Pure function.
-pub fn remove_input(
-    tx: &Transaction,
-    index: usize,
-    signed: &[usize],
-) -> Result<EditOutcome, EditError> {
+pub fn remove_input(tx: &Transaction, index: usize) -> Result<EditOutcome, EditError> {
     let count = tx.input.len();
     if index >= count {
         return Err(EditError::InputIndex {
@@ -213,7 +257,14 @@ pub fn remove_input(
     validate_edited(&edited);
     Ok(EditOutcome {
         transaction: edited,
-        report: report(InvalidationScope::InputSet, signed),
+        // The removed input's own signatures die with it: their
+        // outpoint no longer exists in the transaction.
+        report: report_for(
+            tx,
+            sighash::EditKind::InputSetEdited {
+                changed_outpoint_index: Some(index),
+            },
+        ),
     })
 }
 
@@ -225,7 +276,6 @@ pub fn replace_input(
     tx: &Transaction,
     index: usize,
     input: TxIn,
-    signed: &[usize],
 ) -> Result<EditOutcome, EditError> {
     let count = tx.input.len();
     if index >= count {
@@ -239,7 +289,12 @@ pub fn replace_input(
     validate_edited(&edited);
     Ok(EditOutcome {
         transaction: edited,
-        report: report(InvalidationScope::InputSet, signed),
+        report: report_for(
+            tx,
+            sighash::EditKind::InputSetEdited {
+                changed_outpoint_index: Some(index),
+            },
+        ),
     })
 }
 
@@ -252,12 +307,7 @@ pub fn replace_input(
 /// report names them; the user may accept them knowingly. A same-index
 /// reorder changes no byte and reports nothing. Pure function; other
 /// inputs keep their relative order.
-pub fn reorder_input(
-    tx: &Transaction,
-    from: usize,
-    to: usize,
-    signed: &[usize],
-) -> Result<EditOutcome, EditError> {
+pub fn reorder_input(tx: &Transaction, from: usize, to: usize) -> Result<EditOutcome, EditError> {
     let count = tx.input.len();
     if from >= count || to >= count {
         return Err(EditError::InputIndex {
@@ -269,14 +319,19 @@ pub fn reorder_input(
     let moved = edited.input.remove(from);
     edited.input.insert(to, moved);
     validate_edited(&edited);
-    let scope = if from == to {
-        InvalidationScope::None
+    let report = if from == to {
+        EditReport::empty()
     } else {
-        InvalidationScope::InputSet
+        report_for(
+            tx,
+            sighash::EditKind::InputSetEdited {
+                changed_outpoint_index: None,
+            },
+        )
     };
     Ok(EditOutcome {
         transaction: edited,
-        report: report(scope, signed),
+        report,
     })
 }
 
@@ -286,11 +341,7 @@ pub fn reorder_input(
 /// refused.
 ///
 /// Pure function.
-pub fn add_output(
-    tx: &Transaction,
-    output: TxOut,
-    signed: &[usize],
-) -> Result<EditOutcome, EditError> {
+pub fn add_output(tx: &Transaction, output: TxOut) -> Result<EditOutcome, EditError> {
     checked_output_value(output.value)?;
     let mut edited = tx.clone();
     edited.output.push(output);
@@ -298,18 +349,19 @@ pub fn add_output(
     validate_edited(&edited);
     Ok(EditOutcome {
         transaction: edited,
-        report: report(InvalidationScope::OutputSet, signed),
+        report: report_for(
+            tx,
+            sighash::EditKind::OutputsEdited {
+                shape: sighash::OutputEditShape::Appended,
+            },
+        ),
     })
 }
 
 /// Remove the output at `index`. Invalidates all tracked signatures.
 ///
 /// Pure function.
-pub fn remove_output(
-    tx: &Transaction,
-    index: usize,
-    signed: &[usize],
-) -> Result<EditOutcome, EditError> {
+pub fn remove_output(tx: &Transaction, index: usize) -> Result<EditOutcome, EditError> {
     let count = tx.output.len();
     if index >= count {
         return Err(EditError::OutputIndex {
@@ -322,7 +374,12 @@ pub fn remove_output(
     validate_edited(&edited);
     Ok(EditOutcome {
         transaction: edited,
-        report: report(InvalidationScope::OutputSet, signed),
+        report: report_for(
+            tx,
+            sighash::EditKind::OutputsEdited {
+                shape: sighash::OutputEditShape::OutputSetReshaped,
+            },
+        ),
     })
 }
 
@@ -335,7 +392,6 @@ pub fn replace_output(
     tx: &Transaction,
     index: usize,
     output: TxOut,
-    signed: &[usize],
 ) -> Result<EditOutcome, EditError> {
     let count = tx.output.len();
     if index >= count {
@@ -351,7 +407,12 @@ pub fn replace_output(
     validate_edited(&edited);
     Ok(EditOutcome {
         transaction: edited,
-        report: report(InvalidationScope::OutputSet, signed),
+        report: report_for(
+            tx,
+            sighash::EditKind::OutputsEdited {
+                shape: sighash::OutputEditShape::OutputSetReshaped,
+            },
+        ),
     })
 }
 
@@ -362,12 +423,7 @@ pub fn replace_output(
 /// serialization, so the move invalidates all tracked signatures and the
 /// report names them. A same-index reorder changes no byte and reports
 /// nothing. Pure function; other outputs keep their relative order.
-pub fn reorder_output(
-    tx: &Transaction,
-    from: usize,
-    to: usize,
-    signed: &[usize],
-) -> Result<EditOutcome, EditError> {
+pub fn reorder_output(tx: &Transaction, from: usize, to: usize) -> Result<EditOutcome, EditError> {
     let count = tx.output.len();
     if from >= count || to >= count {
         return Err(EditError::OutputIndex {
@@ -379,14 +435,19 @@ pub fn reorder_output(
     let moved = edited.output.remove(from);
     edited.output.insert(to, moved);
     validate_edited(&edited);
-    let scope = if from == to {
-        InvalidationScope::None
+    let report = if from == to {
+        EditReport::empty()
     } else {
-        InvalidationScope::OutputSet
+        report_for(
+            tx,
+            sighash::EditKind::OutputsEdited {
+                shape: sighash::OutputEditShape::OutputSetReshaped,
+            },
+        )
     };
     Ok(EditOutcome {
         transaction: edited,
-        report: report(scope, signed),
+        report,
     })
 }
 
@@ -395,17 +456,13 @@ pub fn reorder_output(
 /// are reported conservatively).
 ///
 /// Pure function.
-pub fn set_version(
-    tx: &Transaction,
-    version: Version,
-    signed: &[usize],
-) -> Result<EditOutcome, EditError> {
+pub fn set_version(tx: &Transaction, version: Version) -> Result<EditOutcome, EditError> {
     let mut edited = tx.clone();
     edited.version = version;
     validate_edited(&edited);
     Ok(EditOutcome {
         transaction: edited,
-        report: report(InvalidationScope::Field(EditedField::Version), signed),
+        report: report_for(tx, sighash::EditKind::VersionEdited),
     })
 }
 
@@ -414,17 +471,13 @@ pub fn set_version(
 /// reported conservatively).
 ///
 /// Pure function.
-pub fn set_locktime(
-    tx: &Transaction,
-    lock_time: LockTime,
-    signed: &[usize],
-) -> Result<EditOutcome, EditError> {
+pub fn set_locktime(tx: &Transaction, lock_time: LockTime) -> Result<EditOutcome, EditError> {
     let mut edited = tx.clone();
     edited.lock_time = lock_time;
     validate_edited(&edited);
     Ok(EditOutcome {
         transaction: edited,
-        report: report(InvalidationScope::Field(EditedField::LockTime), signed),
+        report: report_for(tx, sighash::EditKind::LockTimeEdited),
     })
 }
 
@@ -436,7 +489,6 @@ pub fn set_sequence(
     tx: &Transaction,
     index: usize,
     sequence: Sequence,
-    signed: &[usize],
 ) -> Result<EditOutcome, EditError> {
     let count = tx.input.len();
     if index >= count {
@@ -450,54 +502,76 @@ pub fn set_sequence(
     validate_edited(&edited);
     Ok(EditOutcome {
         transaction: edited,
-        report: report(InvalidationScope::Field(EditedField::Sequence), signed),
+        report: report_for(
+            tx,
+            sighash::EditKind::SequenceEdited {
+                edited_index: index,
+            },
+        ),
     })
 }
 
-/// Which tracked signatures an invalidation scope covers.
-enum InvalidationScope {
-    /// No tracked signature is invalidated.
-    None,
-    /// All tracked signatures: the output set changed.
-    OutputSet,
-    /// All tracked signatures: the input set changed.
-    InputSet,
-    /// All tracked signatures: a committed field changed.
-    Field(EditedField),
-}
-
-/// Build the report for one scope over the tracked signed inputs.
-fn report(scope: InvalidationScope, signed: &[usize]) -> EditReport {
-    let invalidated_inputs = match scope {
-        InvalidationScope::None => Vec::new(),
-        InvalidationScope::OutputSet => signed
-            .iter()
-            .copied()
-            .map(|index| InvalidatedInput {
-                index,
-                reason: InvalidationReason::OutputSetChanged,
-            })
-            .collect(),
-        InvalidationScope::InputSet => signed
-            .iter()
-            .copied()
-            .map(|index| InvalidatedInput {
-                index,
-                reason: InvalidationReason::InputSetChanged,
-            })
-            .collect(),
-        InvalidationScope::Field(field) => signed
-            .iter()
-            .copied()
-            .map(|index| InvalidatedInput {
-                index,
-                reason: InvalidationReason::FieldEdited(field),
-            })
-            .collect(),
-    };
+/// Build the report for one edit kind over the transaction BEFORE the
+/// edit: the signatures are detected from that serialization, each gets
+/// its verdict from the matrix, and the coarse `invalidated_inputs` is
+/// the projection of the inputs with at least one broken signature.
+fn report_for(tx: &Transaction, edit: sighash::EditKind) -> EditReport {
+    let signature_verdicts = sighash::signature_verdicts(tx, edit);
+    let mut invalidated_inputs = Vec::new();
+    for input_report in &signature_verdicts {
+        let first_broken =
+            input_report
+                .signatures
+                .iter()
+                .find_map(|signature| match &signature.verdict {
+                    sighash::SignatureVerdict::Invalidated { reason } => {
+                        Some(coarse_reason(reason))
+                    }
+                    sighash::SignatureVerdict::Unaffected { commitment: _ } => None,
+                });
+        if let Some(reason) = first_broken {
+            invalidated_inputs.push(InvalidatedInput {
+                index: input_report.input_index,
+                reason,
+            });
+        }
+    }
+    // The honesty boundary: the detector reads DER pushes and witness
+    // items; material it cannot interpret (the validity layer's
+    // Unknown) gets NO verdict. The warning makes the report honest
+    // about that silence instead of a false "no signatures".
     EditReport {
         invalidated_inputs,
-        warnings: Vec::new(),
+        signature_verdicts,
+        warnings: EditReport::unknown_material_warnings(tx),
+    }
+}
+
+/// The coarse vocabulary mapped from one fine-grained break. No era
+/// parameter: every mapping is era-independent (every era's preimage
+/// serializes the version and the lock time, and the output/input-set
+/// and own-sequence breaks read the same in all three).
+fn coarse_reason(reason: &sighash::CommitmentBreak) -> InvalidationReason {
+    match reason {
+        sighash::CommitmentBreak::OutputCommitmentChanged => InvalidationReason::OutputSetChanged,
+        sighash::CommitmentBreak::InputVectorChanged
+        | sighash::CommitmentBreak::OwnOutpointChanged => InvalidationReason::InputSetChanged,
+        sighash::CommitmentBreak::OwnSequenceChanged => {
+            InvalidationReason::FieldEdited(EditedField::Sequence)
+        }
+        sighash::CommitmentBreak::FieldChanged { field: "locktime" } => {
+            InvalidationReason::FieldEdited(EditedField::LockTime)
+        }
+        // Every era's preimage serializes the version, so the version
+        // edit's coarse reason needs no era distinction.
+        sighash::CommitmentBreak::FieldChanged { field: "version" } => {
+            InvalidationReason::FieldEdited(EditedField::Version)
+        }
+        // A FieldChanged reason is only ever built with these two
+        // field names; the match stays exhaustive by construction.
+        sighash::CommitmentBreak::FieldChanged { field: _ } => {
+            unreachable!("FieldChanged is only built for the version and the locktime fields")
+        }
     }
 }
 

@@ -87,8 +87,9 @@ const LOAD_DESTINATION: &str = "1AnvilFixtureDestination0000000000";
 const INPUT_TXID_STAND_IN: &str =
     "1111111111111111111111111111111111111111111111111111111111111111";
 
-/// The pages, in nav order (the screenshot sweeps): the twelve
-/// sections the permanent nav lists.
+/// The pages, in section order (the screenshot sweeps; the nav's
+/// own header order differs -- its first entry is Seed tools): the
+/// twelve sections the permanent nav lists.
 const PAGES: [&str; 12] = [
     "open-wallet",
     "seed-gen",
@@ -1601,7 +1602,6 @@ async fn replay_and_drafts(page: &Page) -> Result<()> {
         "verify-data-secret",
         "seed-import-words",
         "seed-passphrase",
-        "seed-passphrase-applied",
         // The seed workbench's four-tab secrets (the mnemonic's
         // reveal pair, the applied passphrase carry, the hex paste of
         // user randomness, the BIP 39 seed hex, the root key, the
@@ -1936,6 +1936,130 @@ async fn tx_loader_secret_legs(page: &Page) -> Result<()> {
     println!(
         "[ok] tx_loader_wif_boot_purge: the pre-fix stored WIF under the loader's key is purged at boot, the note names the purge once"
     );
+    Ok(())
+}
+
+/// The generic reveal: every password field's data-reveal-for button
+/// toggles its mask (the label Reveal/Hide), and the revealed secret
+/// never survives a navigation (the global re-mask sweep) nor a seed
+/// tab switch (the passphrase's only re-mask path).
+async fn secret_reveal_legs(page: &Page) -> Result<()> {
+    // The Sign page's WIF: reveal, then navigate away and back.
+    click_id(page, "nav-sign").await?;
+    click_id(page, "sign-wif-reveal").await?;
+    wait_until_js(
+        page,
+        "the WIF reveal shows",
+        r#"(() => {
+            const input = document.getElementById('sign-wif');
+            const button = document.querySelector('button[data-reveal-for="sign-wif"]');
+            return String(input.type === 'text' && button.textContent === 'Hide');
+        })()"#,
+        Duration::from_secs(30),
+    )
+    .await?;
+    click_id(page, "nav-verify").await?;
+    wait_until_js(
+        page,
+        "the WIF re-masks on navigation",
+        r#"(() => {
+            const input = document.getElementById('sign-wif');
+            const button = document.querySelector('button[data-reveal-for="sign-wif"]');
+            return String(input.type === 'password' && button.textContent === 'Reveal');
+        })()"#,
+        Duration::from_secs(30),
+    )
+    .await?;
+    // The passphrase: the reveal survives within the seed page only
+    // until a tab switch re-masks it.
+    click_id(page, "nav-seed-gen").await?;
+    click_id(page, "seed-passphrase-reveal").await?;
+    wait_until_js(
+        page,
+        "the passphrase reveal shows",
+        r#"String(document.getElementById('seed-passphrase').type === 'text')"#,
+        Duration::from_secs(30),
+    )
+    .await?;
+    click_id(page, "seed-tab-root-keys").await?;
+    wait_until_js(
+        page,
+        "the passphrase re-masks on the tab switch",
+        r#"String(document.getElementById('seed-passphrase').type === 'password' && document.querySelector('button[data-reveal-for=\"seed-passphrase\"]').textContent === 'Reveal')"#,
+        Duration::from_secs(30),
+    )
+    .await?;
+    println!("[ok] secret reveals: every password field's button toggles its mask; a revealed secret re-masks on navigation and on the seed tab switch");
+    Ok(())
+}
+
+/// The load box keeps the user's paste across a reload: the paste
+/// (either form -- here a raw transaction's hex) stores under the
+/// box's own key when it parses as public material, and the boot's
+/// restore refills the VISIBLE box verbatim (the box is the user's;
+/// the evidence field carries the engine's normalized hex). A PSBT
+/// paste survives the same way -- the either-form gate refuses
+/// nothing public.
+async fn tx_loader_paste_survives_reload(page: &Page) -> Result<()> {
+    const FIXTURE_TX: &str = "020000000111111111111111111111111111111111111111111111111111111111111111110000000000fdffffff02a85b0100000000001976a914751e76e8199196d454941c45d1b3a323f1433bd688ac84030000000000001976a91411223344556677889900aabbccddeeff0011223388ac00000000";
+    click_id(page, "nav-create-tx").await?;
+    set_value(page, "tx-load-hex", "").await?;
+    set_value(page, "tx-load-hex", FIXTURE_TX).await?;
+    click_id(page, "tx-load-button").await?;
+    wait_until_js(
+        page,
+        "the load lands before the reload",
+        r#"String(document.getElementById('tx-load-note').textContent.includes('Loaded transaction: 1 input, 2 outputs, version 2.'))"#,
+        STEP_TIMEOUT,
+    )
+    .await?;
+    bounded("the paste's reload", STEP_TIMEOUT, page.reload()).await?;
+    wait_until_js(
+        page,
+        "the paste's boot marker",
+        "String(document.querySelectorAll('.navlink.active').length === 1)",
+        STEP_TIMEOUT,
+    )
+    .await?;
+    wait_until_js(
+        page,
+        "the paste survives the reload",
+        r#"String(document.getElementById('tx-load-hex').value === '020000000111111111111111111111111111111111111111111111111111111111111111110000000000fdffffff02a85b0100000000001976a914751e76e8199196d454941c45d1b3a323f1433bd688ac84030000000000001976a91411223344556677889900aabbccddeeff0011223388ac00000000')"#,
+        Duration::from_secs(30),
+    )
+    .await?;
+    // The PSBT's hex-wire form: the loader takes it, and the paste
+    // must survive the reload the same way (the gate read only
+    // base64 once -- the exact hole this leg pins).
+    const FIXTURE_PSBT_HEX: &str = "70736274ff01003d020000000111111111111111111111111111111111111111111111111111111111111111110000000000fdffffff01905f0100000000000151000000000001010aa08601000000000001510000";
+    set_value(page, "tx-load-hex", FIXTURE_PSBT_HEX).await?;
+    click_id(page, "tx-load-button").await?;
+    wait_until_js(
+        page,
+        "the hex-wire PSBT load lands",
+        r#"String(document.getElementById('tx-load-note').textContent.includes('Loaded transaction: 1 input, 1 output, version 2.'))"#,
+        STEP_TIMEOUT,
+    )
+    .await?;
+    bounded("the hex-wire paste's reload", STEP_TIMEOUT, page.reload()).await?;
+    wait_until_js(
+        page,
+        "the hex-wire paste's boot marker",
+        "String(document.querySelectorAll('.navlink.active').length === 1)",
+        STEP_TIMEOUT,
+    )
+    .await?;
+    wait_until_js(
+        page,
+        "the hex-wire paste survives the reload",
+        &format!(
+            r#"String(document.getElementById('tx-load-hex').value === '{FIXTURE_PSBT_HEX}')"#
+        ),
+        Duration::from_secs(30),
+    )
+    .await?;
+    // Clean the draft so later legs start clear.
+    set_value(page, "tx-load-hex", "").await?;
     Ok(())
 }
 
@@ -2451,7 +2575,7 @@ pub async fn run(targets: Targets, expected: FixtureExpectation) -> Result<()> {
     )
     .await?;
     expect_in("load", "Open Wallet", &text)?;
-    expect_in("load", "Seed Generation", &text)?;
+    expect_in("load", "Seed tools", &text)?;
     expect_in("load", "MultiSig Address", &text)?;
     expect_in("load", "Create/Edit Transaction", &text)?;
     expect_in("load", "Script Trace", &text)?;
@@ -2464,7 +2588,7 @@ pub async fn run(targets: Targets, expected: FixtureExpectation) -> Result<()> {
     wait_until_js(
         &page,
         "boot marker",
-        r#"String(document.querySelectorAll('.navlink.active').length === 1)"#,
+        r#"String(document.querySelectorAll('.navlink.active').length === 1 && document.querySelector('.navlink.active').id === 'nav-seed-gen')"#,
         Duration::from_secs(120),
     )
     .await?;
@@ -3289,6 +3413,203 @@ pub async fn run(targets: Targets, expected: FixtureExpectation) -> Result<()> {
         "[ok] broadcast credentials: session-only -- the reload drops them, the URL draft persists"
     );
 
+    // -- The mempool.space instance lane (the user's order: the
+    // destination can be a mempool instance instead of a node). The
+    // kind select hides the credentials, the probe asks the tip
+    // height, the push posts the hex to /api/tx, and the duplicate
+    // names itself.
+    click_id(&page, "nav-broadcast").await?;
+    set_value(&page, "broadcast-dest-kind", "mempool").await?;
+    let creds_hidden = eval_json(
+        &page,
+        "mempool hides credentials",
+        r#"String(document.getElementById('broadcast-user-field').hidden && document.getElementById('broadcast-password-field').hidden && document.getElementById('broadcast-node-label').textContent === 'Destination instance (REST URL)')"#,
+    )
+    .await?;
+    if creds_hidden != "true" {
+        bail!("mempool kind: credentials stayed visible: {creds_hidden}");
+    }
+    println!("[ok] broadcast mempool kind: the credentials hide, the label names the instance");
+
+    set_value(&page, "broadcast-node", &format!("{origin}/mock-mempool")).await?;
+    // The credential fields are hidden for the mempool kind, but a
+    // typed value must ride NOWHERE: the mock rejects any push that
+    // carries an Authorization header, so a leak fails this lane.
+    set_value(&page, "broadcast-user", "anvil").await?;
+    set_value(&page, "broadcast-password", "e2e-node-pass").await?;
+    click_id(&page, "broadcast-test").await?;
+    waited(
+        "mempool probe",
+        &page,
+        &mut console,
+        &mut exceptions,
+        "The mempool.space instance is reachable and reports tip height 201.",
+        Duration::from_secs(120),
+    )
+    .await?;
+    if row_value(&page, "broadcast-result", "Instance tip height")
+        .await?
+        .as_deref()
+        != Some("201")
+    {
+        bail!("mempool probe: the tip-height row is missing");
+    }
+    expect_in(
+        "mempool chain honesty",
+        "whether it runs this draft's chain is not verifiable",
+        &app_text(&page).await?,
+    )?;
+    let path = shoot(&page, &targets.artifacts_dir, "15l-mempool-probe.png").await?;
+    println!(
+        "[ok] broadcast mempool probe: the tip height renders, the chain check honestly unverifiable ({path:?})"
+    );
+
+    // The push: the review names the instance, the send posts the hex
+    // to /api/tx, and the instance's txid matches.
+    set_value(&page, "broadcast-tx", &targets.tx_hex).await?;
+    click_id(&page, "broadcast-action").await?;
+    waited(
+        "mempool review",
+        &page,
+        &mut console,
+        &mut exceptions,
+        "Broadcast review",
+        Duration::from_secs(120),
+    )
+    .await?;
+    expect_in(
+        "mempool review wording",
+        "This instance is the destination",
+        &app_text(&page).await?,
+    )?;
+    click_id(&page, "broadcast-action").await?;
+    waited(
+        "mempool accepted",
+        &page,
+        &mut console,
+        &mut exceptions,
+        "The instance accepted the transaction",
+        Duration::from_secs(120),
+    )
+    .await?;
+    let path = shoot(&page, &targets.artifacts_dir, "15m-mempool-accepted.png").await?;
+    println!("[ok] broadcast mempool: the instance accepted, the txid verdict rendered ({path:?})");
+
+    // The LIAR instance: 200 with a WRONG txid. The page must not
+    // claim acceptance for a transaction the instance never named.
+    set_value(&page, "broadcast-node", &format!("{origin}/mock-mempool-liar")).await?;
+    set_value(&page, "broadcast-tx", &targets.tx_hex).await?;
+    click_id(&page, "broadcast-action").await?;
+    waited(
+        "mempool liar review",
+        &page,
+        &mut console,
+        &mut exceptions,
+        "Broadcast review",
+        Duration::from_secs(120),
+    )
+    .await?;
+    click_id(&page, "broadcast-action").await?;
+    waited(
+        "mempool liar outcome",
+        &page,
+        &mut console,
+        &mut exceptions,
+        "NOT KNOWN",
+        Duration::from_secs(120),
+    )
+    .await?;
+    let app = app_text(&page).await?;
+    // The CLAIM form only: the honest outcome-unknown sentence names
+    // "accepted the transaction is NOT KNOWN" and is fine to render.
+    if app.contains("The instance accepted the transaction") {
+        bail!("mempool liar: the page claimed acceptance on a mismatched txid");
+    }
+    let path = shoot(&page, &targets.artifacts_dir, "15j-mempool-liar.png").await?;
+    println!(
+        "[ok] broadcast mempool: a wrong-txid success reply stays outcome-unknown, no acceptance claim ({path:?})"
+    );
+
+    // The 404 destination: the push went to a path no instance
+    // handles - the honest "no such interface" sentence, never a
+    // rejection claim quoting a proxy's page.
+    set_value(&page, "broadcast-node", &format!("{origin}/no-such-mock")).await?;
+    set_value(&page, "broadcast-tx", &targets.tx_hex).await?;
+    click_id(&page, "broadcast-action").await?;
+    waited(
+        "mempool 404 review",
+        &page,
+        &mut console,
+        &mut exceptions,
+        "Broadcast review",
+        Duration::from_secs(120),
+    )
+    .await?;
+    click_id(&page, "broadcast-action").await?;
+    // The send's 404 reads outcome-unknown like the node path's (the
+    // status is not the instance's verdict), never a rejection claim.
+    waited(
+        "mempool 404 outcome",
+        &page,
+        &mut console,
+        &mut exceptions,
+        "Whether it forwarded the transaction to the node and the node processed it is NOT KNOWN",
+        Duration::from_secs(120),
+    )
+    .await?;
+    let app = app_text(&page).await?;
+    if app.contains("rejected the transaction") {
+        bail!("mempool 404: the page claimed a rejection on a proxy status");
+    }
+    let path = shoot(&page, &targets.artifacts_dir, "15k-mempool-404.png").await?;
+    println!(
+        "[ok] broadcast mempool: a 404 endpoint reads outcome-unknown, no rejection claim ({path:?})"
+    );
+
+    // The duplicate: the instance names the already-known tx.
+    set_value(&page, "broadcast-node", &format!("{origin}/mock-mempool")).await?;
+    set_value(&page, "broadcast-tx", PARENT).await?;
+    click_id(&page, "broadcast-action").await?;
+    waited(
+        "mempool re-review",
+        &page,
+        &mut console,
+        &mut exceptions,
+        "Broadcast review",
+        Duration::from_secs(120),
+    )
+    .await?;
+    click_id(&page, "broadcast-action").await?;
+    waited(
+        "mempool duplicate",
+        &page,
+        &mut console,
+        &mut exceptions,
+        "txn-already-in-mempool",
+        Duration::from_secs(120),
+    )
+    .await?;
+    expect_in(
+        "mempool duplicate honesty",
+        "The instance may already have the transaction.",
+        &app_text(&page).await?,
+    )?;
+    let path = shoot(&page, &targets.artifacts_dir, "15n-mempool-duplicate.png").await?;
+    println!("[ok] broadcast mempool: the duplicate leaves the outcome unknown ({path:?})");
+
+    // The kind back to node: the credentials return.
+    set_value(&page, "broadcast-dest-kind", "node").await?;
+    let creds_back = eval_json(
+        &page,
+        "node kind restores credentials",
+        r#"String(!document.getElementById('broadcast-user-field').hidden && !document.getElementById('broadcast-password-field').hidden && document.getElementById('broadcast-node-label').textContent === 'Destination node (RPC URL)')"#,
+    )
+    .await?;
+    if creds_back != "true" {
+        bail!("node kind: credentials did not return: {creds_back}");
+    }
+    println!("[ok] broadcast node kind: the credentials return");
+
     // -- The dropped connection (the outcome-unknown state): the send
     // fully leaves (the mock reads the whole request), the socket
     // dies with no reply, and the verdict refuses to claim either
@@ -3304,6 +3625,9 @@ pub async fn run(targets: Targets, expected: FixtureExpectation) -> Result<()> {
     // The reload landed the app back on the boot page; the broadcast
     // page opens explicitly (the destination draft persisted).
     click_id(&page, "nav-broadcast").await?;
+    // The mempool lane above left its instance URL as the draft; the
+    // drop leg points back at the node mock explicitly.
+    set_value(&page, "broadcast-node", &mock_node).await?;
     set_value(&page, "broadcast-user", "anvil").await?;
     set_value(&page, "broadcast-password", "e2e-node-pass").await?;
     set_value(&page, "broadcast-tx", &targets.tx_hex).await?;
@@ -3557,6 +3881,41 @@ pub async fn run(targets: Targets, expected: FixtureExpectation) -> Result<()> {
     set_row_input(&page, "tx-output-rows", 0, 0, "Multisig").await?;
     set_row_input(&page, "tx-output-rows", 0, 1, LOAD_DESTINATION).await?;
     set_row_input(&page, "tx-output-rows", 0, 2, "1234").await?;
+    // The cell's own refusal (D-2-6 at the field): a negative amount
+    // never sits silently -- the cell's hint names it and the input
+    // carries aria-invalid; fixing the value restores the teaching.
+    set_row_input(&page, "tx-output-rows", 0, 2, "-5").await?;
+    let marked = eval_json(
+        &page,
+        "the negative amount cell marks its refusal",
+        r#"(() => { const input = document.querySelectorAll('#tx-output-rows .row-grid')[0].querySelectorAll('input, select')[2];
+            const field = input ? input.closest('.field') : null;
+            const hint = field ? field.querySelector('.hint') : null;
+            return JSON.stringify({
+                marked: !!input && input.getAttribute('aria-invalid') === 'true',
+                hint: hint ? hint.textContent : ""
+            }); })()"#,
+    )
+    .await?;
+    if !marked.contains("\"marked\":true") || !marked.contains("no minus sign") {
+        bail!("negative output amount not refused at the cell: {marked}");
+    }
+    set_row_input(&page, "tx-output-rows", 0, 2, "1234").await?;
+    let restored = eval_json(
+        &page,
+        "the amount cell restores its teaching hint",
+        r#"(() => { const input = document.querySelectorAll('#tx-output-rows .row-grid')[0].querySelectorAll('input, select')[2];
+            const field = input ? input.closest('.field') : null;
+            const hint = field ? field.querySelector('.hint') : null;
+            return JSON.stringify({
+                marked: !!input && input.getAttribute('aria-invalid') === 'true',
+                hint: hint ? hint.textContent : ""
+            }); })()"#,
+    )
+    .await?;
+    if restored.contains("\"marked\":true") || !restored.contains("Enter the exact amount to assign.") {
+        bail!("the amount cell keeps its refusal after the fix: {restored}");
+    }
     set_row_input(&page, "tx-output-rows", 1, 0, "Address").await?;
     set_row_input(
         &page,
@@ -4267,6 +4626,8 @@ pub async fn run(targets: Targets, expected: FixtureExpectation) -> Result<()> {
     trace_blank_stack_survives_reload(&page).await?;
     replay_and_drafts(&page).await?;
     tx_loader_secret_legs(&page).await?;
+    tx_loader_paste_survives_reload(&page).await?;
+    secret_reveal_legs(&page).await?;
     println!(
         "[ok] nonzero_prevout_digest, signature_verified, assembled_signature, partial_and_unknown, chain_change_invalidation"
     );
@@ -4499,6 +4860,53 @@ pub async fn run(targets: Targets, expected: FixtureExpectation) -> Result<()> {
     println!(
         "[ok] saved-state control: the armed clear wiped every key and reset the pages in place; only the default profile's key remains ({path:?})"
     );
+    // THE REGRESSION PIN: the clear now runs with Mainnet ALREADY
+    // applied -- the case where the old fake change event was a
+    // re-pick no-op (the reset never ran, the pages' drafts survived,
+    // and the next edit re-persisted them: the clear "took effect
+    // only after a reload"). Seed a draft ON MAINNET, clear, and the
+    // draft must die in place -- and stay dead after an edit.
+    click_id(&page, "nav-new-address").await?;
+    set_value(
+        &page,
+        "new-pubkey",
+        "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
+    )
+    .await?;
+    click_id(&page, "nav-saved-data").await?;
+    click_id(&page, "clear-saved").await?;
+    click_id(&page, "clear-saved").await?;
+    wait_until_js(
+        &page,
+        "the second clear kills the mainnet-applied draft",
+        r#"(() => {
+            if (document.querySelector('#new-pubkey') && document.querySelector('#new-pubkey').value !== "") return "draft survived";
+            const stored = JSON.stringify(localStorage);
+            if (stored !== '{"anvil-ui-1:chain-profile":"Mainnet"}') return "storage " + stored;
+            return "true";
+        })()"#,
+        Duration::from_secs(60),
+    )
+    .await?;
+    // And an edit on a cleared page must not resurrect the erased
+    // inventory: one key, the profile's own.
+    click_id(&page, "nav-new-address").await?;
+    set_value(&page, "new-pubkey", "").await?;
+    click_id(&page, "nav-saved-data").await?;
+    wait_until_js(
+        &page,
+        "the cleared storage stays clear",
+        r#"(() => {
+            const stored = JSON.stringify(localStorage);
+            if (stored !== '{"anvil-ui-1:chain-profile":"Mainnet"}') return "storage " + stored;
+            return "true";
+        })()"#,
+        Duration::from_secs(60),
+    )
+    .await?;
+    println!(
+        "[ok] saved-state control: the second clear (Mainnet already applied) still kills the pages' live drafts, and a later edit cannot resurrect the erased inventory"
+    );
 
     // Prevout fill: the fill lives in the EXPANDABLE BAR under the
     // Inputs heading -- one full-width bar whose resting state names
@@ -4549,7 +4957,7 @@ pub async fn run(targets: Targets, expected: FixtureExpectation) -> Result<()> {
             const bar = document.getElementById('tx-fill-bar');
             if (box.open) return "loader did not collapse";
             if (!note.textContent.includes('Loaded transaction: 2 inputs, 1 output, version 2.')) return "note " + note.textContent;
-            if (document.getElementById('tx-fill-bar-static').hidden !== true) return "static bar shown";
+            if (document.getElementById('tx-fill-bar-static').hidden !== true) return "static bar shown; evidence len " + document.getElementById('tx-load-evidence').value.length + " box len " + document.getElementById('tx-load-hex').value.length;
             if (bar.hidden) return "bar hidden";
             if (bar.tagName !== 'BUTTON') return "not a button";
             if (bar.getAttribute('aria-controls') !== 'tx-fill-panel') return "aria-controls";
@@ -5010,7 +5418,7 @@ pub async fn run(targets: Targets, expected: FixtureExpectation) -> Result<()> {
     set_value(&page, "tx-fill-endpoint", &slow_base).await?;
     click_id(&page, "tx-fetch-button").await?;
     sleep(Duration::from_millis(500)).await;
-    set_row_input(&page, "tx-input-rows", 1, 4, "5").await?;
+    set_row_input(&page, "tx-input-rows", 1, 6, "5").await?;
     let in_flight = eval_json(
         &page,
         "fill buttons disabled in flight",
@@ -5037,7 +5445,7 @@ pub async fn run(targets: Targets, expected: FixtureExpectation) -> Result<()> {
         "stale reply wrote nothing",
         r#"(() => {
             const fields = document.querySelectorAll('#tx-input-rows .row-grid')[1].querySelectorAll('input');
-            if (fields[4].value !== "5") return "edit lost";
+            if (fields[6].value !== "5") return "edit lost";
             if (fields[2].value !== "") return "amount written";
             if (fields[3].value !== "") return "script written";
             return "true";
@@ -5235,7 +5643,7 @@ async fn row_reorder_legs(page: &Page, artifacts_dir: &Path) -> Result<()> {
     set_row_input(page, "tx-input-rows", 0, 1, "0").await?;
     set_row_input(page, "tx-input-rows", 0, 2, "90000").await?;
     set_row_input(page, "tx-input-rows", 0, 3, "51").await?;
-    set_row_input(page, "tx-input-rows", 0, 4, "4294967295").await?;
+    set_row_input(page, "tx-input-rows", 0, 6, "4294967295").await?;
     for (destination, amount) in [
         ("1BgGZ9tcN4rm9KBzDn7KprQz87SZ26SAMH", "1000"),
         ("not-an-address-yet", "2000"),
@@ -6008,7 +6416,7 @@ async fn gate_count(page: &Page) -> Result<usize> {
         .map_err(|_| anyhow::anyhow!("profile gate count: the gate copy {text:?} names no count"))
 }
 
-/// The Seed Generation workbench (card 12): the staged structure over
+/// The Seed tools workbench (card 12): the staged structure over
 /// a random 24-word draw (masked numbered grid, reveal, the recorded
 /// gate, the passphrase pair, the BIP 84 derivation's shape, the
 /// pagination), the deterministic import path (the published BIP 84
@@ -6025,7 +6433,7 @@ async fn seed_generation_legs(page: &Page, artifacts_dir: &Path) -> Result<()> {
         r#"(() => {
             if (document.getElementById('page-seed-gen').hidden) return 'page hidden';
             if (document.getElementById('seed-entropy-stage').hidden) return 'entropy hidden';
-            if (!document.getElementById('seed-import-stage').hidden) return 'import visible';
+            if (document.getElementById('seed-import-stage').hidden) return 'words field hidden';
             if (!document.getElementById('seed-words-stage').hidden) return 'words visible';
             if (!document.getElementById('seed-passphrase-stage').hidden) return 'passphrase visible';
             if (!document.getElementById('seed-derive-stage').hidden) return 'derive visible';
@@ -6059,7 +6467,7 @@ async fn seed_generation_legs(page: &Page, artifacts_dir: &Path) -> Result<()> {
 
     // Round-18 finding 1: generation with ZERO observations succeeds.
     // The transcript is empty here (a fresh page), the strength drops
-    // to 12 words, and the generate action must produce a full grid,
+    // to 12 words, and the generate action must fill the words field,
     // not a randomness-source blame.
     select_option(page, "seed-strength", "12 words (128 bits)").await?;
     click_id(page, "seed-gen-action").await?;
@@ -6067,14 +6475,12 @@ async fn seed_generation_legs(page: &Page, artifacts_dir: &Path) -> Result<()> {
         page,
         "seed zero-observation generation",
         r"(() => {
-            const words = [...document.querySelectorAll('#seed-words-grid .seed-word')];
+            const field = document.getElementById('seed-import-words');
+            const words = field.value.trim().split(/\s+/);
             if (words.length !== 12) return 'count ' + words.length;
-            if (!words.every((i) => i.type === 'password' && i.value.length > 0 && i.readOnly)) return 'not masked readonly';
-            const badge = document.querySelector('#seed-gen-result .badge');
+            if (field.type !== 'password') return 'not masked';
+            const badge = document.querySelector('#seed-import-verdict .badge');
             if (!badge || badge.textContent !== 'Checksum valid') return 'badge ' + (badge ? badge.textContent : 'none');
-            const panel = document.getElementById('seed-gen-result');
-            if (panel.textContent.includes('randomness source')) return 'source blame ' + panel.textContent.slice(0, 200);
-            if (!panel.textContent.includes('No supplemental observations')) return 'supplement note';
             return 'true';
         })()",
         Duration::from_secs(30),
@@ -6085,13 +6491,14 @@ async fn seed_generation_legs(page: &Page, artifacts_dir: &Path) -> Result<()> {
     );
 
     // Round-18 finding 1, the record-then-clear path: one observation
-    // recorded, the transcript cleared again, and generation succeeds
-    // at 24 words as if nothing had been typed.
+    // recorded (the field's words STAND -- the entropy sources feed
+    // only the next draw), the transcript cleared again, and
+    // generation succeeds at 24 words as if nothing had been typed.
     click_id(page, "seed-die-1").await?;
     wait_until_js(
         page,
         "seed one observation recorded",
-        r#"String(document.getElementById('seed-dice-count').textContent === '1' && !document.getElementById('seed-obs-clear').hidden && document.getElementById('seed-words-grid').children.length === 0)"#,
+        r#"String(document.getElementById('seed-dice-count').textContent === '1' && !document.getElementById('seed-obs-clear').hidden && document.getElementById('seed-import-words').value !== '')"#,
         Duration::from_secs(30),
     )
     .await?;
@@ -6109,13 +6516,12 @@ async fn seed_generation_legs(page: &Page, artifacts_dir: &Path) -> Result<()> {
         page,
         "seed generate after clearing",
         r"(() => {
-            const words = [...document.querySelectorAll('#seed-words-grid .seed-word')];
+            const field = document.getElementById('seed-import-words');
+            const words = field.value.trim().split(/\s+/);
             if (words.length !== 24) return 'count ' + words.length;
-            if (!words.every((i) => i.type === 'password' && i.value.length > 0 && i.readOnly)) return 'not masked readonly';
-            const badge = document.querySelector('#seed-gen-result .badge');
+            if (field.type !== 'password') return 'not masked';
+            const badge = document.querySelector('#seed-import-verdict .badge');
             if (!badge || badge.textContent !== 'Checksum valid') return 'badge ' + (badge ? badge.textContent : 'none');
-            const panel = document.getElementById('seed-gen-result');
-            if (panel.textContent.includes('randomness source')) return 'source blame ' + panel.textContent.slice(0, 200);
             return 'true';
         })()",
         Duration::from_secs(30),
@@ -6154,13 +6560,12 @@ async fn seed_generation_legs(page: &Page, artifacts_dir: &Path) -> Result<()> {
     click_id(page, "seed-gen-action").await?;
     wait_until_js(
         page,
-        "seed words grid",
+        "seed words field",
         r"(() => {
-            const words = [...document.querySelectorAll('#seed-words-grid .seed-word')];
+            const field = document.getElementById('seed-import-words');
+            const words = field.value.trim().split(/\s+/);
             if (words.length !== 24) return 'count ' + words.length;
-            if (!words.every((i) => i.type === 'password' && i.value.length > 0 && i.readOnly)) return 'not masked readonly';
-            const nums = [...document.querySelectorAll('#seed-words-grid .seed-word-num')].map((e) => e.textContent);
-            for (let i = 0; i < 24; i++) if (nums[i] !== String(i)) return 'numbering ' + nums.join(',');
+            if (field.type !== 'password' || !words.every((w) => w.length > 0)) return 'not masked filled';
             if (document.getElementById('seed-words-warning').textContent !== 'These words ARE the wallet. Anyone who sees them can take everything. Write them on paper. Anvil never stores them.') return 'warning';
             if (document.getElementById('seed-passphrase-stage').hidden) return 'passphrase editor hidden';
             if (document.getElementById('seed-derive-stage').hidden) return 'derive stage hidden';
@@ -6172,8 +6577,8 @@ async fn seed_generation_legs(page: &Page, artifacts_dir: &Path) -> Result<()> {
             if (document.getElementById('seed-context-passphrase-fact').hidden) return 'strip passphrase fact hidden';
             if (document.getElementById('seed-context-fingerprint').textContent === '-') return 'strip fingerprint unset';
             const b = document.getElementById('seed-gen-action');
-            if (b.textContent !== 'Apply passphrase' || b.disabled) return 'button ' + b.textContent + b.disabled;
-            const badge = document.querySelector('#seed-gen-result .badge');
+            if (b.textContent !== 'Generate mnemonic' || b.disabled) return 'button ' + b.textContent + b.disabled;
+            const badge = document.querySelector('#seed-import-verdict .badge');
             if (!badge || badge.textContent !== 'Checksum valid') return 'badge ' + (badge ? badge.textContent : 'none');
             return 'true';
         })()",
@@ -6195,7 +6600,7 @@ async fn seed_generation_legs(page: &Page, artifacts_dir: &Path) -> Result<()> {
     click_id(page, "seed-tab-seed").await?;
     let path = shoot(page, artifacts_dir, "33-seed-words.png").await?;
     println!(
-        "[ok] seed words: 24 numbered words render masked behind the reveal, the checksum verdict shows, and the tabs derive at the empty passphrase with no confirm -- the Root Keys cards stand ({path:?})"
+        "[ok] seed words: the 24-word field renders masked behind the reveal, the checksum verdict shows, and the tabs derive at the empty passphrase with no confirm -- the Root Keys cards stand ({path:?})"
     );
 
     // Reveal toggles both ways.
@@ -6203,7 +6608,7 @@ async fn seed_generation_legs(page: &Page, artifacts_dir: &Path) -> Result<()> {
     let revealed = eval_json(
         page,
         "seed reveal",
-        r#"String([...document.querySelectorAll('#seed-words-grid .seed-word')].every((i) => i.type === 'text' && i.value.length > 0) && document.getElementById('seed-reveal').textContent === 'Hide mnemonic')"#,
+        r#"String(document.getElementById('seed-import-words').type === 'text' && document.getElementById('seed-reveal').textContent === 'Hide mnemonic')"#,
     )
     .await?;
     if revealed != "true" {
@@ -6213,7 +6618,7 @@ async fn seed_generation_legs(page: &Page, artifacts_dir: &Path) -> Result<()> {
     wait_until_js(
         page,
         "seed re-mask",
-        r#"String([...document.querySelectorAll('#seed-words-grid .seed-word')].every((i) => i.type === 'password') && document.getElementById('seed-reveal').textContent === 'Reveal mnemonic')"#,
+        r#"String(document.getElementById('seed-import-words').type === 'password' && document.getElementById('seed-reveal').textContent === 'Reveal mnemonic')"#,
         Duration::from_secs(30),
     )
     .await?;
@@ -6230,15 +6635,13 @@ async fn seed_generation_legs(page: &Page, artifacts_dir: &Path) -> Result<()> {
         page,
         "seed reveal dies with the navigation",
         r"(() => {
-            const words = [...document.querySelectorAll('#seed-words-grid .seed-word')];
-            if (words.length !== 24) return 'count ' + words.length;
-            if (!words.every((i) => i.type === 'password' && i.value.length > 0)) return 'not masked';
+            const field = document.getElementById('seed-import-words');
+            if (field.type !== 'password' || !field.value) return 'not masked';
             if (document.getElementById('seed-reveal').textContent !== 'Reveal mnemonic') return 'label ' + document.getElementById('seed-reveal').textContent;
             if (document.getElementById('seed-words-stage').hidden) return 'frontier: words stage hidden';
             if (document.getElementById('seed-passphrase-stage').hidden) return 'frontier: passphrase editor hidden';
-            if (document.getElementById('seed-recorded').checked) return 'frontier: recorded checked';
             const b = document.getElementById('seed-gen-action');
-            if (b.textContent !== 'Apply passphrase' || b.disabled) return 'button ' + b.textContent + b.disabled;
+            if (b.textContent !== 'Generate mnemonic' || b.disabled) return 'button ' + b.textContent + b.disabled;
             return 'true';
         })()",
     )
@@ -6261,7 +6664,7 @@ async fn seed_generation_legs(page: &Page, artifacts_dir: &Path) -> Result<()> {
         r"(() => {
             Object.defineProperty(document, 'hidden', {configurable: true, get: () => true});
             document.dispatchEvent(new Event('visibilitychange'));
-            const masked = [...document.querySelectorAll('#seed-words-grid .seed-word')].every((i) => i.type === 'password')
+            const masked = document.getElementById('seed-import-words').type === 'password'
                 && document.getElementById('seed-reveal').textContent === 'Reveal mnemonic';
             Object.defineProperty(document, 'hidden', {configurable: true, get: () => false});
             return String(masked);
@@ -6273,23 +6676,6 @@ async fn seed_generation_legs(page: &Page, artifacts_dir: &Path) -> Result<()> {
     }
     println!(
         "[ok] seed re-mask on visibilitychange: hiding the tab drops the reveal, the session survives"
-    );
-
-    // The recorded acknowledgment: the words' stage keeps the backup
-    // checkbox; it teaches and records the user's tick, and gates
-    // nothing -- the tabs already derive from the words.
-    click_id(page, "seed-recorded").await?;
-    let recorded = eval_json(
-        page,
-        "seed recorded acknowledgment",
-        r#"String(document.getElementById('seed-recorded').checked && !document.getElementById('seed-passphrase-stage').hidden && document.getElementById('seed-gen-action').textContent === 'Apply passphrase')"#,
-    )
-    .await?;
-    if recorded != "true" {
-        bail!("seed recorded acknowledgment: {recorded}");
-    }
-    println!(
-        "[ok] seed recorded acknowledgment: the backup tick stands in the words' stage and gates nothing"
     );
 
     let paste = eval_json(
@@ -6316,15 +6702,14 @@ async fn seed_generation_legs(page: &Page, artifacts_dir: &Path) -> Result<()> {
     }
     println!("[ok] the passphrase field refuses multiline pastes before sanitization");
 
-    // The empty passphrase applies unchanged: no re-derive, no notice,
-    // no tab jump -- the apply that changes nothing stays silent.
+    // The live apply with an EMPTY passphrase: the strip reads Empty,
+    // the fingerprint stands, the view never jumps (the passphrase
+    // applies per keystroke; the empty value = no passphrase).
     set_value(page, "seed-passphrase", "").await?;
-    click_id(page, "seed-gen-action").await?;
     let silent = eval_json(
         page,
-        "seed apply without a change stays silent",
+        "seed live apply at empty stays silent",
         r#"(() => {
-            if (!document.getElementById('seed-passphrase-notice').hidden) return 'notice shown';
             if (document.getElementById('seed-context-passphrase').textContent !== 'Empty') return 'strip passphrase ' + document.getElementById('seed-context-passphrase').textContent;
             if (document.getElementById('seed-panel-seed').hidden) return 'the view jumped';
             if (document.getElementById('seed-context-fingerprint').textContent === '-') return 'fingerprint not set';
@@ -6336,7 +6721,7 @@ async fn seed_generation_legs(page: &Page, artifacts_dir: &Path) -> Result<()> {
         bail!("seed apply without a change: {silent}");
     }
     println!(
-        "[ok] seed apply unchanged: the empty passphrase commits silently, no notice, no tab jump"
+        "[ok] seed live apply: the empty passphrase leaves the strip honest, no jump"
     );
 
     // Derive the RANDOM mnemonic on the BIP 84 single-kind path
@@ -6477,23 +6862,24 @@ async fn seed_generation_legs(page: &Page, artifacts_dir: &Path) -> Result<()> {
         const apply = value => {
             el('seed-passphrase').value = value;
             el('seed-passphrase').dispatchEvent(new Event('input', {bubbles: true}));
-            el('seed-gen-action').click();
-            el('seed-gen-action').click();
         };
         const old = addresses();
         if (old.length !== 21) return 'missing initial page';
         apply('TREZOR');
-        if (addresses().length !== 1 || el('seed-passphrase-notice').hidden) return 'restart';
+        if (addresses().length !== 1) return 'restart';
         el('seed-more').click();
         const fresh = addresses();
         if (fresh.length !== 21 || old.some(a => document.body.textContent.includes(a))) return 'stale page';
-        // Bypass the input listener to force a refusal with 21 rows still mounted.
+        // Bypass the input listener to force a refusal with 21 rows
+        // still mounted: the passphrase edit re-derives (the live
+        // apply), the stale index forces the derive's refusal.
         const index = el('seed-start-index');
         const start = index.value;
         index.value = '-1';
         apply('');
         index.value = start;
-        if (!el('seed-passphrase-notice').hidden || el('seed-gen-result').hidden) return 'refusal feedback';
+        const res = el('seed-gen-result');
+        if (res.hidden || res.textContent === '') return 'refusal feedback' + ' len=' + res.textContent.length + ' idx=' + el('seed-start-index').value + ' badge=' + (res.querySelector('.badge')?.textContent ?? 'none') + ' head=' + res.textContent.slice(0, 60);
         if (addresses().length || fresh.some(a => document.body.textContent.includes(a))) return 'stale refusal';
         if (!el('seed-keys').hidden || el('seed-xprv').value || el('seed-xpub').value) return 'stale keys';
         return 'true';
@@ -6505,19 +6891,10 @@ async fn seed_generation_legs(page: &Page, artifacts_dir: &Path) -> Result<()> {
         "[ok] paginated passphrase replacement retires all old addresses on success and refusal"
     );
 
-    // IMPORT entry mode (the deterministic leg): the classic BIP 39
-    // test phrase derives the PUBLISHED BIP 84 vector's first address
-    // under BTC mainnet, no passphrase.
-    click_id(page, "seed-mode-import").await?;
-    let import_mode = eval_json(
-        page,
-        "seed import mode",
-        r#"String(document.getElementById('seed-entropy-stage').hidden && !document.getElementById('seed-import-stage').hidden && document.getElementById('seed-words-stage').hidden && document.getElementById('seed-gen-action').disabled && document.getElementById('seed-gen-action').textContent === 'Apply passphrase' && !document.querySelector('#seed-words-grid input'))"#,
-    )
-    .await?;
-    if import_mode != "true" {
-        bail!("seed import mode: {import_mode}");
-    }
+    // IMPORT (the deterministic leg): the classic BIP 39 test phrase
+    // typed into the ONE words field derives the PUBLISHED BIP 84
+    // vector's first address under BTC mainnet, no passphrase -- the
+    // same shape the generate fills, the user's two-step flow.
     set_value(
         page,
         "seed-import-words",
@@ -6533,7 +6910,7 @@ async fn seed_generation_legs(page: &Page, artifacts_dir: &Path) -> Result<()> {
             const badge = slot.querySelector('.badge');
             if (!badge || badge.textContent !== 'Checksum valid') return 'badge ' + (badge ? badge.textContent : 'none');
             if (document.getElementById('seed-passphrase-stage').hidden) return 'passphrase editor did not open';
-            if (document.getElementById('seed-gen-action').textContent !== 'Apply passphrase' || document.getElementById('seed-gen-action').disabled) return 'button';
+            if (document.getElementById('seed-words-stage').hidden) return 'words view hidden';
             return 'true';
         })()",
         Duration::from_secs(30),
@@ -6546,7 +6923,6 @@ async fn seed_generation_legs(page: &Page, artifacts_dir: &Path) -> Result<()> {
     // The ENTROPY paste (the same field): the all-zero 128-bit hex
     // maps through the checksum to its published words, and the strip
     // carries the word count.
-    set_value(page, "seed-mode-import", "").await?; // no-op keeps the mode
     set_value(
         page,
         "seed-import-words",
@@ -6568,6 +6944,38 @@ async fn seed_generation_legs(page: &Page, artifacts_dir: &Path) -> Result<()> {
     )
     .await?;
     println!("[ok] seed import entropy: the 128-bit hex paste maps to its 12-word mnemonic with a valid checksum");
+
+    // The one-click words copy: the button flips to the honest
+    // outcome (Copied or refused; the headless browser may refuse the
+    // clipboard write) and the words live at click time.
+    let copied = eval_json(
+        page,
+        "seed words copy click",
+        r"(() => {
+            const b = document.getElementById('seed-words-copy');
+            if (!b || b.hidden) return 'button missing';
+            b.click();
+            return 'clicked';
+        })()",
+    )
+    .await?;
+    if copied != "clicked" {
+        bail!("seed words copy: {copied}");
+    }
+    // The flip rides the clipboard promise's settlement (the async
+    // ack or the honest refusal): poll for either.
+    wait_until_js(
+        page,
+        "seed words copy flip",
+        r#"(() => {
+            const b = document.getElementById('seed-words-copy');
+            const label = b ? b.textContent : '';
+            return String(label === 'Copied \u{2713}' || label === 'Could not copy');
+        })()"#,
+        Duration::from_secs(5),
+    )
+    .await?;
+    println!("[ok] seed words copy: the click reads the words at click time and the button reports the honest outcome (Copied, or the headless refusal)");
     click_id(page, "seed-tab-derivation").await?;
     click_id(page, "seed-derive-action").await?;
     let vector_address = "bc1qcr8te4kr609gcawutmrza0j4xv80jy8z306fyu";
@@ -6610,12 +7018,10 @@ async fn seed_generation_legs(page: &Page, artifacts_dir: &Path) -> Result<()> {
     }
     println!("[ok] seed xprv exclusion: the derived xprv is in no storage key");
 
-    // Round-17 finding 3: a FAILED import check offers "Review words",
-    // the phrase expands into numbered masked single-word fields, and
-    // the unknown word is named on its own row. Fixing the row fixes
-    // the phrase (the rows are the source while the review is open);
-    // the import then passes. The review's words are secrets: they
-    // reach no storage key either.
+    // Round-17 finding 3, the field shape: a FAILED check names the
+    // unknown word IN THE VERDICT, the workbench refuses to derive,
+    // and fixing the typo IN THE FIELD passes the check. Nothing
+    // reaches a storage key either way.
     set_value(
         page,
         "seed-import-words",
@@ -6631,105 +7037,61 @@ async fn seed_generation_legs(page: &Page, artifacts_dir: &Path) -> Result<()> {
             const badge = slot.querySelector('.badge');
             if (!badge || badge.textContent !== 'Not a valid mnemonic') return 'badge ' + (badge ? badge.textContent : 'none');
             if (!slot.textContent.includes('are not in the BIP 39 English word list')) return 'conclusion ' + slot.textContent.slice(0, 200);
-            if (document.getElementById('seed-review-words').hidden) return 'review offer hidden';
             if (!document.getElementById('seed-passphrase-stage').hidden) return 'passphrase stage open';
+            if (!document.getElementById('seed-words-stage').hidden) return 'words view open on invalid';
             return 'true';
         })()"#,
         Duration::from_secs(30),
     )
     .await?;
-    click_id(page, "seed-mode-generate").await?;
-    click_id(page, "seed-mode-import").await?;
-    wait_until_js(
+    println!(
+        "[ok] seed import unknown word: the failed check names the word in the verdict and keeps every view closed"
+    );
+    // Fix the typo in the field: the verdict turns valid and the
+    // workbench derives, the same one-field path.
+    set_value(
         page,
-        "retained invalid phrase offers review after switching modes",
-        r"(() => {
-            const slot = document.getElementById('seed-import-verdict');
-            if (slot.hidden || !slot.textContent.includes('are not in the BIP 39 English word list')) return 'missing verdict';
-            return document.getElementById('seed-review-words').hidden ? 'missing review' : 'true';
-        })()",
-        Duration::from_secs(30),
-    ).await?;
-    click_id(page, "seed-review-words").await?;
-    let review = eval_json(
-        page,
-        "seed import review rows",
-        r"(() => {
-            const rows = [...document.querySelectorAll('#seed-word-review .seed-review-row')];
-            if (rows.length !== 12) return 'rows ' + rows.length;
-            const inputs = rows.map((r) => r.querySelector('input.seed-review-word'));
-            if (!inputs.every((i) => i.type === 'password' && i.value.length > 0)) return 'not masked';
-            const nums = rows.map((r) => r.querySelector('.seed-word-num').textContent);
-            for (let i = 0; i < 12; i++) if (nums[i] !== String(i) || rows[i].dataset.wordPosition !== String(i)) return 'numbering ' + nums.join(',');
-            if (rows[11].querySelector('.seed-review-state').textContent !== 'not in the BIP 39 word list') return 'row 11 state ' + rows[11].querySelector('.seed-review-state').textContent;
-            if (!rows.slice(0, 11).every((r) => r.querySelector('.seed-review-state').textContent === '')) return 'a known word was named';
-            if (rows[0].querySelector('button.seed-review-reveal').textContent !== 'Reveal') return 'reveal label';
-            return 'true';
-        })()",
+        "seed-import-words",
+        "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about",
     )
     .await?;
-    if review != "true" {
-        bail!("seed import review rows: {review}");
-    }
-    println!(
-        "[ok] seed import review: the failed check names the unknown word on its own row, every other row silent"
-    );
-    // Fix the word on its row: the main masked field re-joins the
-    // rows, the verdict turns valid, and the import passes.
-    let fixed = eval_json(
+    wait_until_js(
         page,
-        "seed import review fix",
+        "seed import fix",
         r"(() => {
-            const rows = [...document.querySelectorAll('#seed-word-review .seed-review-row')];
-            const input = rows[11].querySelector('input.seed-review-word');
-            input.value = '';
-            input.dispatchEvent(new Event('input', {bubbles: true}));
-            const current = () => [...document.querySelectorAll('#seed-word-review .seed-review-word')];
-            if (current().length !== 11) return 'expected eleven rows';
-            const last = current()[10];
-            last.value = 'abandon about';
-            last.dispatchEvent(new Event('input', {bubbles: true}));
             const slot = document.getElementById('seed-import-verdict');
             const badge = slot.querySelector('.badge');
-            const words = document.getElementById('seed-import-words').value.trim().split(/\s+/);
-            const joined = words.join(' ');
-            if (!badge || badge.textContent !== 'Checksum valid') return 'badge ' + (badge ? badge.textContent : 'none') + ' ' + joined.slice(-12);
-            if (words.length !== 12 || joined !== 'abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about') return 'phrase ' + joined;
+            if (!badge || badge.textContent !== 'Checksum valid') return 'badge ' + (badge ? badge.textContent : 'none');
             if (document.getElementById('seed-passphrase-stage').hidden) return 'passphrase stage';
-            if (current().length !== 12 || current().some((field, i) => field.value !== words[i] || field.closest('.seed-review-row').querySelector('.seed-review-state').textContent !== '')) return 'review diverged';
-            const toggle = document.getElementById('seed-review-words');
-            if (toggle.hidden || toggle.textContent !== 'Hide word review') return 'close control lost';
+            if (document.getElementById('seed-import-words').type !== 'password') return 'field not masked';
             if (!JSON.stringify(localStorage).includes('aboutt')) {} else return 'the misspelled word reached storage';
             return 'true';
         })()",
+        Duration::from_secs(30),
     )
     .await?;
-    if fixed != "true" {
-        bail!("seed import review fix: {fixed}");
-    }
     println!(
-        "[ok] seed import review fix: the corrected row re-joins the phrase, the checksum verdict passes, nothing reached storage"
+        "[ok] seed import fix: the corrected field re-checks live, the checksum verdict passes, nothing reached storage"
     );
 
-    let cleared = eval_json(page, "review invalidates keys and QR", r"(() => {
+    let cleared = eval_json(page, "word edit invalidates keys and QR", r"(() => {
         const el = id => document.getElementById(id);
         el('seed-derive-action').click();
         el('seed-qr-reveal').click();
         const qr = el('seed-qr-figure');
         const keys = el('seed-keys');
-        const row = document.querySelector('#seed-word-review .seed-review-word');
-        if (!row || keys.hidden || !el('seed-xprv').value || qr.hidden) return 'missing initial artifacts';
-        const edit = word => { row.value = word; row.dispatchEvent(new Event('input', {bubbles:true})); };
-        edit('ability');
-        const reset = row.isConnected && qr.hidden && !qr.childElementCount && keys.hidden && !el('seed-xprv').value && !el('seed-xpub').value && el('seed-derive-action').dataset.state === 'derive';
-        edit('abandon');
-        el('seed-review-words').click();
-        return String(reset && !row.isConnected && !row.value && el('seed-word-review').hidden);
+        const field = el('seed-import-words');
+        if (!field.value || keys.hidden || !el('seed-xprv').value || qr.hidden) return 'missing initial artifacts';
+        const edit = value => { field.value = value; field.dispatchEvent(new Event('input', {bubbles:true})); };
+        edit('abandon abandon ability');
+        const reset = qr.hidden && !qr.childElementCount && keys.hidden && !el('seed-xprv').value && !el('seed-xpub').value;
+        edit('abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about');
+        return String(reset && field.value && field.type === 'password');
     })()").await?;
     if cleared != "true" {
-        bail!("review invalidation: {cleared}");
+        bail!("word edit invalidation: {cleared}");
     }
-    println!("[ok] review edit clears keys and Seed QR without replacing the row");
+    println!("[ok] word edit clears keys and Seed QR, the field keeps its (re-masked) phrase");
 
     // Round-17 finding 2, the account-level custom path: m/84'/0'/0'
     // is a valid BIP 32 path ending at an account node, so the page
@@ -6872,13 +7234,11 @@ async fn seed_generation_legs(page: &Page, artifacts_dir: &Path) -> Result<()> {
         "[ok] seed import 24-word vector: the official all-zero 256-bit phrase derives its first BIP 84 address {vector24_address}"
     );
 
-    // Refresh survival (D-2-9): back in generate mode, the entropy
-    // stage's choices and observations survive; the words, the
-    // passphrase, and the xprv do not, and the workbench lands back
-    // at its first stage. The Seed tab is chosen explicitly before
-    // the screenshot (the tab choice itself persists, its own leg
-    // below pins that).
-    click_id(page, "seed-mode-generate").await?;
+    // Refresh survival (D-2-9): the generate source's choices and
+    // observations survive; the words, the passphrase, and the xprv
+    // do not, and the workbench lands back at its first stage. The
+    // Seed tab is chosen explicitly before the screenshot (the tab
+    // choice itself persists, its own leg below pins that).
     bounded("seed refresh", STEP_TIMEOUT, page.reload()).await?;
     click_id(page, "nav-seed-gen").await?;
     click_id(page, "seed-tab-seed").await?;
@@ -6891,9 +7251,8 @@ async fn seed_generation_legs(page: &Page, artifacts_dir: &Path) -> Result<()> {
             if (p('seed-transcript') !== '4,4,4') return 'transcript ' + p('seed-transcript');
             if (document.getElementById('seed-dice-count').textContent !== '3') return 'dice count';
             if (document.getElementById('seed-progress').textContent !== '3 rolls \u00b7 ~7.8 theoretical bits of a 256-bit reference') return 'progress ' + document.getElementById('seed-progress').textContent;
-            if (!document.getElementById('seed-words-stage').hidden || document.querySelector('#seed-words-grid input')) return 'words survived';
+            if (!document.getElementById('seed-words-stage').hidden) return 'words survived';
             if (p('seed-import-words') !== '' || p('seed-passphrase') !== '' || p('seed-xprv') !== '') return 'a secret survived';
-            if (p('seed-passphrase-applied') !== '') return 'the applied passphrase survived';
             if (!document.getElementById('seed-passphrase-stage').hidden || !document.getElementById('seed-derive-stage').hidden) return 'stages leaked';
             if (document.getElementById('seed-context-words').textContent !== 'No mnemonic loaded') return 'strip words ' + document.getElementById('seed-context-words').textContent;
             const b = document.getElementById('seed-gen-action');
@@ -7093,9 +7452,8 @@ async fn seed_workbench_legs(page: &Page, artifacts_dir: &Path) -> Result<()> {
     }
     println!("[ok] seed tab gate: an unknown stored tab restores the Seed tab");
 
-    // -- The session: import the fixture phrase and confirm. The
-    // workbench opens the Root Keys tab on the confirm.
-    click_id(page, "seed-mode-import").await?;
+    // -- The session: type the fixture phrase into the one words
+    // field; the workbench derives immediately (no confirm).
     set_value(page, "seed-import-words", WORDS).await?;
     wait_until_js(
         page,
@@ -7492,94 +7850,20 @@ async fn seed_workbench_legs(page: &Page, artifacts_dir: &Path) -> Result<()> {
     )
     .await?;
     click_id(page, "seed-tab-seed").await?;
-    set_value(page, "seed-passphrase", "treasure").await?;
-    let draft_only = eval_json(
-        page,
-        "workbench passphrase draft does not re-derive",
-        &format!(
-            r#"(() => {{
-                if (document.getElementById('seed-context-passphrase').textContent !== 'Empty') return 'strip moved per keystroke ' + document.getElementById('seed-context-passphrase').textContent;
-                if (!document.getElementById('seed-passphrase-notice').hidden) return 'notice shown per keystroke';
-                if (document.getElementById('seed-passphrase-applied').value !== '') return 'applied moved per keystroke';
-                if (document.getElementById('seed-root-xprv').value !== '{ROOT_XPRV}') return 'root keys re-derived per keystroke';
-                return 'true';
-            }})()"#,
-        ),
-    )
-    .await?;
-    if draft_only != "true" {
-        bail!("workbench passphrase draft: {draft_only}");
-    }
-    println!(
-        "[ok] workbench passphrase draft: typing re-derives nothing -- the strip, the applied value, and the root keys hold at the empty passphrase"
-    );
-    set_value(page, "seed-passphrase", "treasure").await?;
-    // The BIP 85 slot still holds the base64 child from the five-app
-    // sweep; the apply must REPLACE it (the value travels into the
-    // assertion as a JSON string literal, its characters are not a
-    // fixed shape).
+    // The live apply (the user's order): TYPING applies per
+    // keystroke -- the strip's passphrase fact and the fingerprint
+    // move with the draft, the root keys re-derive, the BIP 85 child
+    // replaces. No apply button exists.
     let child_before = field_value(page, "seed-bip85-output").await?;
     let child_needle = serde_json::to_string(&child_before)?;
-    // The PRE-apply warning (the destructive-action rule): the first
-    // press ARMS -- the warning strip shows, the button names the
-    // replacement -- and nothing derived moves yet.
-    click_id(page, "seed-gen-action").await?;
-    let armed = eval_json(
-        page,
-        "workbench apply armed",
-        &format!(
-            r#"(() => {{
-                if (document.getElementById('seed-passphrase-apply-warning').hidden) return 'warning strip hidden';
-                const b = document.getElementById('seed-gen-action');
-                if (b.textContent !== 'Really apply? Everything derived so far will be replaced. Click again') return 'button ' + b.textContent;
-                if (document.getElementById('seed-passphrase-applied').value !== '') return 'applied moved on the armed press';
-                if (!document.getElementById('seed-passphrase-notice').hidden) return 'notice shown on the armed press';
-                if (document.getElementById('seed-root-xprv').value !== '{ROOT_XPRV}') return 'root keys moved on the armed press';
-                return 'true';
-            }})()"#,
-        ),
-    )
-    .await?;
-    if armed != "true" {
-        bail!("workbench apply armed: {armed}");
-    }
-    // An edit disarms: the strip hides, the resting label returns.
-    set_value(page, "seed-passphrase", "treasure ").await?;
-    let disarmed = eval_json(
-        page,
-        "workbench apply disarmed by edit",
-        r"String(document.getElementById('seed-passphrase-apply-warning').hidden && document.getElementById('seed-gen-action').textContent === 'Apply passphrase')",
-    )
-    .await?;
-    if disarmed != "true" {
-        bail!("workbench apply disarm: {disarmed}");
-    }
     set_value(page, "seed-passphrase", "treasure").await?;
-    // The arm is a ONE-SHOT: the edit disarmed it, so the next press
-    // arms again (the safe default) and only the press after applies.
-    click_id(page, "seed-gen-action").await?;
-    let rearmed = eval_json(
-        page,
-        "workbench apply re-armed",
-        r#"String(!document.getElementById('seed-passphrase-apply-warning').hidden && document.getElementById('seed-passphrase-applied').value === '')"#,
-    )
-    .await?;
-    if rearmed != "true" {
-        bail!("workbench apply re-arm: {rearmed}");
-    }
-    // The confirming press applies: the notice, the strip, the
-    // applied value, and every derived artifact replace.
-    click_id(page, "seed-gen-action").await?;
     wait_until_js(
         page,
-        "workbench passphrase apply",
+        "workbench passphrase live apply",
         &format!(
             r#"(() => {{
-                const notice = document.getElementById('seed-passphrase-notice');
-                if (notice.hidden) return 'notice hidden';
-                if (!notice.textContent.includes('Your keys have changed. Changing the BIP 39 passphrase produces a different wallet. All root keys, addresses, and BIP 85 outputs have been recalculated.')) return 'notice copy ' + notice.textContent;
                 if (document.getElementById('seed-context-passphrase').textContent !== 'Set') return 'strip passphrase ' + document.getElementById('seed-context-passphrase').textContent;
-                if (document.getElementById('seed-passphrase-applied').value !== 'treasure') return 'applied ' + document.getElementById('seed-passphrase-applied').value;
+                if (document.getElementById('seed-context-fingerprint') !== null && document.getElementById('seed-context-fingerprint').textContent === '-') return 'fingerprint unset';
                 if (document.getElementById('seed-root-xprv').value === '{ROOT_XPRV}') return 'root keys not re-derived';
                 if (document.getElementById('seed-root-xprv').type !== 'password') return 'root xprv not masked';
                 if (document.getElementById('seed-bip85-output').value === {child_needle}) return 'bip85 child not replaced';
@@ -7589,6 +7873,9 @@ async fn seed_workbench_legs(page: &Page, artifacts_dir: &Path) -> Result<()> {
         Duration::from_secs(30),
     )
     .await?;
+    println!(
+        "[ok] workbench passphrase live apply: typing re-derived the strip, the fingerprint, the root keys, and the BIP 85 child with no button"
+    );
     // The derivation rows replace at the SAME parameters (the first
     // row's protocol index stays, the address does not).
     click_id(page, "seed-tab-derivation").await?;
@@ -7610,27 +7897,6 @@ async fn seed_workbench_legs(page: &Page, artifacts_dir: &Path) -> Result<()> {
     if rederived != "true" {
         bail!("workbench apply re-derives the derivation: {rederived}");
     }
-    // The notice survives the tab switches; the Dismiss retires it.
-    click_id(page, "seed-tab-bip85").await?;
-    let survived = eval_json(
-        page,
-        "workbench notice survives the tab switch",
-        r#"String(!document.getElementById('seed-passphrase-notice').hidden)"#,
-    )
-    .await?;
-    if survived != "true" {
-        bail!("workbench notice survives: {survived}");
-    }
-    click_id(page, "seed-tab-root-keys").await?;
-    let survived = eval_json(
-        page,
-        "workbench notice survives the second switch",
-        r#"String(!document.getElementById('seed-passphrase-notice').hidden)"#,
-    )
-    .await?;
-    if survived != "true" {
-        bail!("workbench notice survives: {survived}");
-    }
     // The strip's [Edit] jumps to the passphrase editor on the Seed tab.
     click_id(page, "seed-passphrase-edit").await?;
     let edit_jump = eval_json(
@@ -7642,19 +7908,9 @@ async fn seed_workbench_legs(page: &Page, artifacts_dir: &Path) -> Result<()> {
     if edit_jump != "true" {
         bail!("workbench strip edit jump: {edit_jump}");
     }
-    click_id(page, "seed-notice-dismiss").await?;
-    let dismissed = eval_json(
-        page,
-        "workbench notice dismissed",
-        r#"String(document.getElementById('seed-passphrase-notice').hidden)"#,
-    )
-    .await?;
-    if dismissed != "true" {
-        bail!("workbench notice dismiss: {dismissed}");
-    }
     let path = shoot(page, artifacts_dir, "40a-seed-passphrase-apply.png").await?;
     println!(
-        "[ok] workbench passphrase apply: the draft re-derives nothing, the Apply commit replaces the root keys, the derivation rows and the BIP 85 child at the same parameters, the amber notice names the change and survives the tab switches, [Edit] jumps to the editor, Dismiss retires it ({path:?})"
+        "[ok] workbench passphrase live apply: the strip's [Edit] jumps to the editor; the live typing replaced the root keys, the derivation rows and the BIP 85 child at the same parameters ({path:?})"
     );
 
     // -- The apply's STALE-ARTIFACT invalidation: a derived key sent
@@ -7683,9 +7939,7 @@ async fn seed_workbench_legs(page: &Page, artifacts_dir: &Path) -> Result<()> {
         bail!("stale invalidation reveal: {revealed}");
     }
     click_id(page, "seed-tab-seed").await?;
-    set_value(page, "seed-passphrase", "treasure two").await?;
-    click_id(page, "seed-gen-action").await?; // arm
-    click_id(page, "seed-gen-action").await?; // apply
+    set_value(page, "seed-passphrase", "treasure two").await?; // the live apply
     let invalidated = eval_json(
         page,
         "apply invalidates stale artifacts",
@@ -7695,7 +7949,7 @@ async fn seed_workbench_legs(page: &Page, artifacts_dir: &Path) -> Result<()> {
             const xprv = document.getElementById('seed-xprv');
             if (xprv.type !== 'password') return 'the revealed xprv stayed exposed';
             if (document.getElementById('seed-xprv-reveal').textContent !== 'Reveal xprv') return 'the reveal indicator did not reset';
-            if (document.getElementById('seed-passphrase-applied').value !== 'treasure two') return 'applied ' + document.getElementById('seed-passphrase-applied').value;
+            if (document.getElementById('seed-context-passphrase').textContent !== 'Set') return 'strip passphrase ' + document.getElementById('seed-context-passphrase').textContent;
             return 'true';
         })()",
     )
@@ -7767,8 +8021,8 @@ async fn seed_workbench_legs(page: &Page, artifacts_dir: &Path) -> Result<()> {
             const verdict = document.getElementById('seed-import-verdict');
             if (!verdict.hidden || verdict.textContent !== '') return 'import verdict survived';
             if (document.getElementById('seed-passphrase').value !== '') return 'passphrase survived';
-            if (document.getElementById('seed-passphrase-applied').value !== '') return 'applied survived';
-            if (document.getElementById('seed-words-grid').children.length !== 0) return 'grid survived';
+            if (document.getElementById('seed-context-passphrase').textContent !== 'Empty') return 'strip passphrase survived';
+            if (document.getElementById('seed-import-words').value !== '') return 'field survived';
             if (!document.getElementById('seed-entropy-reveal-block').hidden) return 'entropy block stuck';
             if (document.getElementById('seed-context-words').textContent !== 'No mnemonic loaded') return 'strip words';
             if (!document.getElementById('seed-context-passphrase-fact').hidden) return 'strip passphrase stuck';
@@ -7800,7 +8054,6 @@ async fn seed_workbench_legs(page: &Page, artifacts_dir: &Path) -> Result<()> {
     );
 
     click_id(page, "seed-tab-seed").await?;
-    click_id(page, "seed-mode-generate").await?;
     set_value(page, "seed-transcript", "4,4,4").await?;
     set_value(page, "seed-hex-paste", "aabbccdd").await?;
     let cleared = eval_json(
@@ -7840,19 +8093,15 @@ async fn seed_qr_legs(page: &Page, artifacts_dir: &Path, fixtures: &QrFixtureByt
     // the full words hold.
     click_id(page, "nav-seed-gen").await?;
     click_id(page, "seed-tab-seed").await?;
-    click_id(page, "seed-mode-import").await?;
-    for generate in [true, false] {
-        set_value(page, "seed-import-words", WORDS).await?;
-        set_value(page, "seed-passphrase", "test").await?;
-        click_id(page, "seed-gen-action").await?;
-        click_id(page, "seed-gen-action").await?;
-        if generate {
-            click_id(page, "seed-mode-generate").await?;
+    for pasted in [true, false] {
+        if pasted {
+            set_value(page, "seed-import-words", WORDS).await?;
         } else {
             set_value(page, "seed-import-words", "invalid").await?;
         }
+        set_value(page, "seed-passphrase", "test").await?;
         let cleared = eval_json(page, "inactive session wipe", r"(() => {
-            const fields = ['seed-import-words', 'seed-passphrase', 'seed-passphrase-applied'].map(id => document.getElementById(id));
+            const fields = ['seed-import-words', 'seed-passphrase'].map(id => document.getElementById(id));
             const clear = document.getElementById('seed-clear-session');
             if (!clear.getClientRects().length || fields.some(field => !field.value)) return 'unavailable';
             clear.click();
@@ -7861,12 +8110,9 @@ async fn seed_qr_legs(page: &Page, artifacts_dir: &Path, fixtures: &QrFixtureByt
             return String(clear.hidden && fields.every(field => !field.value));
         })()").await?;
         if cleared != "true" {
-            bail!("inactive session wipe (generate={generate}): {cleared}");
+            bail!("inactive session wipe (pasted={pasted}): {cleared}");
         }
-        println!("[ok] inactive session wipe (generate={generate})");
-        if generate {
-            click_id(page, "seed-mode-import").await?;
-        }
+        println!("[ok] inactive session wipe (pasted={pasted})");
     }
     let wipe = eval_json(
         page,
@@ -8031,6 +8277,27 @@ async fn seed_qr_legs(page: &Page, artifacts_dir: &Path, fixtures: &QrFixtureByt
     if hygiene != "true" {
         bail!("seed qr hygiene: {hygiene}");
     }
+    // The FULL-WORDS payload form (the new option): the select
+    // carries it, the render produces the matrix, and the verdict's
+    // hygiene stands.
+    select_option(page, "seed-qr-variant", "Full words (plain text)").await?;
+    // The variant change re-renders the LIVE figure (the existing
+    // behavior for every variant): the matrix is the new form's.
+    let full_words = eval_json(
+        page,
+        "full words qr renders",
+        r#"(() => {
+            const svg = document.querySelector('#seed-qr-figure svg.seed-qr-svg');
+            if (svg === null) return 'svg missing';
+            if ((svg.querySelector('path')?.getAttribute('d') ?? '').length < 100) return 'path empty';
+            return 'true';
+        })()"#,
+    )
+    .await?;
+    if full_words != "true" {
+        bail!("full words qr: {full_words}");
+    }
+    println!("[ok] full-words QR form: the plain-text words form renders and re-masks on the variant change");
     let path = shoot(page, artifacts_dir, "42-seed-qr-reveal.png").await?;
     click_id(page, "nav-verify").await?;
     click_id(page, "nav-seed-gen").await?;
@@ -8332,7 +8599,7 @@ async fn seed_qr_legs(page: &Page, artifacts_dir: &Path, fixtures: &QrFixtureByt
 }
 
 /// The round-21 finding 2: the derived-key signing handoff. The
-/// abandon vector derives its BIP 84 chain on Seed Generation, "Send
+/// abandon vector derives its BIP 84 chain on Seed tools, "Send
 /// this key to Sign" carries the leaf xprv + full path + address +
 /// profile into the Sign page's session-only fields, the provenance
 /// panel shows, the deliberate confirm gates the signing, a fixture
@@ -8369,7 +8636,6 @@ async fn derived_key_sign_legs(page: &Page, artifacts_dir: &Path) -> Result<()> 
         )
         .await?;
         click_id(page, "nav-seed-gen").await?;
-        click_id(page, "seed-mode-import").await?;
         set_value(page, "seed-import-words", words).await?;
         wait_until_js(
             page,
@@ -8537,7 +8803,7 @@ async fn derived_key_sign_legs(page: &Page, artifacts_dir: &Path) -> Result<()> 
         "[ok] derived signature: the carried leaf signed the fixture, the signature verifies, the public key is the leaf's, and the spend assembles ({path:?})"
     );
     // Two successive DIFFERENT leaves without a reload (the stale
-    // confirmation regression): back on Seed Generation the start
+    // confirmation regression): back on Seed tools the start
     // index moves to 1, the derivation runs again, and the SECOND
     // handoff must arrive with the deliberate confirmation UNTICKED
     // and the first signature's review invalidated -- the first
@@ -8741,7 +9007,7 @@ async fn xkey_legs(page: &Page, artifacts_dir: &Path) -> Result<()> {
         r"(() => {
             const intro = document.querySelector('#page-new-address .empty');
             if (!intro || !intro.textContent.includes('This page derives addresses from keys you supply.')) return 'intro ' + (intro ? intro.textContent.slice(0, 120) : 'missing');
-            if (!intro || !intro.textContent.includes('Fresh wallets and mnemonics are generated on the Seed Generation page.')) return 'intro generation';
+            if (!intro || !intro.textContent.includes('Fresh wallets and mnemonics are generated on the Seed tools page.')) return 'intro generation';
             if (!document.getElementById('new-pubkey-field').hidden) return 'pubkey field not hidden';
             if (document.getElementById('xkey-entry').hidden) return 'xkey block hidden';
             if (!document.getElementById('xkey-derive-stage').hidden) return 'stage visible';
@@ -9093,7 +9359,7 @@ async fn xkey_legs(page: &Page, artifacts_dir: &Path) -> Result<()> {
             const slot = document.getElementById('new-xkey-verdict');
             if (slot.hidden) return 'verdict hidden';
             if (!slot.textContent.includes('This is an extended PRIVATE key, not an xpub.')) return 'conclusion ' + slot.textContent.slice(0, 160);
-            if (!slot.textContent.includes('Paste it in the private field above, or use Seed Generation to make a fresh wallet.')) return 'next action';
+            if (!slot.textContent.includes('Paste it in the private field above, or use Seed tools to make a fresh wallet.')) return 'next action';
             if (slot.textContent.includes('xprv9s21')) return 'the key is echoed';
             if (!document.getElementById('new-address-action').disabled) return 'button enabled';
             if (!document.getElementById('xkey-derive-stage').hidden) return 'stage visible';
@@ -9104,7 +9370,7 @@ async fn xkey_legs(page: &Page, artifacts_dir: &Path) -> Result<()> {
     .await?;
     let path = shoot(page, artifacts_dir, "36b-xprv-into-xpub-refusal.png").await?;
     println!(
-        "[ok] xprv into xpub refusal: the pasted xprv names its mistake live (private field or Seed Generation), the button stays disabled ({path:?})"
+        "[ok] xprv into xpub refusal: the pasted xprv names its mistake live (private field or Seed tools), the button stays disabled ({path:?})"
     );
 
     // The reload purges: no key under new-xpub, the raw xprv in no
@@ -9621,14 +9887,14 @@ async fn editor_teaching_legs(page: &Page) -> Result<()> {
 
     // A height lock that signals replace-by-fee; the fixture row is
     // restored so the build legs below keep their draft.
-    set_row_input(page, "tx-input-rows", 0, 4, "5").await?;
+    set_row_input(page, "tx-input-rows", 0, 6, "5").await?;
     assert_note(
         "sequence decomposition: a height lock",
         eval_json(page, "sequence height note", &row_note(0)).await?,
         height_note,
     )?;
     println!("[ok] sequence decomposition: a height lock renders its type and value");
-    set_row_input(page, "tx-input-rows", 0, 4, "4294967295").await?;
+    set_row_input(page, "tx-input-rows", 0, 6, "4294967295").await?;
     assert_note(
         "sequence decomposition: the final marker restored",
         eval_json(page, "sequence final note again", &row_note(0)).await?,
@@ -9741,7 +10007,7 @@ async fn build_and_balance_legs(
     set_row_input(page, "tx-input-rows", 0, 1, "0").await?;
     set_row_input(page, "tx-input-rows", 0, 2, "90000").await?;
     set_row_input(page, "tx-input-rows", 0, 3, "51").await?;
-    set_row_input(page, "tx-input-rows", 0, 4, "4294967295").await?;
+    set_row_input(page, "tx-input-rows", 0, 6, "4294967295").await?;
     // The editor's teaching lines (the lock-time and sequence
     // orders), on this fixture row; the draft continues below with
     // the same facts these legs leave behind.
@@ -10187,6 +10453,251 @@ async fn build_and_balance_legs(
     transaction_checks_legs(page, artifacts_dir, fixture_tx_hex).await?;
     reorder_exact_basis_legs(page, artifacts_dir).await?;
     build_exotic_outputs_legs(page, artifacts_dir).await?;
+    signed_load_op_return_leg(page, artifacts_dir).await?;
+    psbt_load_leg(page, artifacts_dir).await?;
+    Ok(())
+}
+
+/// The user's Sparrow flow end to end through the real page: a SIGNED
+/// segwit transaction loads (the witness stack lands in its own row
+/// cell), an OP_RETURN output joins, the build exports, and the
+/// exported hex decodes on Verify with the witness stack intact --
+/// the signatures ride every rebuild (the wasm battery pins the
+/// engine level; this leg pins the page wiring). Screenshot:
+/// 31m-signed-load-op-return-witness.png.
+///
+/// The UNSIGNED PSBT shape of the same import: the Create/Edit load
+/// field accepts a base64 PSBT beside the raw hex, the input rows'
+/// amount and prevout-script cells fill from the PSBT's UTXO maps,
+/// and the OP_RETURN edit builds. Screenshot:
+/// 31m2-psbt-load-fills-rows.png.
+async fn psbt_load_leg(page: &Page, artifacts_dir: &Path) -> Result<()> {
+    // BIP 174's creator vector (the same PSBT the wasm battery pins).
+    const BIP174_PSBT: &str = "cHNidP8BAHUCAAAAASaBcTce3/KF6Tet7qSze3gADAVmy7OtZGQXE8pCFxv2AAAAAAD+////AtPf9QUAAAAAGXapFNDFmQPFusKGh2DpD9UhpGZap2UgiKwA4fUFAAAAABepFDVF5uM7gyxHBQ8k0+65PJwDlIvHh7MuEwAAAQD9pQEBAAAAAAECiaPHHqtNIOA3G7ukzGmPopXJRjr6Ljl/hTPMti+VZ+UBAAAAFxYAFL4Y0VKpsBIDna89p95PUzSe7LmF/////4b4qkOnHf8USIk6UwpyN+9rRgi7st0tAXHmOuxqSJC0AQAAABcWABT+Pp7xp0XpdNkCxDVZQ6vLNL1TU/////8CAMLrCwAAAAAZdqkUhc/xCX/Z4Ai7NK9wnGIZeziXikiIrHL++E4sAAAAF6kUM5cluiHv1irHU6m80GfWx6ajnQWHAkcwRAIgJxK+IuAnDzlPVoMR3HyppolwuAJf3TskAinwf4pfOiQCIAGLONfc0xTnNMkna9b7QPZzMlvEuqFEyADS8vAtsnZcASED0uFWdJQbrUqZY3LLh+GFbTZSYG2YVi/jnF6efkE/IQUCSDBFAiEA0SuFLYXc2WHS9fSrZgZU327tzHlMDDPOXMMJ/7X85Y0CIGczio4OFyXBl/saiK9Z9R5E5CVbIBZ8hoQDHAXR8lkqASECI7cr7vCWXRC+B3jv7NYfysb3mk6haTkzgHNEZPhPKrMAAAAAAAAA";
+    click_id(page, "nav-create-tx").await?;
+    set_value(page, "tx-load-hex", BIP174_PSBT).await?;
+    click_id(page, "tx-load-summary").await?;
+    click_id(page, "tx-load-button").await?;
+    wait_until_js(
+        page,
+        "psbt load rendered",
+        r#"String(document.getElementById('tx-load-note').textContent.includes('Imported the unsigned transaction from the PSBT'))"#,
+        Duration::from_secs(30),
+    )
+    .await?;
+    // The amount and prevout-script cells: FILLED from the PSBT's
+    // UTXO map (the raw-hex path leaves them empty).
+    let cells = eval_json(
+        page,
+        "the PSBT-filled cells",
+        r#"(() => {
+            const controls = document.querySelectorAll('#tx-input-rows .row-grid')[0].querySelectorAll('input');
+            return JSON.stringify({ sats: controls[2].value, script: controls[3].value.length });
+        })()"#,
+    )
+    .await?;
+    let filled: serde_json::Value = serde_json::from_str(&cells)?;
+    if filled["sats"].as_str().is_none_or(|sats| sats.trim().is_empty()) {
+        bail!("psbt load: the amount cell is empty; the PSBT's UTXO map should have filled it: {cells}");
+    }
+    if filled["script"].as_u64().is_none_or(|len| len < 20) {
+        bail!("psbt load: the prevout-script cell is not a script: {cells}");
+    }
+    // THE FEE BASIS: the load evidence normalizes to the unsigned
+    // transaction's own hex, so the exact basis engages over the
+    // PSBT-filled amounts -- the strip names a real "Fee:", never the
+    // estimated label (the same tx as raw hex must tell the same fee
+    // story).
+    let line = eval_json(
+        page,
+        "the PSBT load's balance line",
+        r#"JSON.stringify(document.getElementById('tx-balance-line').textContent)"#,
+    )
+    .await?;
+    let line: String = serde_json::from_str(&line)?;
+    if !line.contains("Fee: ") || line.contains("Estimated") {
+        bail!("psbt load: the strip must carry the exact fee figure over the PSBT-filled amounts, got {line:?}");
+    }
+    // And the visible load box keeps the user's pasted PSBT VERBATIM
+    // (the paste is never rewritten); the engine's evidence lives in
+    // its own hidden field.
+    let pasted = eval_json(
+        page,
+        "the visible load box text",
+        r#"JSON.stringify(document.getElementById('tx-load-hex').value)"#,
+    )
+    .await?;
+    let pasted: String = serde_json::from_str(&pasted)?;
+    if !pasted.trim().starts_with("cHN") {
+        bail!("psbt load: the visible box must keep the user's pasted PSBT verbatim, got {pasted:?}");
+    }
+    let evidence = eval_json(
+        page,
+        "the hidden load evidence",
+        r#"JSON.stringify(document.getElementById('tx-load-evidence').value)"#,
+    )
+    .await?;
+    let evidence: String = serde_json::from_str(&evidence)?;
+    if evidence.trim().starts_with("cHN") || evidence.trim().is_empty() {
+        bail!("psbt load: the hidden evidence must hold the normalized transaction hex, got {evidence:?}");
+    }
+    let path = shoot(page, artifacts_dir, "31m2-psbt-load-fills-rows.png").await?;
+    println!(
+        "[ok] PSBT import: the load field accepts a base64 PSBT, fills the amount and prevout-script cells, and the fee strip rides the exact basis over the filled cells ({path:?})"
+    );
+    // THE USER'S EXACT FLOW with a SIGNED PSBT (a Sparrow export
+    // carries its signatures in the per-input maps' final material):
+    // load -> the witness cell fills -> add OP_RETURN -> build -> the
+    // exported hex carries the witness stack (the cropping the user
+    // reported -- "no witness script" -- must stay dead).
+    const SIGNED_PSBT_HEX: &str = "70736274ff0100770100000001db6b1b20aa0fd7b23880be2ecbd4a98130974cf4748fb66092ac4d3ceb1a54770100000000feffffff02b8b4eb0b000000001976a914a457b684d7f0d539a46a45bbc043f35b59d0d96388ac0008af2f000000001976a914fd270b1ee6abcaea97fea7ad0402e8bd8ad6d77c88ac920400000001011f808d5b000000000016001479091972186c449eb1ded22b78e40d009bdf008901086b02473044022047ac8e878352d3ebbde1c94ce3a10d057c24175747116f8288e5d794d12d482f0220217f36a485cae903c713331d877c1f64677e3622ad4010726870540656fe9dcb012103ad1d8e89212f0b92c74d23bb710c00662ad1470198ac48c43f7d6f93a2a26873000000";
+    set_value(page, "tx-load-hex", SIGNED_PSBT_HEX).await?;
+    click_id(page, "tx-load-button").await?;
+    wait_until_js(
+        page,
+        "signed psbt load rendered",
+        r#"String(document.getElementById('tx-load-note').textContent.includes('finalized signatures riding the input rows'))"#,
+        Duration::from_secs(30),
+    )
+    .await?;
+    let witness_cell = eval_json(
+        page,
+        "the signed PSBT's witness cell",
+        r#"JSON.stringify(document.querySelectorAll('#tx-input-rows .row-grid')[0].querySelectorAll('input')[5].value)"#,
+    )
+    .await?;
+    let witness_cell: String = serde_json::from_str(&witness_cell)?;
+    if witness_cell.len() < 100 {
+        bail!("signed psbt load: the witness cell holds {witness_cell:?}; the finalized stack's hex is far longer");
+    }
+    // The loaded outputs trimmed under the input, then the OP_RETURN
+    // the user asks for (their exact flow).
+    let row = row_count(page, "tx-output-rows").await?;
+    set_row_input(page, "tx-output-rows", 0, 2, "5000000").await?;
+    set_row_input(page, "tx-output-rows", 1, 2, "900000").await?;
+    click_id(page, "tx-add-output").await?;
+    set_row_input(page, "tx-output-rows", row, 0, "OP_RETURN").await?;
+    set_row_input(page, "tx-output-rows", row, 1, "616e76696c").await?;
+    set_row_input(page, "tx-output-rows", row, 2, "0").await?;
+    click_id(page, "create-tx-action").await?;
+    wait_until_js(
+        page,
+        "signed psbt + op_return build rendered",
+        r#"String(document.querySelector('#create-tx-result .badge') !== null)"#,
+        Duration::from_secs(60),
+    )
+    .await?;
+    let built_hex = field_value(page, "create-tx-result-hex").await?;
+    if !built_hex.contains("6a05616e76696c") {
+        bail!("signed psbt + op_return: the built hex lacks the OP_RETURN script: {built_hex}");
+    }
+    // THE CROPPING STAYS DEAD: the exported hex carries the finalized
+    // witness stack the PSBT brought in.
+    if !built_hex.contains("473044022047ac8e878352d3ebbde1c94ce3a10d057c24175747116f8288e5d794d12d482f") {
+        bail!("signed psbt + op_return: the built hex carries NO witness stack -- the PSBT's signature material was cropped: {built_hex}");
+    }
+    // THE SPARROW ROUND TRIP: the export's copy group must say the
+    // per-input maps rode (the WitnessScript Sparrow re-imports lives
+    // in the PSBT's input map, not the transaction). The label is the
+    // textarea's aria-label; the last group is the PSBT copy.
+    let export_title = eval_json(
+        page,
+        "the export copy group names the carried input maps",
+        r#"(() => { const groups = document.querySelectorAll('#create-tx-result .result-copy');
+            if (groups.length === 0) {
+                const panel = document.querySelector('#create-tx-result');
+                return JSON.stringify("NO-GROUPS panel=" + (panel ? panel.className + " kids=" + panel.children.length : "absent"));
+            }
+            const area = groups[groups.length - 1].querySelector('textarea');
+            return JSON.stringify(area ? (area.getAttribute('aria-label') || "NO-LABEL") : "NO-AREA kids=" + groups[0].children.length);
+        })()"#,
+    )
+    .await?;
+    if !export_title.contains("input maps carried") {
+        bail!("signed psbt + op_return: the export is the creator-form skeleton (the source PSBT's maps did not ride): {export_title}");
+    }
+    if !export_title.contains("1 of 1") {
+        bail!("signed psbt + op_return: the export's carried count is not 1 of 1: {export_title}");
+    }
+    println!(
+        "[ok] signed PSBT + OP_RETURN: the load carries the PSBT's finalized witness stack into the rows, the OP_RETURN joins, and the rebuilt hex carries the witness -- nothing cropped ({path:?})"
+    );
+    Ok(())
+}
+async fn signed_load_op_return_leg(page: &Page, artifacts_dir: &Path) -> Result<()> {
+    // The BIP 143 native-P2WPKH example's SIGNED serialization: one
+    // witness input (72-byte DER signature + compressed pubkey), two
+    // payment outputs, input value 6 000 000 sats.
+    const SIGNED_BIP143: &str = "01000000000101db6b1b20aa0fd7b23880be2ecbd4a98130974cf4748fb66092ac4d3ceb1a5477010000001716001479091972186c449eb1ded22b78e40d009bdf0089feffffff02b8b4eb0b000000001976a914a457b684d7f0d539a46a45bbc043f35b59d0d96388ac0008af2f000000001976a914fd270b1ee6abcaea97fea7ad0402e8bd8ad6d77c88ac02473044022047ac8e878352d3ebbde1c94ce3a10d057c24175747116f8288e5d794d12d482f0220217f36a485cae903c713331d877c1f64677e3622ad4010726870540656fe9dcb012103ad1d8e89212f0b92c74d23bb710c00662ad1470198ac48c43f7d6f93a2a2687392040000";
+    click_id(page, "nav-create-tx").await?;
+    set_value(page, "tx-load-hex", SIGNED_BIP143).await?;
+    click_id(page, "tx-load-summary").await?;
+    click_id(page, "tx-load-button").await?;
+    wait_until_js(
+        page,
+        "signed load rendered",
+        r#"String(document.getElementById('tx-load-note').textContent.includes('1 input, 2 outputs'))"#,
+        Duration::from_secs(30),
+    )
+    .await?;
+    // The witness stack landed in its own cell (the load's transfer).
+    let witness_cell = eval_json(
+        page,
+        "the loaded witness cell",
+        r#"String(document.querySelectorAll('#tx-input-rows .row-grid')[0].querySelectorAll('input')[5].value.length)"#,
+    )
+    .await?;
+    if witness_cell.parse::<usize>()? < 100 {
+        bail!("signed load: the witness cell holds {witness_cell} chars, the stack's hex is far longer");
+    }
+    // The one cell the serialization cannot supply: the prevout amount.
+    set_row_input(page, "tx-input-rows", 0, 2, "6000000").await?;
+    // The OP_RETURN the user asks for; the loaded outputs trimmed
+    // under the input so the draft assigns honestly.
+    let row = row_count(page, "tx-output-rows").await?;
+    set_row_input(page, "tx-output-rows", 0, 2, "5000000").await?;
+    set_row_input(page, "tx-output-rows", 1, 2, "900000").await?;
+    click_id(page, "tx-add-output").await?;
+    set_row_input(page, "tx-output-rows", row, 0, "OP_RETURN").await?;
+    set_row_input(page, "tx-output-rows", row, 1, "616e76696c").await?;
+    set_row_input(page, "tx-output-rows", row, 2, "0").await?;
+    click_id(page, "create-tx-action").await?;
+    wait_until_js(
+        page,
+        "signed+op_return build rendered",
+        r#"String(document.querySelector('#create-tx-result .badge') !== null)"#,
+        Duration::from_secs(60),
+    )
+    .await?;
+    let built_hex = field_value(page, "create-tx-result-hex").await?;
+    // The OP_RETURN's bytes are in the export...
+    if !built_hex.contains("6a05616e76696c") {
+        bail!("signed+op_return: the built hex lacks the OP_RETURN script: {built_hex}");
+    }
+    // ...and the Verify round trip reads the witness stack back.
+    click_id(page, "nav-verify").await?;
+    set_value(page, "verify-data", &built_hex).await?;
+    click_id(page, "verify-action").await?;
+    wait_until_js(
+        page,
+        "signed export decoded",
+        r#"String(!document.getElementById('verify-result').hidden && document.getElementById('verify-result').textContent.includes('Decoded transaction'))"#,
+        Duration::from_secs(30),
+    )
+    .await?;
+    let witness_rows = eval_json(
+        page,
+        "the exported witness stacks",
+        r#"Array.from(document.querySelectorAll('#verify-result dt')).filter(dt => dt.textContent.trim() === 'Witness stack').map(dt => dt.nextElementSibling.textContent).join('|')"#,
+    )
+    .await?;
+    if witness_rows != "2 items" {
+        bail!("signed+op_return export: the Verify decode reads witness stacks {witness_rows:?}, expected \"2 items\" -- the exported transaction lost the signature material");
+    }
+    let path = shoot(page, artifacts_dir, "31m-signed-load-op-return-witness.png").await?;
+    println!(
+        "[ok] signed load + OP_RETURN: the exported transaction carries the witness stack the load brought in, the Verify round trip reads it back ({path:?})"
+    );
     Ok(())
 }
 
@@ -10214,7 +10725,7 @@ async fn build_exotic_outputs_legs(page: &Page, artifacts_dir: &Path) -> Result<
     set_row_input(page, "tx-input-rows", 0, 1, "0").await?;
     set_row_input(page, "tx-input-rows", 0, 2, "90000").await?;
     set_row_input(page, "tx-input-rows", 0, 3, "51").await?;
-    set_row_input(page, "tx-input-rows", 0, 4, "4294967295").await?;
+    set_row_input(page, "tx-input-rows", 0, 6, "4294967295").await?;
     for (kind, destination, sats) in [
         ("Address", "1BgGZ9tcN4rm9KBzDn7KprQz87SZ26SAMH", "87000"),
         ("OP_RETURN", "616e76696c", "0"),
@@ -10658,7 +11169,8 @@ async fn transaction_checks_legs(
     println!(
         "[ok] transaction checks: the rate section's own check row reads the custom choice as the muted dash and the typed default as the green check (stored 3000, the field at the canonical 3)"
     );
-    // Leave no fixture text in the (non-persisted) load field.
+    // Leave no fixture text in the load field (its paste is
+    // persisted now; later legs start from a clean box).
     set_value(page, "tx-load-hex", "").await?;
     Ok(())
 }
@@ -10671,18 +11183,18 @@ async fn transaction_checks_legs(
 async fn the_exact_fee_strip_survives(page: &Page, context: &str) -> Result<()> {
     wait_until_js(
         page,
-        "exact fee survives the move",
+        "the estimate's balance survives the move",
         r#"(() => {
             const line = document.getElementById('tx-balance-line').textContent;
-            if (line !== 'Remaining: 0 sats (balanced) \u00b7 Fee: 100 sats \u00b7 0.84 sats/vByte effective') return "strip " + line;
+            if (line !== 'Remaining: 0 sats (balanced) \u00b7 Fee: 100 sats') return "strip " + line;
             const figures = document.getElementById('tx-suggest-rate-figures').textContent;
-            if (figures !== 'Fee: 100 sats - 0.84 sats/vByte effective - Size: 119 vB') return "figures " + figures;
+            if (figures !== 'Fee: 100 sats - Size: 119 vB') return "figures " + figures;
             return "true";
         })()"#,
         Duration::from_secs(30),
     )
     .await?;
-    println!("[ok] reorder exact basis: the exact fee at the adopted own rate (the balanced 0.84) survives {context}");
+    println!("[ok] reorder estimate basis: the balanced target at the user's rate survives {context} (no effective-rate claim: the raw load's size is the skeleton's, unknown to sign)");
     Ok(())
 }
 
@@ -10707,10 +11219,24 @@ async fn reorder_exact_basis_legs(page: &Page, artifacts_dir: &Path) -> Result<(
     )
     .await?;
     set_row_input(page, "tx-input-rows", 0, 2, "90000").await?;
+    // The raw load carries no input material, so the basis is the
+    // estimate and NO "effective" rate renders (rating the fee over
+    // the skeleton's 119 vB read 0.84 sats/vByte effective where the
+    // signed truth was 0.45 -- the over-report this round removes).
+    // The import still SETS the box: the rate adoption reads the
+    // estimate's own figure (the actual fee over the ESTIMATED
+    // signed size -- the UTXO-less skeleton keeps the floor here),
+    // so the box takes 0.84 on deserialize and the strip balances.
     wait_until_js(
         page,
-        "reorder leg exact fee",
-        r#"String(document.getElementById('tx-balance-line').textContent === 'Remaining: 0 sats (balanced) \u00b7 Fee: 100 sats \u00b7 0.84 sats/vByte effective')"#,
+        "reorder leg estimate basis",
+        r#"(() => {
+            const box = document.getElementById('tx-suggest-rate-input').value;
+            if (box !== '0.84') return "box " + box;
+            const line = document.getElementById('tx-balance-line').textContent;
+            if (line !== 'Remaining: 0 sats (balanced) \u00b7 Fee: 100 sats') return "strip " + line;
+            return "true";
+        })()"#,
         Duration::from_secs(30),
     )
     .await?;
@@ -10720,7 +11246,7 @@ async fn reorder_exact_basis_legs(page: &Page, artifacts_dir: &Path) -> Result<(
     the_exact_fee_strip_survives(page, "the output reorder").await?;
     let path = shoot(page, artifacts_dir, "31h2-exact-fee-survives-reorder.png").await?;
     println!(
-        "[ok] reorder exact basis: the output reorder keeps the exact basis (the loaded match is position-insensitive), the strip still reads the fee 100 sats with the 357-sat target at the user's rate ({path:?})"
+        "[ok] reorder estimate basis: the box adopted the estimate's own rate on deserialize (0.84, labeled nowhere as the effective truth), and the output reorder keeps the balance (position-insensitive, amount-neutral) ({path:?})"
     );
     click_row_move(page, "tx-output-rows", 1, "up").await?;
     the_exact_fee_strip_survives(page, "the move back").await?;

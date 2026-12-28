@@ -36,7 +36,7 @@ fn run_op(op: &EditOp) -> Result<Output, CliError> {
             vout,
             script_sig_hex,
             sequence,
-        } => run_with(tx_source, |tx, tracked| {
+        } => run_with(tx_source, |tx| {
             let previous_txid = crate::commands::parse_txid(txid)?;
             let script_sig = ScriptBuf::from_hex(script_sig_hex).map_err(CliError::data)?;
             let input = TxIn {
@@ -45,14 +45,14 @@ fn run_op(op: &EditOp) -> Result<Output, CliError> {
                 sequence: Sequence::from_consensus(*sequence),
                 witness: Witness::new(),
             };
-            anvil_core::add_input(tx, input, tracked).map_err(CliError::data)
+            anvil_core::add_input(tx, input).map_err(CliError::data)
         }),
         EditOp::AddOutput {
             tx_source,
             profile,
             address_or_script,
             value_sats,
-        } => run_with(tx_source, |tx, tracked| {
+        } => run_with(tx_source, |tx| {
             let value = crate::commands::checked_amount(*value_sats)?;
             let script_pubkey =
                 crate::commands::script_pubkey_from_address_or_script(address_or_script, *profile)?;
@@ -62,7 +62,6 @@ fn run_op(op: &EditOp) -> Result<Output, CliError> {
                     value,
                     script_pubkey,
                 },
-                tracked,
             )
             .map_err(CliError::data)
         }),
@@ -70,7 +69,7 @@ fn run_op(op: &EditOp) -> Result<Output, CliError> {
             tx_source,
             script_hex,
             value_sats,
-        } => run_with(tx_source, |tx, tracked| {
+        } => run_with(tx_source, |tx| {
             let value = crate::commands::checked_amount(*value_sats)?;
             let script_pubkey = ScriptBuf::from_hex(script_hex).map_err(CliError::data)?;
             anvil_core::add_output(
@@ -79,7 +78,6 @@ fn run_op(op: &EditOp) -> Result<Output, CliError> {
                     value,
                     script_pubkey,
                 },
-                tracked,
             )
             .map_err(CliError::data)
         }),
@@ -88,7 +86,7 @@ fn run_op(op: &EditOp) -> Result<Output, CliError> {
             required,
             pubkeys,
             value_sats,
-        } => run_with(tx_source, |tx, tracked| {
+        } => run_with(tx_source, |tx| {
             let (script_pubkey, warnings) =
                 crate::commands::multisig_script_pubkey(*required, pubkeys)?;
             let value = crate::commands::checked_amount(*value_sats)?;
@@ -98,7 +96,6 @@ fn run_op(op: &EditOp) -> Result<Output, CliError> {
                     value,
                     script_pubkey,
                 },
-                tracked,
             )
             .map_err(CliError::data)?;
             outcome.report.warnings = warnings;
@@ -108,7 +105,7 @@ fn run_op(op: &EditOp) -> Result<Output, CliError> {
             tx_source,
             data_hex,
             value,
-        } => run_with(tx_source, |tx, tracked| {
+        } => run_with(tx_source, |tx| {
             let data = Vec::from_hex(data_hex).map_err(CliError::data)?;
             let value = match value {
                 // Zero is the default: a nonzero value on an unspendable
@@ -116,13 +113,13 @@ fn run_op(op: &EditOp) -> Result<Output, CliError> {
                 Some(value_sats) => crate::commands::checked_amount(*value_sats)?,
                 None => bitcoin::Amount::ZERO,
             };
-            anvil_core::add_op_return_with_value(tx, &data, value, tracked).map_err(CliError::data)
+            anvil_core::add_op_return_with_value(tx, &data, value).map_err(CliError::data)
         }),
-        EditOp::RemoveInput { tx_source, index } => run_with(tx_source, |tx, tracked| {
-            anvil_core::remove_input(tx, *index, tracked).map_err(CliError::data)
+        EditOp::RemoveInput { tx_source, index } => run_with(tx_source, |tx| {
+            anvil_core::remove_input(tx, *index).map_err(CliError::data)
         }),
-        EditOp::RemoveOutput { tx_source, index } => run_with(tx_source, |tx, tracked| {
-            anvil_core::remove_output(tx, *index, tracked).map_err(CliError::data)
+        EditOp::RemoveOutput { tx_source, index } => run_with(tx_source, |tx| {
+            anvil_core::remove_output(tx, *index).map_err(CliError::data)
         }),
         EditOp::ReplaceInput {
             tx_source,
@@ -131,7 +128,7 @@ fn run_op(op: &EditOp) -> Result<Output, CliError> {
             vout,
             script_sig_hex,
             sequence,
-        } => run_with(tx_source, |tx, tracked| {
+        } => run_with(tx_source, |tx| {
             let previous_txid = crate::commands::parse_txid(txid)?;
             let script_sig = ScriptBuf::from_hex(script_sig_hex).map_err(CliError::data)?;
             let input = TxIn {
@@ -140,14 +137,14 @@ fn run_op(op: &EditOp) -> Result<Output, CliError> {
                 sequence: Sequence::from_consensus(*sequence),
                 witness: Witness::new(),
             };
-            anvil_core::replace_input(tx, *index, input, tracked).map_err(CliError::data)
+            anvil_core::replace_input(tx, *index, input).map_err(CliError::data)
         }),
         EditOp::ReplaceOutput {
             tx_source,
             index,
             script_hex,
             value_sats,
-        } => run_with(tx_source, |tx, tracked| {
+        } => run_with(tx_source, |tx| {
             let value = crate::commands::checked_amount(*value_sats)?;
             let script_pubkey = ScriptBuf::from_hex(script_hex).map_err(CliError::data)?;
             anvil_core::replace_output(
@@ -157,25 +154,22 @@ fn run_op(op: &EditOp) -> Result<Output, CliError> {
                     value,
                     script_pubkey,
                 },
-                tracked,
             )
             .map_err(CliError::data)
         }),
-        EditOp::ReorderInputs { tx_source, order } => run_with(tx_source, |tx, tracked| {
+        EditOp::ReorderInputs { tx_source, order } => run_with(tx_source, |tx| {
             apply_permutation(
                 tx,
                 order,
-                tracked,
                 tx.input.len(),
                 "input",
                 anvil_core::reorder_input,
             )
         }),
-        EditOp::ReorderOutputs { tx_source, order } => run_with(tx_source, |tx, tracked| {
+        EditOp::ReorderOutputs { tx_source, order } => run_with(tx_source, |tx| {
             apply_permutation(
                 tx,
                 order,
-                tracked,
                 tx.output.len(),
                 "output",
                 anvil_core::reorder_output,
@@ -184,48 +178,49 @@ fn run_op(op: &EditOp) -> Result<Output, CliError> {
         EditOp::SetVersion {
             tx_source,
             new_version,
-        } => run_with(tx_source, |tx, tracked| {
-            anvil_core::set_version(tx, Version(*new_version), tracked).map_err(CliError::data)
+        } => run_with(tx_source, |tx| {
+            anvil_core::set_version(tx, Version(*new_version)).map_err(CliError::data)
         }),
         EditOp::SetLocktime {
             tx_source,
             locktime,
-        } => run_with(tx_source, |tx, tracked| {
-            anvil_core::set_locktime(tx, LockTime::from_consensus(*locktime), tracked)
+        } => run_with(tx_source, |tx| {
+            anvil_core::set_locktime(tx, LockTime::from_consensus(*locktime))
                 .map_err(CliError::data)
         }),
         EditOp::SetSequence {
             tx_source,
             index,
             sequence,
-        } => run_with(tx_source, |tx, tracked| {
-            anvil_core::set_sequence(tx, *index, Sequence::from_consensus(*sequence), tracked)
+        } => run_with(tx_source, |tx| {
+            anvil_core::set_sequence(tx, *index, Sequence::from_consensus(*sequence))
                 .map_err(CliError::data)
         }),
     }
 }
 
 /// Loads the transaction named by `tx_source` (hex or `-` for standard
-/// input), derives the tracked-signature list through the shared
-/// `tx::tracked_signatures` seam, and applies one edit closure.
+/// input) and applies one edit closure. The invalidation report is built
+/// by the core from the signatures the transaction itself carries.
 fn run_with(
     tx_source: &TxSource,
-    edit: impl Fn(&Transaction, &[usize]) -> Result<anvil_core::EditOutcome, CliError>,
+    edit: impl Fn(&Transaction) -> Result<anvil_core::EditOutcome, CliError>,
 ) -> Result<Output, CliError> {
     let hex_input = read_input(&tx_source.tx)?;
     let raw = Vec::from_hex(&hex_input).map_err(CliError::data)?;
     let tx = anvil_core::parse_tx(&raw).map_err(CliError::data)?;
-    let tracked = super::tracked_signatures(&hex_input, &tx)?;
-    let outcome = edit(&tx, &tracked)?;
+    let outcome = edit(&tx)?;
     let edited_hex = bitcoin::consensus::serialize(&outcome.transaction)
         .as_hex()
         .to_string();
-    let stderr =
-        if outcome.report.invalidated_inputs.is_empty() && outcome.report.warnings.is_empty() {
-            String::new()
-        } else {
-            output::json(&outcome.report)?
-        };
+    let stderr = if outcome.report.invalidated_inputs.is_empty()
+        && outcome.report.signature_verdicts.is_empty()
+        && outcome.report.warnings.is_empty()
+    {
+        String::new()
+    } else {
+        output::json(&outcome.report)?
+    };
     Ok(Output::with_verdict(
         format!("{edited_hex}\n"),
         stderr,
@@ -247,14 +242,12 @@ fn run_with(
 fn apply_permutation(
     tx: &Transaction,
     order: &[usize],
-    tracked: &[usize],
     count: usize,
     side: &str,
     move_op: impl Fn(
         &Transaction,
         usize,
         usize,
-        &[usize],
     ) -> Result<anvil_core::EditOutcome, anvil_core::EditError>,
 ) -> Result<anvil_core::EditOutcome, CliError> {
     if order.len() != count {
@@ -281,10 +274,13 @@ fn apply_permutation(
     // arrangement[position] = original index currently at that position.
     let mut arrangement: Vec<usize> = (0..count).collect();
     let mut current = tx.clone();
-    let mut tracked_now = tracked.to_vec();
     let mut report = anvil_core::EditReport {
         invalidated_inputs: Vec::new(),
-        warnings: Vec::new(),
+        signature_verdicts: Vec::new(),
+        // An identity permutation runs no move, so no move's report
+        // arrives; the unknown-material scan still owes the user the
+        // honesty note about material the verdicts cannot read.
+        warnings: anvil_core::EditReport::unknown_material_warnings(tx),
     };
     for (target, &wanted) in order.iter().enumerate() {
         let from = arrangement
@@ -292,20 +288,20 @@ fn apply_permutation(
             .position(|&original| original == wanted)
             .expect("permutation validated above: every original index is in the arrangement exactly once");
         if from != target {
-            let outcome = move_op(&current, from, target, &tracked_now).map_err(CliError::data)?;
+            let outcome = move_op(&current, from, target).map_err(CliError::data)?;
             current = outcome.transaction;
-            for index in &mut tracked_now {
-                *index = index_after_move(*index, from, target);
-            }
             let moved = arrangement.remove(from);
             arrangement.insert(target, moved);
-            // Each move's report names every tracked signature; the last
-            // move's covers them all. Its indices are the pre-move
-            // positions, remapped once so they match the composed
-            // transaction's final arrangement.
+            // Each move's report names the signatures the serialization
+            // carries; the last move's covers them all. Its indices are
+            // the pre-move positions, remapped once so they match the
+            // composed transaction's final arrangement.
             report = outcome.report;
             for entry in &mut report.invalidated_inputs {
                 entry.index = index_after_move(entry.index, from, target);
+            }
+            for input_report in &mut report.signature_verdicts {
+                input_report.input_index = index_after_move(input_report.input_index, from, target);
             }
         }
     }

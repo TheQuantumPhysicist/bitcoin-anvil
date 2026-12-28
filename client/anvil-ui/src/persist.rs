@@ -179,6 +179,18 @@ enum Control {
     /// secret-shaped paste (a WIF, an xprv, a mnemonic) or any other
     /// undecodable text stores nothing. See `tx_load_parses_public`.
     TxLoad,
+    /// The Create/Edit Transaction loader's VISIBLE paste (the
+    /// user's own text, either form): public material when it parses
+    /// as either a transaction or a PSBT, so a reload refills the box
+    /// with what the user pasted. See `tx_load_box_parses_public`.
+    TxLoadDraft,
+    /// The Create/Edit Transaction loader's PSBT source (the export
+    /// round trip's input): the engine's canonical base64 copy of the
+    /// loaded PSBT. Public material ONLY when it parses back as a
+    /// PSBT through the engine's own inspect (a secret-shaped paste
+    /// can never reach this field: the loader refuses it before any
+    /// parse), so any other text stores nothing.
+    TxLoadSource,
     // The imported load note: read-only status text, persisted so
     // the restore can re-show it, but never a draft item (the user
     // entered nothing there) -- the Saved Data count and list skip
@@ -386,6 +398,10 @@ const FIELDS: &[Field] = &[
         id: "broadcast-node",
         control: Control::Destination,
     },
+    Field {
+        id: "broadcast-dest-kind",
+        control: Control::Value,
+    },
     // -- Analysis
     Field {
         id: "analysis-kind",
@@ -407,13 +423,24 @@ const FIELDS: &[Field] = &[
         id: "analysis-prevouts-b",
         control: Control::Value,
     },
-    // The raw loader's draft is KIND-GATED (Control::TxLoad, the
-    // round-23 fix): a pasted WIF, xprv, or mnemonic is secret
-    // material in a public-artifact field and stores nothing -- only
-    // a value that decodes as a transaction persists.
+    // The loader's fields are parse-gated (the round-23 fix): the
+    // VISIBLE box (Control::TxLoadDraft) keeps the user's pasted
+    // text verbatim and persists it when it parses as either form (a
+    // transaction's hex or a PSBT), so a reload refills the box; the
+    // ENGINE evidence (Control::TxLoad, the normalized transaction
+    // hex) persists only when it decodes as a transaction. The app
+    // never rewrites either field's text.
     Field {
         id: "tx-load-hex",
+        control: Control::TxLoadDraft,
+    },
+    Field {
+        id: "tx-load-evidence",
         control: Control::TxLoad,
+    },
+    Field {
+        id: "tx-load-psbt",
+        control: Control::TxLoadSource,
     },
     Field {
         id: "tx-load-note",
@@ -445,7 +472,7 @@ const FIELDS: &[Field] = &[
         id: "psbt-second",
         control: Control::Value,
     },
-    // -- Seed Generation. The page survives a refresh at the entropy
+    // -- Seed tools. The page survives a refresh at the entropy
     // stage only: the generated words, the imported mnemonic, the
     // passphrase pair, and the derived xprv are SECRET and are absent
     // from this table (D-1-6). The observations themselves are NOT
@@ -534,6 +561,8 @@ pub fn row_groups() -> Vec<&'static crate::rows::GroupSpec> {
             | Control::PublicKey(_)
             | Control::VerifyData
             | Control::TxLoad
+            | Control::TxLoadDraft
+            | Control::TxLoadSource
             | Control::Choice(_)
             | Control::LoadNotice => None,
         })
@@ -678,6 +707,35 @@ fn tx_load_parses_public(value: &str) -> bool {
             .any(|profile| anvil_wasm::build::tx_load_view_typed(value, profile).is_ok())
 }
 
+/// The load box's OWN paste gate: the user pastes either form (a raw
+/// transaction's hex or a PSBT's base64), and BOTH are public
+/// material -- the box keeps the user's text verbatim across a
+/// reload, the evidence field carries the engine's normalized hex.
+/// A secret-shaped paste (a WIF, an xprv, a mnemonic) is refused
+/// before either parse, whatever it looks like.
+fn tx_load_box_parses_public(value: &str) -> bool {
+    tx_load_parses_public(value) || tx_load_source_parses_public(value)
+}
+
+/// The loader's PSBT-source gate (the export round trip's input):
+/// the engine's canonical base64 copy is public material ONLY when
+/// it parses back as a PSBT under some shipped profile (the boot
+/// prune runs before the profile restore), and a secret-shaped
+/// paste is refused before that parse. A raw transaction's hex
+/// fails the PSBT parse: the source field only ever holds the
+/// canonical PSBT copy the load wrote.
+fn tx_load_source_parses_public(value: &str) -> bool {
+    !anvil_wasm::key::is_secret_shaped_key(value)
+        && ChainProfile::iter().any(|profile| {
+            // Both PSBT text forms the loader accepts: base64 (the
+            // interchange encoding) and the hex-wire form. A gate
+            // that read only base64 silently dropped every hex-wire
+            // paste the load itself was happy to take.
+            anvil_wasm::psbt::psbt_inspect_base64_typed(value, profile).is_ok()
+                || anvil_wasm::psbt::psbt_inspect_hex_typed(value, profile).is_ok()
+        })
+}
+
 /// The boot prune's keep predicate: the stored text must parse as
 /// public key material WITHOUT knowing the profile that saved it (the
 /// prune runs before the profile's own restore). The hex shape is
@@ -799,6 +857,28 @@ pub fn prune_unparsed_public_keys() -> usize {
                     storage.remove_item(&key).ok();
                 }
             }
+            Control::TxLoadDraft => {
+                let Ok(Some(stored)) = storage.get_item(&key) else {
+                    continue;
+                };
+                if !tx_load_box_parses_public(&stored) {
+                    if anvil_wasm::key::is_secret_shaped_key(&stored) {
+                        purged_secret_shaped += 1;
+                    }
+                    storage.remove_item(&key).ok();
+                }
+            }
+            Control::TxLoadSource => {
+                let Ok(Some(stored)) = storage.get_item(&key) else {
+                    continue;
+                };
+                // The source is the engine's canonical PSBT copy: it
+                // must parse back as a PSBT (never secret-shaped
+                // material) or the draft is a phantom.
+                if !tx_load_source_parses_public(&stored) {
+                    storage.remove_item(&key).ok();
+                }
+            }
             // The choice's gate: a stored radio outside the
             // shipped set prunes (the restore would refuse it too).
             Control::Choice(_) => {
@@ -811,6 +891,19 @@ pub fn prune_unparsed_public_keys() -> usize {
             }
             Control::Value | Control::LoadNotice => continue,
         }
+    }
+    // The LEGACY loader key (the pre-evidence builds stored the load
+    // box's raw paste under the visible box's id): the same
+    // transaction-decode gate sweeps it at boot -- a WIF pasted there
+    // never persists, on any build.
+    let legacy_load_key = format!("{PREFIX}:tx-load-hex");
+    if let Ok(Some(stored)) = storage.get_item(&legacy_load_key)
+        && !tx_load_box_parses_public(&stored)
+    {
+        if anvil_wasm::key::is_secret_shaped_key(&stored) {
+            purged_secret_shaped += 1;
+        }
+        storage.remove_item(&legacy_load_key).ok();
     }
     purged_secret_shaped
 }
@@ -899,6 +992,8 @@ pub fn save_all(doc: &Document) {
                 current_profile(doc),
             ),
             Control::TxLoad => tx_load_parses_public(&value),
+            Control::TxLoadDraft => tx_load_box_parses_public(&value),
+            Control::TxLoadSource => tx_load_source_parses_public(&value),
             Control::Destination => anvil_wasm::network::destination_url_shape(&value),
             Control::Value | Control::Choice(_) | Control::LoadNotice | Control::Rows(_) => true,
         };
@@ -932,7 +1027,9 @@ fn field_value(doc: &Document, field: &Field) -> String {
         | Control::Value
         | Control::PublicKey(_)
         | Control::VerifyData
-        | Control::TxLoad => read_value(doc, field.id),
+        | Control::TxLoad
+        | Control::TxLoadDraft
+        | Control::TxLoadSource => read_value(doc, field.id),
         // The choice's value: the checked radio's id from the
         // group's known set. Nothing checked (or a radio outside
         // the set, which the shipped markup cannot produce) reads
@@ -977,9 +1074,12 @@ fn restore(doc: &Document) {
             continue;
         }
         match field.control {
-            Control::Value | Control::PublicKey(_) | Control::VerifyData | Control::TxLoad => {
-                set_value(doc, field.id, &raw)
-            }
+            Control::Value
+            | Control::PublicKey(_)
+            | Control::VerifyData
+            | Control::TxLoad
+            | Control::TxLoadDraft
+            | Control::TxLoadSource => set_value(doc, field.id, &raw),
             Control::Destination => {
                 if anvil_wasm::network::destination_url_shape(&raw) {
                     set_value(doc, field.id, &raw);
@@ -1052,6 +1152,8 @@ pub fn on_profile_changed(doc: &Document) {
             | Control::PublicKey(_)
             | Control::VerifyData
             | Control::TxLoad
+            | Control::TxLoadDraft
+            | Control::TxLoadSource
             | Control::Destination => set_value(doc, field.id, &read_value(doc, field.id)),
         }
     }
@@ -1182,7 +1284,9 @@ pub fn draft_items(doc: &Document) -> Vec<DraftItem> {
             | Control::Value
             | Control::PublicKey(_)
             | Control::VerifyData
-            | Control::TxLoad => (),
+            | Control::TxLoad
+            | Control::TxLoadDraft
+            | Control::TxLoadSource => (),
         }
         items.push(DraftItem {
             page: page_of(doc, field.id),
@@ -1330,7 +1434,7 @@ mod tests {
     /// touch nothing else), so this IS the D-1-6 promise.
     #[test]
     fn the_persistence_table_has_no_secret_field() {
-        const SECRET_IDS: [&str; 24] = [
+        const SECRET_IDS: [&str; 22] = [
             "open-wif",
             "sign-wif",
             "verify-data-secret",
@@ -1339,18 +1443,15 @@ mod tests {
             // inside the request to the destination).
             "broadcast-user",
             "broadcast-password",
-            // Seed Generation's secrets: the imported mnemonic, the
-            // generated word grid's cells, the passphrase pair, the
-            // APPLIED passphrase (the session-carry commit the tabs
-            // derive at), the derived xprv, the hex paste (user
-            // randomness), the entropy reveal pair, the BIP 39 seed
-            // hex, the root key pair, the encoding card's private
-            // half, the derivation's account encoding, the
-            // per-address WIFs, and the BIP 85 child output.
+            // Seed tools' secrets: the one words field (the
+            // generate and the import fill it), the passphrase pair,
+            // the derived xprv, the hex paste (user randomness), the
+            // entropy reveal pair, the BIP 39 seed hex, the root key
+            // pair, the encoding card's private half, the
+            // derivation's account encoding, the per-address WIFs,
+            // and the BIP 85 child output.
             "seed-import-words",
-            "seed-word-1",
             "seed-passphrase",
-            "seed-passphrase-applied",
             "seed-xprv",
             "seed-hex-paste",
             "seed-entropy-hex",
@@ -1538,6 +1639,8 @@ mod tests {
                 | super::Control::Value
                 | super::Control::VerifyData
                 | super::Control::TxLoad
+                | super::Control::TxLoadDraft
+                | super::Control::TxLoadSource
                 | super::Control::LoadNotice
                 | super::Control::Choice(_)
                 | super::Control::Rows(_) => None,
@@ -1558,6 +1661,8 @@ mod tests {
                 | super::Control::Value
                 | super::Control::PublicKey(_)
                 | super::Control::TxLoad
+                | super::Control::TxLoadDraft
+                | super::Control::TxLoadSource
                 | super::Control::LoadNotice
                 | super::Control::Choice(_)
                 | super::Control::Rows(_) => None,
@@ -1577,7 +1682,9 @@ mod tests {
         let gated: Vec<&str> = super::FIELDS
             .iter()
             .filter_map(|field| match field.control {
-                super::Control::TxLoad => Some(field.id),
+                super::Control::TxLoad
+                | super::Control::TxLoadDraft
+                | super::Control::TxLoadSource => Some(field.id),
                 super::Control::Destination
                 | super::Control::Value
                 | super::Control::PublicKey(_)
@@ -1587,7 +1694,88 @@ mod tests {
                 | super::Control::Rows(_) => None,
             })
             .collect();
-        assert_eq!(gated, ["tx-load-hex"]);
+        assert_eq!(gated, ["tx-load-hex", "tx-load-evidence", "tx-load-psbt"]);
+    }
+
+    /// The PSBT-source gate's behavior (the export round trip's
+    /// persistence): the engine's canonical PSBT copy is the ONLY
+    /// text the field keeps -- a raw transaction's hex, junk, and
+    /// secret-shaped pastes all store nothing.
+    #[test]
+    fn the_tx_load_source_gate_keeps_only_canonical_psbt() {
+        let view = anvil_wasm::build::build_tx_typed(&anvil_wasm::build::BuildArgs {
+            inputs: vec![anvil_wasm::build::InputRow {
+                previous_txid: "1111111111111111111111111111111111111111111111111111111111111111"
+                    .into(),
+                previous_vout: 0,
+                value_sats: 2_000,
+                script_pubkey_hex: "001479091972186c449eb1ded22b78e40d009bdf0089".into(),
+                script_sig_hex: String::new(),
+                witness_items: Vec::new(),
+                sequence: 0xffffffff,
+            }],
+            outputs: vec![anvil_wasm::build::OutputRow {
+                value_sats: 1_000,
+                destination: anvil_wasm::build::DestinationSpec::Address {
+                    address: "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4".into(),
+                },
+            }],
+            version: 2,
+            locktime: 0,
+            profile_id: "Mainnet".into(),
+        })
+        .expect("the minimal build");
+        let canonical = anvil_wasm::build::unsigned_tx_psbt_base64(&view.unsigned_tx_hex)
+            .expect("the creator form wraps");
+        assert!(super::tx_load_source_parses_public(&canonical));
+        assert!(!super::tx_load_source_parses_public(&view.unsigned_tx_hex));
+        assert!(!super::tx_load_source_parses_public("not a psbt"));
+        assert!(!super::tx_load_source_parses_public(V1_XPRV));
+    }
+
+    /// The load BOX's gate (the either-form paste): a raw
+    /// transaction's hex and a PSBT's base64 both store; a PSBT's
+    /// HEX-WIRE form ("70736274ff...") must store too -- the loader
+    /// accepts it (the psbt_shape check) and the gate refused only
+    /// base64, which silently dropped the paste the reload was to
+    /// keep.
+    #[test]
+    fn the_tx_load_box_gate_accepts_both_psbts_and_the_raw_hex() {
+        let view = anvil_wasm::build::build_tx_typed(&anvil_wasm::build::BuildArgs {
+            inputs: vec![anvil_wasm::build::InputRow {
+                previous_txid: "1111111111111111111111111111111111111111111111111111111111111111"
+                    .into(),
+                previous_vout: 0,
+                value_sats: 2_000,
+                script_pubkey_hex: "001479091972186c449eb1ded22b78e40d009bdf0089".into(),
+                script_sig_hex: String::new(),
+                witness_items: Vec::new(),
+                sequence: 0xffffffff,
+            }],
+            outputs: vec![anvil_wasm::build::OutputRow {
+                value_sats: 1_000,
+                destination: anvil_wasm::build::DestinationSpec::Address {
+                    address: "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4".into(),
+                },
+            }],
+            version: 2,
+            locktime: 0,
+            profile_id: "Mainnet".into(),
+        })
+        .expect("the minimal build");
+        // The raw transaction's hex: the first branch.
+        assert!(super::tx_load_box_parses_public(&view.unsigned_tx_hex));
+        // The PSBT's base64: the second branch's base64 half.
+        let psbt_base64 = anvil_wasm::build::unsigned_tx_psbt_base64(&view.unsigned_tx_hex)
+            .expect("the creator form wraps");
+        assert!(super::tx_load_box_parses_public(&psbt_base64));
+        // The PSBT's hex-wire form: the loader accepts it; the gate
+        // must too.
+        let psbt_hex = "70736274ff01003d020000000111111111111111111111111111111111111111111111111111111111111111110000000000fdffffff01905f0100000000000151000000000001010aa08601000000000001510000";
+        assert!(super::tx_load_box_parses_public(psbt_hex));
+        // The refusals stand.
+        assert!(!super::tx_load_box_parses_public("not a psbt"));
+        assert!(!super::tx_load_box_parses_public(V1_XPRV));
     }
 
     /// The load note's success class set, pinned where the

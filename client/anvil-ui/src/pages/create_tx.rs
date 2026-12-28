@@ -40,9 +40,9 @@ const LOCK_TIME_NOTE: &str = "tx-locktime-note";
 
 /// The input row's Sequence column (its position in INPUT_FIELDS;
 /// the same index the parse destructures by).
-const SEQUENCE_FIELD: usize = 4;
+const SEQUENCE_FIELD: usize = 6;
 
-/// The input row's five columns (the card's field copy, D-2-3).
+/// The input row's seven columns (the card's field copy, D-2-3).
 const INPUT_FIELDS: &[RowField] = &[
     RowField {
         name: "Previous transaction ID",
@@ -62,6 +62,16 @@ const INPUT_FIELDS: &[RowField] = &[
     RowField {
         name: "Previous output script",
         hint: "Enter its locking script in hex.",
+        kind: FieldKind::Text,
+    },
+    RowField {
+        name: "Input scriptSig (hex)",
+        hint: "Filled by a load when the transaction carries one; leave empty to build unsigned.",
+        kind: FieldKind::Text,
+    },
+    RowField {
+        name: "Witness items (hex, comma-separated)",
+        hint: "Filled by a load when the input carries a witness stack; leave empty to build unsigned.",
         kind: FieldKind::Text,
     },
     RowField {
@@ -268,8 +278,9 @@ pub fn wire(doc: &Document) {
 /// secret-shaped paste (a WIF, an xprv, a mnemonic) into the raw
 /// transaction field renders the helping refusal naming the field,
 /// the text kept in place for correcting (D-2-6). Nothing is stored
-/// regardless: the persistence gate (Control::TxLoad) refuses the
-/// value at every save. Valid transaction hex and ordinary junk stay
+/// regardless: the persistence gate (Control::TxLoadDraft, the
+/// either-form parse) refuses the value at every save. Valid
+/// transaction hex and ordinary junk stay
 /// silent; junk meets the engine's own refusal when Load runs.
 pub fn wire_loader_secret_refusal(doc: &Document) {
     for event in ["input", "change"] {
@@ -309,11 +320,13 @@ fn refuse_secret_load(note: &web_sys::HtmlElement) {
 /// door the Verify page drives (D-1-4). From load on, the fields are
 /// the source of truth: editable, rebuildable.
 ///
-/// A serialized transaction carries neither its inputs' amounts and
-/// previous-output scripts nor any witness data: those fields are
-/// left empty with their hints intact, and the fee math names what
-/// is missing (D-2-5). Signatures are not carried either: the
-/// builder assembles unsigned transactions.
+/// A serialized transaction carries neither its inputs' amounts nor
+/// their previous-output scripts: those fields are left empty with
+/// their hints intact, and the fee math names what is missing
+/// (D-2-5). The signature material the serialization does carry --
+/// each input's scriptSig and witness stack -- loads into its own
+/// columns and rides every rebuild, so the per-signature verdicts
+/// can say what an edit did to it.
 ///
 /// Shared by the page's own load control and the cross-page Edit
 /// hand-offs (Analysis's "Edit transaction", the workbench's Edit):
@@ -341,8 +354,17 @@ fn load_profile(doc: &Document) -> anvil_chain::ChainProfile {
 fn load(doc: &Document, hex: &str, origin: &str) {
     crate::nav::show_page(doc, "create-tx");
     element::<web_sys::HtmlTextAreaElement>(doc, "tx-load-hex").set_value(hex);
+    // The previous load's state dies with the new attempt: a
+    // refused load leaves no basis and no PSBT source behind.
+    element::<HtmlInputElement>(doc, "tx-load-evidence").set_value("");
+    element::<HtmlInputElement>(doc, "tx-load-psbt").set_value("");
     let note = element::<web_sys::HtmlElement>(doc, "tx-load-note");
     let refuse = || {
+        // The load state dies with every refusal, including the late
+        // ones (a version outside the builder's set lands after the
+        // evidence writes): no basis and no PSBT source behind.
+        element::<HtmlInputElement>(doc, "tx-load-evidence").set_value("");
+        element::<HtmlInputElement>(doc, "tx-load-psbt").set_value("");
         note.set_hidden(false);
         element::<web_sys::HtmlElement>(doc, "tx-load-box")
             .set_attribute("open", "")
@@ -357,18 +379,73 @@ fn load(doc: &Document, hex: &str, origin: &str) {
         refuse();
         return;
     }
-    let view = match anvil_wasm::build::tx_load_view_typed(hex, load_profile(doc)) {
-        Ok(view) => view,
-        Err(error) => {
-            note.set_class_name(&format!("load-note {}", Severity::Error.strip_classes()));
-            note.set_text_content(Some(&format!(
-                "{} Paste the transaction's complete hexadecimal encoding, then load again.",
-                error.detail
-            )));
-            refuse();
-            return;
+    // The import's two shapes: a PSBT (base64, or the wire encoding
+    // in hex) or a raw transaction's hex. The PSBT's UTXO maps fill
+    // the amount and prevout-script cells a raw hex never carries.
+    let text = hex.trim();
+    let psbt_shape =
+        text.starts_with("cHN") || text.starts_with("70736274ff") || text.starts_with("70736274FF");
+    let (view, origin_note, stored_hex) = if psbt_shape {
+        match anvil_wasm::build::tx_load_view_from_psbt_typed(hex, load_profile(doc)) {
+            Ok(loaded) => {
+                // The load evidence NORMALIZES to the transaction's
+                // own hex WITH the PSBT's finalized signature material
+                // applied: every fee-basis consumer that reads the
+                // load box (the exact basis's decode, the loaded spend
+                // weights, the prevout fill's pairing, persistence)
+                // decodes raw transaction hex. Storing the PSBT text
+                // here left the PSBT-filled amount cells computing an
+                // exact fee the basis refused to claim.
+                let evidence = loaded.unsigned_tx_hex.clone();
+                // The note says what actually loaded: a SIGNED PSBT's
+                // export carries its signatures in the per-input maps,
+                // and they rode the rows -- "unsigned ... stay in the
+                // PSBT" would be a lie about the very material this
+                // round stops cropping.
+                let material_rode = loaded.inputs.iter().any(|input| {
+                    !input.script_sig_hex.trim().is_empty() || !input.witness_items.is_empty()
+                });
+                let note = if material_rode {
+                    "Imported the transaction from the PSBT with its finalized signatures riding the input rows; the inputs' amounts and scripts filled from the PSBT's UTXO data where it carries them. "
+                } else {
+                    "Imported the unsigned transaction from the PSBT; the inputs' amounts and scripts filled from the PSBT's UTXO data where it carries them. Signatures and derivations stay in the PSBT. "
+                };
+                (loaded, note, evidence)
+            }
+            Err(error) => {
+                note.set_class_name(&format!("load-note {}", Severity::Error.strip_classes()));
+                note.set_text_content(Some(&format!(
+                    "{} Paste the PSBT (base64) or the transaction's complete hexadecimal encoding, then load again.",
+                    error.detail
+                )));
+                refuse();
+                return;
+            }
+        }
+    } else {
+        match anvil_wasm::build::tx_load_view_typed(hex, load_profile(doc)) {
+            Ok(view) => (view, origin, hex.trim().to_string()),
+            Err(error) => {
+                note.set_class_name(&format!("load-note {}", Severity::Error.strip_classes()));
+                note.set_text_content(Some(&format!(
+                    "{} Paste the transaction's complete hexadecimal encoding, then load again.",
+                    error.detail
+                )));
+                refuse();
+                return;
+            }
         }
     };
+    let origin = origin_note;
+    // The evidence takes the normalized hex; the visible box keeps
+    // the user's pasted text VERBATIM (the paste is never rewritten
+    // -- the box is the user's, the evidence is the engine's).
+    element::<HtmlInputElement>(doc, "tx-load-evidence").set_value(&stored_hex);
+    // The PSBT export's source: a PSBT load keeps the engine's
+    // canonical copy so the built transaction exports as THE PSBT
+    // edited (its per-input maps ride); a raw-hex load exports the
+    // creator form. The visible box stays untouched.
+    element::<HtmlInputElement>(doc, "tx-load-psbt").set_value(&view.source_psbt_base64);
     // The version must survive the round trip exactly: the builder's
     // select carries only versions 1-3, and a loaded version outside
     // them refuses the load rather than silently rebuilding as
@@ -394,8 +471,13 @@ fn load(doc: &Document, hex: &str, origin: &str) {
             vec![
                 input.previous_txid.clone(),
                 input.previous_vout.to_string(),
-                String::new(),
-                String::new(),
+                input
+                    .amount_sats
+                    .map(|sats| sats.to_string())
+                    .unwrap_or_default(),
+                input.script_pubkey_hex.clone(),
+                input.script_sig_hex.clone(),
+                input.witness_items.join(","),
                 input.sequence.to_string(),
             ]
         })
@@ -562,7 +644,7 @@ fn sync_bar_glyph(doc: &Document) {
 fn refresh_fill_availability(doc: &Document) {
     let bar = element::<web_sys::HtmlButtonElement>(doc, FILL_BAR);
     let static_bar = element::<web_sys::HtmlElement>(doc, FILL_BAR_STATIC);
-    if text_of(doc, "tx-load-hex").is_empty() {
+    if text_of(doc, "tx-load-evidence").is_empty() {
         bar.set_hidden(true);
         static_bar.set_hidden(false);
         element::<web_sys::HtmlElement>(doc, FILL_PANEL).set_hidden(true);
@@ -731,7 +813,7 @@ fn apply_or_refuse(
 /// and returns None; the fetch path calls this before networking, so
 /// a drifted draft sends zero requests.
 fn rows_matching_load(doc: &Document) -> Option<String> {
-    let tx_hex = text_of(doc, "tx-load-hex");
+    let tx_hex = text_of(doc, "tx-load-evidence");
     if tx_hex.is_empty() {
         render_no_load_refusal(doc);
         return None;
@@ -1074,7 +1156,7 @@ fn missing_txids(doc: &Document) -> Vec<(String, usize)> {
         .iter()
         .enumerate()
     {
-        if let [txid, _vout, sats, script, _sequence] = fields.as_slice()
+        if let [txid, _vout, sats, script, _script_sig, _witness, _sequence] = fields.as_slice()
             && (sats.trim().is_empty() || script.trim().is_empty())
         {
             let txid = txid.trim().to_string();
@@ -1395,26 +1477,65 @@ fn append_result_copies(doc: &Document) {
     let panel = crate::dom::result_panel(doc, "create-tx");
     let row = crate::dom::el(doc, "div", "result-copies");
     append_copy_group(doc, &row, "Built transaction hex", "Copy hex", &hex);
-    match anvil_wasm::build::unsigned_tx_psbt_base64(&hex) {
-        Ok(psbt) => append_copy_group(
-            doc,
-            &row,
-            "Built transaction as PSBT (base64)",
-            "Copy as PSBT",
-            &psbt,
-        ),
-        Err(error) => {
-            // The wrap refused (the build's own shape guarantees it
-            // does not): the honest disabled button names the case.
-            let button = crate::dom::el_text(doc, "button", "secondary", "Copy as PSBT");
-            button
-                .set_attribute("title", &format!("PSBT unavailable: {}", error.detail))
-                .ok();
-            button.set_attribute("disabled", "").ok();
-            row.append_child(&button).ok();
+    // The PSBT export's two forms: when the build edits a loaded
+    // PSBT, the export carries THAT PSBT's per-input maps (the
+    // witness and redeem scripts, UTXO data, derivations, and
+    // signatures the signer's tool supplied) matched by outpoint --
+    // a creator-form skeleton would strip them, and the re-imported
+    // PSBT reports a missing WitnessScript and cannot sign. The
+    // label says how many input maps rode.
+    let source_psbt = text_of(doc, "tx-load-psbt");
+    if source_psbt.is_empty() {
+        match anvil_wasm::build::unsigned_tx_psbt_base64(&hex) {
+            Ok(psbt) => append_copy_group(
+                doc,
+                &row,
+                "Built transaction as PSBT (base64)",
+                "Copy as PSBT",
+                &psbt,
+            ),
+            Err(error) => psbt_copy_unavailable(doc, &row, &error.detail),
+        }
+    } else {
+        match anvil_wasm::build::built_psbt_roundtrip_view(&source_psbt, &hex) {
+            Ok(view) => {
+                // The divergence account: a carried input whose
+                // page-applied material the maps do not hold makes
+                // the exported PSBT's wire form differ from the built
+                // hex -- named here, never silent.
+                let diverged = if view.diverged_inputs > 0 {
+                    format!(
+                        "; {} input(s) carry page material the maps do not hold",
+                        view.diverged_inputs
+                    )
+                } else {
+                    String::new()
+                };
+                append_copy_group(
+                    doc,
+                    &row,
+                    &format!(
+                        "Built transaction as PSBT (base64, {} of {} input maps carried{})",
+                        view.carried_inputs, view.input_count, diverged
+                    ),
+                    "Copy as PSBT",
+                    &view.psbt_base64,
+                )
+            }
+            Err(error) => psbt_copy_unavailable(doc, &row, &error.detail),
         }
     }
     panel.append_child(&row).ok();
+}
+
+/// The honest disabled copy button for an export the wrap refused.
+fn psbt_copy_unavailable(doc: &Document, row: &web_sys::Element, detail: &str) {
+    let button = crate::dom::el_text(doc, "button", "secondary", "Copy as PSBT");
+    button
+        .set_attribute("title", &format!("PSBT unavailable: {detail}"))
+        .ok();
+    button.set_attribute("disabled", "").ok();
+    row.append_child(&button).ok();
 }
 
 /// One copy group: the serialized artifact sits in a read-only
@@ -1466,36 +1587,12 @@ fn append_copy_group(
 fn copy_button(doc: &Document, label: &str, text: &str) -> web_sys::Element {
     let button = crate::dom::el_text(doc, "button", "secondary", label);
     button.set_attribute("type", "button").ok();
-    let click_button = button.clone();
     let text = text.to_string();
-    crate::dom::listen(
+    crate::dom::wire_clipboard_copy(
         button
-            .dyn_ref::<web_sys::EventTarget>()
-            .expect("a button is an event target"),
-        "click",
-        move |_: web_sys::Event| {
-            let Some(clipboard) = web_sys::window().map(|window| window.navigator().clipboard())
-            else {
-                click_button.set_text_content(Some("Could not copy"));
-                return;
-            };
-            let on_ok = click_button.clone();
-            let ok_callback =
-                wasm_bindgen::closure::Closure::own(move |_value: wasm_bindgen::JsValue| {
-                    on_ok.set_text_content(Some("Copied \u{2713}"));
-                });
-            let on_err = click_button.clone();
-            let err_callback =
-                wasm_bindgen::closure::Closure::own(move |_error: wasm_bindgen::JsValue| {
-                    on_err.set_text_content(Some("Could not copy"));
-                });
-            // The promise's fate is the label's own flip (the ok and
-            // the err callbacks): a rejected write surfaces in the
-            // button, never in an unhandled rejection.
-            let _ignored = clipboard
-                .write_text(&text)
-                .then2(&ok_callback, &err_callback);
-        },
+            .dyn_ref::<web_sys::HtmlButtonElement>()
+            .expect("a button is a button"),
+        move || Some(text.clone()),
     );
     button
 }
@@ -1948,8 +2045,16 @@ fn apply_loaded_spend_weights(doc: &Document, inputs: &mut [anvil_wasm::build::B
             loaded.previous_txid == input.previous_txid.trim()
                 && loaded.previous_vout == input.previous_vout
         });
+        // A zero weight is an ABSENCE, not a fact: an unsigned
+        // serialization carries no scriptSig and no witness, so its
+        // per-input cost is the skeleton's zero -- shadowing the
+        // class canonical with it read the fee rate over the
+        // UNSIGNED size (1.08 where the signed truth was 0.80). A
+        // signed input's real weight is never zero, so only real
+        // facts ride.
         if let Some(position) = position
             && let Some(weight) = weights.get(position)
+            && *weight > 0
         {
             input.spend_weight_wu = Some(*weight);
         }
@@ -1959,7 +2064,7 @@ fn apply_loaded_spend_weights(doc: &Document, inputs: &mut [anvil_wasm::build::B
 /// The loaded transaction's own inputs (the outpoints), when the load
 /// box still holds a decodable transaction.
 fn loaded_inputs(doc: &Document) -> Option<Vec<anvil_wasm::build::LoadInputRow>> {
-    let hex = text_of(doc, "tx-load-hex");
+    let hex = text_of(doc, "tx-load-evidence");
     if hex.trim().is_empty() {
         return None;
     }
@@ -1971,7 +2076,7 @@ fn loaded_inputs(doc: &Document) -> Option<Vec<anvil_wasm::build::LoadInputRow>>
 /// The loaded transaction's own per-input spend weights, in input
 /// order. None when the load box is empty or no longer decodes.
 fn loaded_spend_weights(doc: &Document) -> Option<Vec<u64>> {
-    let hex = text_of(doc, "tx-load-hex");
+    let hex = text_of(doc, "tx-load-evidence");
     if hex.trim().is_empty() {
         return None;
     }
@@ -1985,13 +2090,28 @@ fn current_fee_basis(doc: &Document) -> anvil_wasm::build::FeeBasis {
     if !draft_is_loaded_unedited(doc) {
         return anvil_wasm::build::FeeBasis::Estimated;
     }
-    match anvil_wasm::tx::tx_decode_typed(&text_of(doc, "tx-load-hex")) {
-        Ok(report) => match u64::try_from(report.vsize) {
-            Ok(actual_vsize) => anvil_wasm::build::FeeBasis::Exact { actual_vsize },
-            // Unreachable for a transaction that loaded; the honest
-            // downgrade keeps the strip alive regardless.
-            Err(_) => anvil_wasm::build::FeeBasis::Estimated,
-        },
+    match anvil_wasm::tx::tx_decode_typed(&text_of(doc, "tx-load-evidence")) {
+        Ok(report) => {
+            // The Exact basis is the loaded transaction's truth ONLY
+            // when the serialization carries its inputs' material: an
+            // UNSIGNED load's size is the skeleton's (no scriptSig,
+            // no witness), and rating the fee over it reported rates
+            // the signed transaction will never pay. A bare input
+            // downgrades the basis to the estimate, whose class
+            // canonicals grow the skeleton by the real spend weights.
+            let carries_material = report.inputs.iter().all(|input| {
+                !input.script_sig_hex.trim().is_empty() || !input.witness_items.is_empty()
+            });
+            if !carries_material {
+                return anvil_wasm::build::FeeBasis::Estimated;
+            }
+            match u64::try_from(report.vsize) {
+                Ok(actual_vsize) => anvil_wasm::build::FeeBasis::Exact { actual_vsize },
+                // Unreachable for a transaction that loaded; the honest
+                // downgrade keeps the strip alive regardless.
+                Err(_) => anvil_wasm::build::FeeBasis::Estimated,
+            }
+        }
         Err(_) => anvil_wasm::build::FeeBasis::Estimated,
     }
 }
@@ -2039,7 +2159,7 @@ fn balance_view(doc: &Document, fee_rate_milli: u64) -> StripView {
 /// describes the transaction it was loaded from.
 fn draft_is_loaded_unedited(doc: &Document) -> bool {
     anvil_wasm::build::draft_is_loaded_unedited(
-        &text_of(doc, "tx-load-hex"),
+        &text_of(doc, "tx-load-evidence"),
         load_profile(doc),
         &element::<HtmlSelectElement>(doc, "tx-version").value(),
         &element::<HtmlInputElement>(doc, "tx-locktime").value(),
@@ -2339,9 +2459,17 @@ fn refresh_balance_strip(doc: &Document) {
             // the current value, and the current value is the
             // transaction being imported. Once per import: from here
             // on the box is the user's to edit.
+            // An unsigned load's own size is not known, but it is
+            // ESTIMABLE without signatures (the UTXO's script class
+            // names the witness/scriptSig shape): the estimate's own
+            // figure is the adoption's fallback, so the box still
+            // updates on deserialize -- and the strip's "effective"
+            // label stays exclusive to the signed truth.
             if !RATE_ADOPTED.with(std::cell::Cell::get)
                 && draft_is_loaded_unedited(doc)
-                && let Some(effective) = view.effective_rate_milli
+                && let Some(effective) = view
+                    .effective_rate_milli
+                    .or(view.estimated_effective_rate_milli)
             {
                 RATE_ADOPTED.with(|flag| flag.set(true));
                 let clamped = effective.clamp(
@@ -3272,13 +3400,20 @@ fn apply_plan(doc: &Document, plan: &anvil_wasm::build::ReductionPlan) {
         anvil_wasm::build::parse_balance_inputs(&input_rows),
         anvil_wasm::build::parse_output_rows(&output_rows),
     ) {
-        (Ok(inputs), Ok(outputs)) => anvil_wasm::build::balance_view_typed(
-            &inputs,
-            &outputs,
-            &chain_profile_id(doc),
-            selected_rate(),
-            anvil_wasm::build::FeeBasis::Estimated,
-        ),
+        (Ok(mut inputs), Ok(outputs)) => {
+            // The strip's OWN basis and spend facts: an exact-basis
+            // loaded draft's plan figures are the loaded truth, not a
+            // hardcoded estimate's (which diverged and no-op'd the
+            // apply).
+            apply_loaded_spend_weights(doc, &mut inputs);
+            anvil_wasm::build::balance_view_typed(
+                &inputs,
+                &outputs,
+                &chain_profile_id(doc),
+                selected_rate(),
+                current_fee_basis(doc),
+            )
+        }
         _ => return,
     };
     let fresh = match fresh {
@@ -3477,6 +3612,7 @@ mod tests {
             total_out_sats: 0,
             fee,
             vsize_unsigned: 0,
+            estimated_effective_rate_milli: None,
             effective_rate_milli: None,
             excessive_fee_warning: None,
             checks: anvil_wasm::build::TransactionChecks {

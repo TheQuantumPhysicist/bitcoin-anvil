@@ -38,7 +38,6 @@ fn fixture_with_output(value_sat: u64) -> String {
             value: bitcoin::Amount::from_sat(value_sat),
             script_pubkey: bitcoin::ScriptBuf::from_hex(P2PKH_SCRIPT_HEX).expect("script hex"),
         },
-        &[],
     )
     .expect("edit applies");
     bitcoin::consensus::serialize(&output.transaction)

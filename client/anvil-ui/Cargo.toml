@@ -26,6 +26,7 @@ console_error_panic_hook = { workspace = true }
 web-sys = { workspace = true, features = [
     "Event",
     "EventInit",
+    "SubmitEvent",
     "Clipboard",
     "HtmlVideoElement",
     "MediaDevices",
@@ -40,6 +41,7 @@ web-sys = { workspace = true, features = [
     "Location",
     "Document",
     "Element",
+    "HtmlDocument",
     "HtmlElement",
     "HtmlFormElement",
     "HtmlInputElement",

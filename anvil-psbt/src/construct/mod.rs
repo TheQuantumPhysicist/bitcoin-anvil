@@ -63,5 +63,91 @@ pub fn from_unsigned_tx(tx: &Transaction) -> Result<psbt::Psbt, ConstructError> 
     psbt::Psbt::from_unsigned_tx(tx.clone()).map_err(ConstructError::from)
 }
 
+/// What the carry did: the rebuilt PSBT, how many of the built
+/// transaction's inputs received a base map, and how many of those
+/// matches carry page-applied material the map's final fields do not
+/// hold. Extraction re-derives a matched input from the MAPS, so a
+/// diverged input's exported wire form differs from the page's built
+/// hex -- the count is the honest account of that, never a silent
+/// drop.
+pub struct CarryOutcome {
+    /// The rebuilt PSBT.
+    pub psbt: psbt::Psbt,
+    /// Built inputs that received a base map.
+    pub carried: usize,
+    /// Carried inputs whose built scriptSig/witness differs from the
+    /// map's final material.
+    pub diverged: usize,
+}
+
+/// Rebuilds `tx` as a PSBT while carrying the per-input maps of a
+/// base PSBT (the updater handoff a loaded PSBT already carries):
+/// each built input whose previous outpoint matches a base input
+/// receives the base's whole map -- witness/non-witness UTXO,
+/// redeem/witness scripts, derivations, partial signatures, final
+/// material. Unmatched built inputs start empty (the constructor's
+/// boundary: nothing invented), and a duplicate outpoint in `tx`
+/// consumes the base's map once, so the second copy stays empty
+/// rather than double-carrying one input's facts.
+///
+/// This is the seam the workbench's PSBT export needs: an edit over
+/// a loaded PSBT (an added OP_RETURN output, a value change) must
+/// export as THE SAME PSBT edited, not as a creator-form skeleton
+/// that drops every script a signer supplied.
+pub fn carry_input_maps(
+    base: &psbt::Psbt,
+    tx: &Transaction,
+) -> Result<CarryOutcome, ConstructError> {
+    // BIP 174: the PSBT's unsigned transaction carries no scriptSigs
+    // and no witnesses -- the material lives in the per-input maps'
+    // final fields, which the carried maps already hold. A built
+    // transaction whose evidence applies that material (the load
+    // round trip's own normalization) strips it back out here rather
+    // than being refused as a signed shape.
+    let mut unsigned = tx.clone();
+    for txin in &mut unsigned.input {
+        txin.script_sig = bitcoin::ScriptBuf::new();
+        txin.witness = bitcoin::Witness::default();
+    }
+    let mut carried = from_unsigned_tx(&unsigned)?;
+    let mut carried_count = 0usize;
+    let mut diverged_count = 0usize;
+    let mut base_maps: Vec<(bitcoin::OutPoint, &psbt::Input)> = base
+        .unsigned_tx
+        .input
+        .iter()
+        .zip(&base.inputs)
+        .map(|(txin, input)| (txin.previous_output, input))
+        .collect();
+    // The comparison reads the BUILT argument's inputs (tx), never
+    // the stripped copy: the stripped form is empty by construction,
+    // so a comparison against it could only ever report zero.
+    for (txin, input) in tx.input.iter().zip(&mut carried.inputs) {
+        if let Some(position) = base_maps
+            .iter()
+            .position(|(point, _)| *point == txin.previous_output)
+        {
+            let (_, base_input) = base_maps.remove(position);
+            // The honesty account: the page's built hex carries THIS
+            // serialization's material; extraction re-derives from
+            // the MAP's final fields. A mismatch means the export
+            // and the built hex differ -- counted, never silently
+            // dropped.
+            let map_sig = base_input.final_script_sig.clone().unwrap_or_default();
+            let map_witness = base_input.final_script_witness.clone().unwrap_or_default();
+            if txin.script_sig != map_sig || txin.witness != map_witness {
+                diverged_count += 1;
+            }
+            *input = base_input.clone();
+            carried_count += 1;
+        }
+    }
+    Ok(CarryOutcome {
+        psbt: carried,
+        carried: carried_count,
+        diverged: diverged_count,
+    })
+}
+
 #[cfg(test)]
 mod tests;

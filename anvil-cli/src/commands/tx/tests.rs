@@ -405,7 +405,6 @@ fn diff_value_change_is_integer_satoshis() {
             value: bitcoin::Amount::from_sat(99_999_999),
             script_pubkey: tx.output[0].script_pubkey.clone(),
         },
-        &[],
     )
     .expect("valid edit");
     let edited_hex = bitcoin::consensus::serialize(&edited.transaction)

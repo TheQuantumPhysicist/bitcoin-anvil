@@ -277,14 +277,17 @@ fn tx_edit_add_output_adds_exactly_the_requested_output() {
         None,
     );
     assert_eq!(run.code, 0, "edit failed: {}", run.stderr);
-    // The vector's scriptSig carries push material, so the input is tracked
-    // conservatively and the output-set change is reported. The report is a
-    // triage aid, never a validity claim.
-    let report: Value = serde_json::from_str(&run.stderr).expect("stderr is valid JSON");
-    assert_eq!(report["invalidated_inputs"][0]["index"], 0);
-    assert_eq!(
-        report["invalidated_inputs"][0]["reason"],
-        "OutputSetChanged"
+    // The fixture's scriptSig is the Coinbin placeholder script (not
+    // push-only): the validity layer reads it as Unknown, so the report
+    // must WARN that no signature verdict covers it -- and must claim
+    // NO invalidation over it.
+    assert!(
+        run.stderr.contains("UnknownSignatureMaterial"),
+        "the unreadable scriptSig material must be named, not silent"
+    );
+    assert!(
+        !run.stderr.contains("\"invalidated_inputs\":[{"),
+        "no invalidation is claimed over unreadable material"
     );
 
     let after = run_anvil(
@@ -336,14 +339,12 @@ fn tx_edits_without_an_output_operation_never_touch_outputs() {
     assert_eq!(before.code, 0);
     let original_outputs = json_stdout(&before)["outputs"].clone();
 
-    // (label, argv, reports_invalidation). The txid is a syntactically
-    // valid outpoint; the empty scriptSig string means an empty scriptSig.
-    // Every signature commits to the input vector's length + outpoint
-    // order and to the output serialization, so add-input and any real
-    // (non-identity) reorder report the tracked input (the vector's
-    // scriptSig push material is tracked conservatively); a single-element
-    // identity reorder changes no byte and reports nothing.
-    let ops: Vec<(&str, Vec<&str>, bool)> = vec![
+    // (label, argv). The txid is a syntactically valid outpoint; the
+    // empty scriptSig string means an empty scriptSig. The fixture's
+    // scriptSig carries a script push, not DER signature material, so
+    // detection finds no signature and no edit over this fixture prints
+    // an invalidation report: the bytes are the truth.
+    let ops: Vec<(&str, Vec<&str>)> = vec![
         (
             "add-input",
             vec![
@@ -357,7 +358,6 @@ fn tx_edits_without_an_output_operation_never_touch_outputs() {
                 "",
                 "4294967294",
             ],
-            true,
         ),
         (
             "remove-input",
@@ -369,7 +369,6 @@ fn tx_edits_without_an_output_operation_never_touch_outputs() {
                 COINBIN_TESTNET_UNSIGNED_HEX,
                 "0",
             ],
-            true,
         ),
         (
             "reorder-inputs",
@@ -381,7 +380,6 @@ fn tx_edits_without_an_output_operation_never_touch_outputs() {
                 COINBIN_TESTNET_UNSIGNED_HEX,
                 "0",
             ],
-            false,
         ),
         (
             "reorder-outputs",
@@ -393,7 +391,6 @@ fn tx_edits_without_an_output_operation_never_touch_outputs() {
                 COINBIN_TESTNET_UNSIGNED_HEX,
                 "0",
             ],
-            false,
         ),
         (
             "set-version",
@@ -405,7 +402,6 @@ fn tx_edits_without_an_output_operation_never_touch_outputs() {
                 COINBIN_TESTNET_UNSIGNED_HEX,
                 "2",
             ],
-            true,
         ),
         (
             "set-locktime",
@@ -417,7 +413,6 @@ fn tx_edits_without_an_output_operation_never_touch_outputs() {
                 COINBIN_TESTNET_UNSIGNED_HEX,
                 "42",
             ],
-            true,
         ),
         (
             "set-sequence",
@@ -430,16 +425,22 @@ fn tx_edits_without_an_output_operation_never_touch_outputs() {
                 "0",
                 "4294967294",
             ],
-            true,
         ),
     ];
-    for (name, args, reports_invalidation) in ops {
+    for (name, args) in ops {
         let run = run_anvil(&args, None);
         assert_eq!(run.code, 0, "{name} must succeed");
-        assert_eq!(
-            run.stderr.is_empty(),
-            !reports_invalidation,
-            "{name}: only output/input-set and committed-field edits report the tracked input"
+        // The fixture's scriptSig is the Coinbin placeholder script
+        // (not push-only): the validity layer reads it as Unknown, so
+        // the report must WARN that no signature verdict covers it
+        // instead of staying silent -- and must claim NO invalidation.
+        assert!(
+            run.stderr.contains("UnknownSignatureMaterial"),
+            "{name}: the unreadable scriptSig material must be named, not silent"
+        );
+        assert!(
+            !run.stderr.contains("\"invalidated_inputs\":[{"),
+            "{name}: no invalidation is claimed over unreadable material"
         );
         let decoded = run_anvil(
             &["tx", "decode", run.stdout.trim(), "--format", "json"],
@@ -734,7 +735,11 @@ fn tampered_transaction_reports_the_signature_invalid() {
 // signature material reports the tracked input's invalidation on stderr,
 // naming the index and the committed field that changed.
 #[test]
-fn tx_edit_reports_tracked_signature_invalidation() {
+fn tx_edit_reports_signature_invalidation() {
+    // The fixture's input signs under SIGHASH_ALL in the legacy era,
+    // and every era's preimage serializes the version: the version
+    // edit invalidates it, and the report names the input and the
+    // committed field that changed.
     let run = run_anvil(
         &[
             "tx",
@@ -749,7 +754,7 @@ fn tx_edit_reports_tracked_signature_invalidation() {
     assert_eq!(run.code, 0, "the edit failed: {}", run.stderr);
     assert!(
         !run.stderr.is_empty(),
-        "an edit over signature material must report the invalidation"
+        "an edit over a signature that commits to the edited field must report it"
     );
     let report: Value = serde_json::from_str(&run.stderr).expect("stderr is valid JSON");
     assert_eq!(
