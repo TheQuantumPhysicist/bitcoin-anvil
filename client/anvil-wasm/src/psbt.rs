@@ -171,6 +171,23 @@ pub fn psbt_inspect_view_typed(
     Ok((report, psbt_view(&parsed)?))
 }
 
+/// Inspects a PSBT pasted in either text form: the canonical base64
+/// or the wire encoding in hex. The base64 parse is tried first, the
+/// hex parse second, and the base64 error is the reported one when
+/// neither parses (both forms' refusals name the PSBT text).
+pub fn psbt_inspect_text_typed(
+    text: &str,
+    profile: ChainProfile,
+) -> Result<(anvil_psbt::InspectReport, PsbtView), WasmError> {
+    match psbt_inspect_view_typed(text, PsbtEncoding::Base64, profile) {
+        Ok(both) => Ok(both),
+        Err(base64_error) => match psbt_inspect_view_typed(text, PsbtEncoding::Hex, profile) {
+            Ok(both) => Ok(both),
+            Err(_) => Err(base64_error),
+        },
+    }
+}
+
 /// Merges two PSBTs per BIP 174; conflicts are refused, never picked.
 pub fn psbt_combine_typed(
     psbt_base64_a: &str,
@@ -433,28 +450,162 @@ pub fn psbt_inspect_report(
     ];
     let mut evidence = Vec::new();
     let mut missing_facts = Vec::new();
-    for input in &report.missing.inputs {
-        let mut rows = vec![Row::text("Input type", input.input_type.to_string())];
-        for missing in &input.missing_for_signing {
-            rows.push(Row::text("Missing for signing", missing.to_string()));
-            missing_facts.push(format!(
-                "input {}: missing {missing} for signing",
-                input.index
+
+    // The wallet-level derivation records: one row per global xpub.
+    if !report.global.xpubs.is_empty() {
+        let mut xpub_rows = Vec::new();
+        for xpub in &report.global.xpubs {
+            xpub_rows.push(Row::text(
+                format!("Extended key (master fingerprint {})", xpub.fingerprint),
+                format!("{} {}", xpub.derivation_path, xpub.xpub),
             ));
         }
-        for missing in &input.missing_for_finalization {
-            rows.push(Row::text("Missing for finalization", missing.to_string()));
-            missing_facts.push(format!(
-                "input {}: missing {missing} for finalization",
-                input.index
+        evidence.push(EvidenceGroup::new("Global extended keys", xpub_rows));
+    }
+
+    // Per-input detail: every field the input map carries, in input
+    // order. A signer (or the owner) can read the whole contract from
+    // these rows without a second tool.
+    let mut input_groups: Vec<(String, Vec<Row>)> = Vec::new();
+    for (index, input) in report.inputs.iter().enumerate() {
+        let mut rows = vec![
+            Row::text(
+                "Spends",
+                format!("{}:{}", input.outpoint.txid, input.outpoint.vout),
+            ),
+            Row::number("Sequence", u64::from(input.sequence)),
+        ];
+        if let Some(utxo) = &input.witness_utxo {
+            rows.push(Row::sats("Witness UTXO value", utxo.value_sat));
+            if let Some(address) = &utxo.address {
+                rows.push(Row::address("Witness UTXO address", address.clone()));
+            }
+            rows.push(Row::hex("Witness UTXO script", utxo.script.hex.clone()));
+            rows.push(Row::asm(
+                "Witness UTXO script (asm)",
+                utxo.script.asm.clone(),
             ));
         }
-        evidence.push(EvidenceGroup::new(format!("Input #{}", input.index), rows));
+        if let Some(utxo) = &input.non_witness_utxo {
+            rows.push(Row::text("Spent transaction (txid)", utxo.txid.clone()));
+            rows.push(Row::sats("Spent output value", utxo.spent_output.value_sat));
+            rows.push(Row::hex(
+                "Spent output script",
+                utxo.spent_output.script.hex.clone(),
+            ));
+            if let Some(address) = &utxo.spent_output.address {
+                rows.push(Row::address("Spent output address", address.clone()));
+            }
+        }
+        if let Some(script) = &input.redeem_script {
+            rows.push(Row::hex("Redeem script", script.hex.clone()));
+            rows.push(Row::asm("Redeem script (asm)", script.asm.clone()));
+        }
+        if let Some(script) = &input.witness_script {
+            rows.push(Row::hex("Witness script", script.hex.clone()));
+            rows.push(Row::asm("Witness script (asm)", script.asm.clone()));
+        }
+        for key in &input.bip32_derivation {
+            rows.push(Row::text(
+                format!("Derivation path (master fingerprint {})", key.fingerprint),
+                format!("{} {}", key.derivation_path, key.pubkey),
+            ));
+        }
+        rows.push(Row::number(
+            "Partial signatures",
+            widen(input.partial_sigs.count),
+        ));
+        for sig in &input.partial_sigs.entries {
+            rows.push(Row::text(
+                format!("Signature by {}", sig.p2pkh_address),
+                sig.signature_hex.clone(),
+            ));
+        }
+        if let Some(sighash) = &input.sighash_type {
+            let name = sighash
+                .standard_name
+                .clone()
+                .unwrap_or_else(|| format!("raw {}", sighash.raw));
+            rows.push(Row::text("Sighash type", name));
+        }
+        if let Some(taproot) = &input.taproot {
+            if let Some(key) = &taproot.internal_key {
+                rows.push(Row::hex("Taproot internal key", key.clone()));
+            }
+            if let Some(root) = &taproot.merkle_root {
+                rows.push(Row::hex("Taproot merkle root", root.clone()));
+            }
+            rows.push(Row::text(
+                "Taproot script leaves",
+                format!(
+                    "{} script(s), {} key origin(s)",
+                    taproot.script_count, taproot.key_origin_count
+                ),
+            ));
+        }
+        if let Some(sig) = &input.final_script_sig {
+            rows.push(Row::hex("Final scriptSig", sig.hex.clone()));
+            rows.push(Row::asm("Final scriptSig (asm)", sig.asm.clone()));
+        }
+        if let Some(witness) = &input.final_script_witness {
+            rows.push(Row::text("Final witness items", witness.items.join(", ")));
+        }
+        input_groups.push((format!("Input #{index}"), rows));
+    }
+    // The missing-for-signing/finalization rows fold into the input
+    // group they belong to (the missing report iterates in input
+    // order with its own index).
+    for missing_input in &report.missing.inputs {
+        let title = format!("Input #{}", missing_input.index);
+        if let Some((_, rows)) = input_groups.iter_mut().find(|(group, _)| *group == title) {
+            rows.push(Row::text(
+                "Input type",
+                missing_input.input_type.to_string(),
+            ));
+            for missing in &missing_input.missing_for_signing {
+                rows.push(Row::text("Missing for signing", missing.to_string()));
+                missing_facts.push(format!(
+                    "input {}: missing {missing} for signing",
+                    missing_input.index
+                ));
+            }
+            for missing in &missing_input.missing_for_finalization {
+                rows.push(Row::text("Missing for finalization", missing.to_string()));
+                missing_facts.push(format!(
+                    "input {}: missing {missing} for finalization",
+                    missing_input.index
+                ));
+            }
+        }
+    }
+    for (title, rows) in input_groups {
+        evidence.push(EvidenceGroup::new(title, rows));
     }
     for (index, output) in report.outputs.iter().enumerate() {
         let mut rows = vec![Row::sats("Value", output.value_sat)];
         if let Some(address) = &output.address {
             rows.push(Row::address("Address", address.clone()));
+        }
+        rows.push(Row::hex("Script", output.script_pubkey.hex.clone()));
+        rows.push(Row::asm("Script (asm)", output.script_pubkey.asm.clone()));
+        for key in &output.bip32_derivation {
+            rows.push(Row::text(
+                format!("Derivation path (master fingerprint {})", key.fingerprint),
+                format!("{} {}", key.derivation_path, key.pubkey),
+            ));
+        }
+        if let Some(script) = &output.redeem_script {
+            rows.push(Row::hex("Redeem script", script.hex.clone()));
+            rows.push(Row::asm("Redeem script (asm)", script.asm.clone()));
+        }
+        if let Some(script) = &output.witness_script {
+            rows.push(Row::hex("Witness script", script.hex.clone()));
+            rows.push(Row::asm("Witness script (asm)", script.asm.clone()));
+        }
+        if let Some(taproot) = &output.taproot
+            && let Some(key) = &taproot.internal_key
+        {
+            rows.push(Row::hex("Taproot internal key", key.clone()));
         }
         evidence.push(EvidenceGroup::new(format!("Output #{index}"), rows));
     }

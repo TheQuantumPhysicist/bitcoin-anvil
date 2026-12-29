@@ -3,7 +3,8 @@
 # Package the wasm UI as a zippable, locally-runnable bundle: build the
 # release site with trunk (wasm32-unknown-unknown), assemble
 # build-tools/out/anvil-ui-<version>-<date>/ -- the built dist/, a
-# self-contained COOP/COEP server (serve.py), a plain README.txt, and
+# patched httpd.conf for apache (the apache-conf.sh derivation),
+# run instructions (README-selfhost.txt), and
 # SHA256SUMS over the package contents -- then zip the folder with
 # python's zipfile module (no `zip` binary dependency) and print the
 # zip path plus its sha256. Digests use python hashlib so the script
@@ -45,11 +46,15 @@ mkdir -p "$PKG/dist"
 # (a) the built site, copied. The glob skips trunk's dotfile lock.
 cp -R "$UI_DIR"/dist/* "$PKG/dist/"
 
-# (b) the self-contained server (repo-free, path-free; see serve.py).
-cp "$SCRIPT_DIR/serve.py" "$PKG/serve.py"
-
-# (c) the plain-words README.
-cp "$SCRIPT_DIR/package-README.txt" "$PKG/README.txt"
+# (b) the httpd.conf the copy runs on: the stock image's own config
+# patched by the ONE shared derivation (apache-conf.sh), pulled from
+# the same image the run instructions use, and (c) the run
+# instructions.
+podman run --rm docker.io/library/httpd:alpine \
+  cat /usr/local/apache2/conf/httpd.conf > "$PKG/httpd.conf" \
+  || fail "could not read the stock httpd.conf from the httpd image"
+sh "$SCRIPT_DIR/apache-conf.sh" "$PKG/httpd.conf"
+cp "$SCRIPT_DIR/README-selfhost.txt" "$PKG/README.txt"
 
 # (d) SHA256SUMS over the package contents, relative to the package
 # root (self-excluded; hashlib so no coreutils dependency).

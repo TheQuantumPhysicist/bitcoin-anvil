@@ -27,6 +27,16 @@ CHROMIUM_ARGS=(
   about:blank
 )
 
+# A compose-network origin (http://httpd:8080) is NOT a secure
+# context: the browser's loopback exception names only
+# localhost/127.x/[::1], and the page's UA-CH, camera, and clipboard
+# APIs die without one. Chromium's dev flag marks the exact origin
+# secure; the loopback origins (the default SPA_URL) need nothing.
+case "${SPA_URL:-}" in
+  http://localhost:*|http://127.0.0.1:*|http://\[::1\]:*) ;;
+  http://*) CHROMIUM_ARGS+=("--unsafely-treat-insecure-origin-as-secure=$SPA_URL") ;;
+esac
+
 if [ ! -x /driver/anvil-e2e-driver ]; then
   exec chromium "${CHROMIUM_ARGS[@]}"
 fi

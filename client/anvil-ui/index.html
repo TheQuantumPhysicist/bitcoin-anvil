@@ -1066,7 +1066,7 @@ body[data-boot="ready"] #boot-curtain { display: none; }
   <form id="psbt-form" novalidate>
     <label class="field"><span class="field-name">PSBT</span>
       <textarea id="psbt-artifact" rows="6" spellcheck="false" class="mono"></textarea>
-      <span class="hint">Enter a Base64-encoded PSBT v0 (BIP 174).</span>
+      <span class="hint" id="psbt-artifact-hint">Enter a Base64-encoded PSBT v0 (BIP 174).</span>
     </label>
     <label class="field"><span class="field-name">Operation</span>
       <select id="psbt-operation">

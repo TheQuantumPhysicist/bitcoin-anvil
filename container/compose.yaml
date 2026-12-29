@@ -1,0 +1,14 @@
+# The self-host deployment: the site with the Download tab and the
+# self-host zip baked into the httpd image. One command, from the
+# repository root (the absolute path: podman-compose resolves a
+# relative -f against the wrong directory over a remote socket):
+#   podman compose -f "$(pwd)/container/compose.yaml" up -d
+# The port follows ANVIL_SELFHOST_PORT when set (default 5555).
+services:
+  anvil:
+    build:
+      context: ..
+      dockerfile: container/Containerfile
+    image: anvil-selfhost
+    ports:
+      - "127.0.0.1:${ANVIL_SELFHOST_PORT:-5555}:8080"

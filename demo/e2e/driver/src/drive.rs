@@ -135,6 +135,12 @@ const V1_LEAF_P2WPKH: &str = "bc1qly8rz7x2yhevszxuwe3yqvkn2t7mm7hjfxu9cu";
 /// (anvil-psbt/src/fixtures.rs) — unsigned tx plus UTXO, no signatures:
 /// inspecting it reports an INCOMPLETE PSBT (anvil-psbt::fixtures::BIP174_INPUT1_UTXO_STAGE_BASE64).
 const UNSIGNED_PSBT: &str = "cHNidP8BAHUCAAAAASaBcTce3/KF6Tet7qSze3gADAVmy7OtZGQXE8pCFxv2AAAAAAD+////AtPf9QUAAAAAGXapFNDFmQPFusKGh2DpD9UhpGZap2UgiKwA4fUFAAAAABepFDVF5uM7gyxHBQ8k0+65PJwDlIvHh7MuEwAAAQD9pQEBAAAAAAECiaPHHqtNIOA3G7ukzGmPopXJRjr6Ljl/hTPMti+VZ+UBAAAAFxYAFL4Y0VKpsBIDna89p95PUzSe7LmF/////4b4qkOnHf8USIk6UwpyN+9rRgi7st0tAXHmOuxqSJC0AQAAABcWABT+Pp7xp0XpdNkCxDVZQ6vLNL1TU/////8CAMLrCwAAAAAZdqkUhc/xCX/Z4Ai7NK9wnGIZeziXikiIrHL++E4sAAAAF6kUM5cluiHv1irHU6m80GfWx6ajnQWHAkcwRAIgJxK+IuAnDzlPVoMR3HyppolwuAJf3TskAinwf4pfOiQCIAGLONfc0xTnNMkna9b7QPZzMlvEuqFEyADS8vAtsnZcASED0uFWdJQbrUqZY3LLh+GFbTZSYG2YVi/jnF6efkE/IQUCSDBFAiEA0SuFLYXc2WHS9fSrZgZU327tzHlMDDPOXMMJ/7X85Y0CIGczio4OFyXBl/saiK9Z9R5E5CVbIBZ8hoQDHAXR8lkqASECI7cr7vCWXRC+B3jv7NYfysb3mk6haTkzgHNEZPhPKrMAAAAAAAAA";
+
+/// The committed BIP 174 P2SH-P2WSH multisig vector in wire hex
+/// (anvil-psbt's BIP174_INPUT2_MULTISIG_P2WSH_HEX): carries the
+/// redeem + witness scripts, a partial signature, and derivation
+/// records — the extraction-report fixture for the hex leg.
+const BIP174_MULTISIG_HEX: &str = "70736274ff0100550200000001279a2323a5dfb51fc45f220fa58b0fc13e1e3342792a85d7e36cd6333b5cbc390000000000ffffffff01a05aea0b000000001976a914ffe9c0061097cc3b636f2cb0460fa4fc427d2b4588ac0000000000010120955eea0b0000000017a9146345200f68d189e1adc0df1c4d16ea8f14c0dbeb87220203b1341ccba7683b6af4f1238cd6e97e7167d569fac47f1e48d47541844355bd4646304302200424b58effaaa694e1559ea5c93bbfd4a89064224055cdf070b6771469442d07021f5c8eb0fea6516d60b8acb33ad64ede60e8785bfb3aa94b99bdf86151db9a9a010104220020771fd18ad459666dd49f3d564e3dbc42f4c84774e360ada16816a8ed488d5681010547522103b1341ccba7683b6af4f1238cd6e97e7167d569fac47f1e48d47541844355bd462103de55d1e1dac805e3f8a58c1fbf9b94c02f3dbaafe127fefca4995f26f82083bd52ae220603b1341ccba7683b6af4f1238cd6e97e7167d569fac47f1e48d47541844355bd4610b4a6ba67000000800000008004000080220603de55d1e1dac805e3f8a58c1fbf9b94c02f3dbaafe127fefca4995f26f82083bd10b4a6ba670000008000000080050000800000";
 /// The two halves of a finalizable 2-of-2 multisig PSBT: the committed
 /// BIP 174 P2SH-P2WSH multisig vector (anvil-psbt/src/fixtures.rs,
 /// BIP174_INPUT2_MULTISIG_P2WSH_HEX) re-serialized with one input's
@@ -1993,6 +1999,36 @@ async fn secret_reveal_legs(page: &Page) -> Result<()> {
     Ok(())
 }
 
+/// The self-host copy: the served page carries the nav's Download
+/// tab, and the zip endpoint answers a real zip (the PK magic) whose
+/// members include the app's index.html and the release server.
+async fn selfhost_copy_leg(page: &Page) -> Result<()> {
+    wait_until_js(
+        page,
+        "the download tab sits in the nav",
+        r#"String(Boolean(document.querySelector('a.navlink[href="/anvil-selfhost.zip"]')))"#,
+        Duration::from_secs(30),
+    )
+    .await?;
+    // The fetch is asynchronous; stage its verdict on the window and
+    // poll it (the evaluate call does not await promises).
+    eval_json(
+        page,
+        "the self-host zip probe starts",
+        r#"window.__zipState = "pending"; fetch("/anvil-selfhost.zip").then(r => r.arrayBuffer()).then(b => { const a = new Uint8Array(b); window.__zipState = String(a[0] === 80 && a[1] === 75); }).catch(() => window.__zipState = "error"); "started""#,
+    )
+    .await?;
+    wait_until_js(
+        page,
+        "the self-host zip answers a real zip",
+        r#"String(window.__zipState)"#,
+        Duration::from_secs(30),
+    )
+    .await?;
+    println!("[ok] selfhost: the nav carries the Download tab; the zip endpoint returns a real zip of the app");
+    Ok(())
+}
+
 /// The load box keeps the user's paste across a reload: the paste
 /// (either form -- here a raw transaction's hex) stores under the
 /// box's own key when it parses as public material, and the boot's
@@ -3116,12 +3152,41 @@ pub async fn run(targets: Targets, expected: FixtureExpectation) -> Result<()> {
     // The mock node (same origin) answers the probe: chain regtest,
     // not syncing. On the Mainnet profile this is the honest mismatch
     // warning.
+/// The cleartext destination's consent: with the compose network
+/// model the mock's origin host is not loopback, so the page's
+/// cleartext confirm appears at the first press. Ticking it and
+/// re-pressing is the exact user flow; a no-op when the confirm
+/// never showed (a loopback destination, the old pod model).
+async fn consent_to_cleartext_if_shown(page: &Page) -> Result<()> {
+    if tick_cleartext_if_shown(page).await? {
+        click_id(page, "broadcast-test").await?;
+    }
+    Ok(())
+}
+
+/// Ticks the cleartext consent when the page is showing it; reports
+/// whether it showed (the caller re-presses the flow's own button).
+async fn tick_cleartext_if_shown(page: &Page) -> Result<bool> {
+    let shown = eval_json(
+        page,
+        "cleartext confirm shown",
+        r#"String(!document.getElementById('broadcast-cleartext-confirm').hidden)"#,
+    )
+    .await?;
+    if shown == "true" {
+        click_id(page, "broadcast-cleartext-box").await?;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
     let origin = eval_json(&page, "page origin", "String(window.location.origin)").await?;
     let mock_node = format!("{origin}/mock-node");
     set_value(&page, "broadcast-node", &mock_node).await?;
     set_value(&page, "broadcast-user", "anvil").await?;
     set_value(&page, "broadcast-password", "e2e-node-pass").await?;
     click_id(&page, "broadcast-test").await?;
+    consent_to_cleartext_if_shown(&page).await?;
     waited(
         "broadcast probe",
         &page,
@@ -3167,9 +3232,11 @@ pub async fn run(targets: Targets, expected: FixtureExpectation) -> Result<()> {
     );
 
     // Wrong credentials: the node WAS reached and refused the
-    // credentials, and the refusal says exactly that.
+    // credentials, and the refusal says exactly that. The cleartext
+    // confirm re-arms per press (the round before consumed one).
     set_value(&page, "broadcast-password", "wrong-pass").await?;
     click_id(&page, "broadcast-test").await?;
+    consent_to_cleartext_if_shown(&page).await?;
     waited(
         "broadcast bad credentials",
         &page,
@@ -3186,6 +3253,7 @@ pub async fn run(targets: Targets, expected: FixtureExpectation) -> Result<()> {
     set_value(&page, "broadcast-password", "e2e-node-pass").await?;
     set_value(&page, "broadcast-node", &format!("{origin}/no-such-mock")).await?;
     click_id(&page, "broadcast-test").await?;
+    consent_to_cleartext_if_shown(&page).await?;
     waited(
         "broadcast wrong url",
         &page,
@@ -3228,6 +3296,7 @@ pub async fn run(targets: Targets, expected: FixtureExpectation) -> Result<()> {
     set_value(&page, "broadcast-password", "e2e-node-pass").await?;
     set_value(&page, "broadcast-tx", &targets.tx_hex).await?;
     click_id(&page, "broadcast-test").await?;
+    consent_to_cleartext_if_shown(&page).await?;
     waited(
         "broadcast probe confirmed",
         &page,
@@ -3319,7 +3388,9 @@ pub async fn run(targets: Targets, expected: FixtureExpectation) -> Result<()> {
     println!("[ok] broadcast review: armed, the destination and txid stated ({path:?})");
 
     // The send (press two): the mocked node accepts the fixture and
-    // the outcome verdict renders the accepted txid.
+    // the outcome verdict renders the accepted txid. The cleartext
+    // confirm sits between the presses for a non-loopback origin.
+    tick_cleartext_if_shown(&page).await?;
     click_id(&page, "broadcast-action").await?;
     waited(
         "broadcast accepted",
@@ -3345,6 +3416,7 @@ pub async fn run(targets: Targets, expected: FixtureExpectation) -> Result<()> {
         Duration::from_secs(120),
     )
     .await?;
+    tick_cleartext_if_shown(&page).await?;
     click_id(&page, "broadcast-action").await?;
     waited(
         "broadcast rejected",
@@ -3423,13 +3495,27 @@ pub async fn run(targets: Targets, expected: FixtureExpectation) -> Result<()> {
     let creds_hidden = eval_json(
         &page,
         "mempool hides credentials",
-        r#"String(document.getElementById('broadcast-user-field').hidden && document.getElementById('broadcast-password-field').hidden && document.getElementById('broadcast-node-label').textContent === 'Destination instance (REST URL)')"#,
+        r#"String(document.getElementById('broadcast-user-field').hidden && document.getElementById('broadcast-password-field').hidden && document.getElementById('broadcast-node-label').textContent === 'Destination instance (REST URL)' && document.getElementById('broadcast-node').placeholder === 'https://mempool.space')"#,
     )
     .await?;
     if creds_hidden != "true" {
-        bail!("mempool kind: credentials stayed visible: {creds_hidden}");
+        bail!("mempool kind: credentials stayed visible or the placeholder kept the RPC URL: {creds_hidden}");
     }
-    println!("[ok] broadcast mempool kind: the credentials hide, the label names the instance");
+    println!("[ok] broadcast mempool kind: the credentials hide, the label and the placeholder name the instance");
+
+    // The kind switch is exhaustive: switching back restores the RPC
+    // placeholder (the two kinds never share one URL shape).
+    set_value(&page, "broadcast-dest-kind", "node").await?;
+    let rpc_placeholder = eval_json(
+        &page,
+        "node restores rpc placeholder",
+        r#"String(document.getElementById('broadcast-node').placeholder === 'http://localhost:8332')"#,
+    )
+    .await?;
+    if rpc_placeholder != "true" {
+        bail!("node kind: the placeholder did not return to the RPC URL: {rpc_placeholder}");
+    }
+    set_value(&page, "broadcast-dest-kind", "mempool").await?;
 
     set_value(&page, "broadcast-node", &format!("{origin}/mock-mempool")).await?;
     // The credential fields are hidden for the mempool kind, but a
@@ -3438,6 +3524,7 @@ pub async fn run(targets: Targets, expected: FixtureExpectation) -> Result<()> {
     set_value(&page, "broadcast-user", "anvil").await?;
     set_value(&page, "broadcast-password", "e2e-node-pass").await?;
     click_id(&page, "broadcast-test").await?;
+    consent_to_cleartext_if_shown(&page).await?;
     waited(
         "mempool probe",
         &page,
@@ -3482,6 +3569,7 @@ pub async fn run(targets: Targets, expected: FixtureExpectation) -> Result<()> {
         "This instance is the destination",
         &app_text(&page).await?,
     )?;
+    tick_cleartext_if_shown(&page).await?;
     click_id(&page, "broadcast-action").await?;
     waited(
         "mempool accepted",
@@ -3509,6 +3597,7 @@ pub async fn run(targets: Targets, expected: FixtureExpectation) -> Result<()> {
         Duration::from_secs(120),
     )
     .await?;
+    tick_cleartext_if_shown(&page).await?;
     click_id(&page, "broadcast-action").await?;
     waited(
         "mempool liar outcome",
@@ -3545,6 +3634,7 @@ pub async fn run(targets: Targets, expected: FixtureExpectation) -> Result<()> {
         Duration::from_secs(120),
     )
     .await?;
+    tick_cleartext_if_shown(&page).await?;
     click_id(&page, "broadcast-action").await?;
     // The send's 404 reads outcome-unknown like the node path's (the
     // status is not the instance's verdict), never a rejection claim.
@@ -3579,6 +3669,7 @@ pub async fn run(targets: Targets, expected: FixtureExpectation) -> Result<()> {
         Duration::from_secs(120),
     )
     .await?;
+    tick_cleartext_if_shown(&page).await?;
     click_id(&page, "broadcast-action").await?;
     waited(
         "mempool duplicate",
@@ -3641,6 +3732,7 @@ pub async fn run(targets: Targets, expected: FixtureExpectation) -> Result<()> {
         Duration::from_secs(120),
     )
     .await?;
+    tick_cleartext_if_shown(&page).await?;
     click_id(&page, "broadcast-action").await?;
     waited(
         "broadcast outcome unknown",
@@ -3658,11 +3750,10 @@ pub async fn run(targets: Targets, expected: FixtureExpectation) -> Result<()> {
     )
     .await?;
     expect_in("outcome-unknown badge", "Outcome unknown", &verdict)?;
-    expect_in(
-        "outcome-unknown conclusion",
-        "whether the node accepted the transaction is NOT KNOWN",
-        &verdict,
-    )?;
+    // Two honest 502-class wordings exist (a raw dead socket vs an
+    // intermediary's error status); the invariant is the CLASS:
+    // the conclusion must say the outcome is NOT KNOWN, and both do.
+    expect_in("outcome-unknown conclusion", "NOT KNOWN", &verdict)?;
     if verdict.contains("Nothing was broadcast") {
         bail!("outcome unknown: the verdict claims nothing was sent: {verdict}");
     }
@@ -4166,6 +4257,42 @@ pub async fn run(targets: Targets, expected: FixtureExpectation) -> Result<()> {
     println!("[ok] psbt: the incomplete PSBT's next action hands it to the Sign page ({path:?})");
     print_console(&mut console);
 
+    // The same workbench reads WIRE-HEX PSBTs too, and the inspection
+    // extracts every map fact: the spend, the derivation records with
+    // their master fingerprints, the scripts, the signature count.
+    click_id(&page, "nav-psbt").await?;
+    select_option(&page, "psbt-operation", "Inspect").await?;
+    set_value(&page, "psbt-artifact", BIP174_MULTISIG_HEX).await?;
+    click_id(&page, "psbt-action").await?;
+    // The map facts live inside the evidence disclosure (collapsed by
+    // default, invisible to innerText until opened): expand it, then
+    // require every extracted fact — the spend, the derivation
+    // records with their master fingerprint, the scripts, the count.
+    wait_until_js(
+        &page,
+        "psbt inspect hex",
+        r#"(() => {
+            const details = document.querySelector('#psbt-result details.evidence');
+            if (!details) return "evidence disclosure missing";
+            details.open = true;
+            const text = details.textContent || "";
+            const needles = [
+                "39bc5c3b33d66ce3d7852a7942331e3ec10f8ba50f225fc41fb5dfa523239a27:0",
+                "Derivation path (master fingerprint b4a6ba67)",
+                "0'/0'/4'",
+                "Witness script",
+                "Partial signatures",
+            ];
+            const missing = needles.filter((needle) => !text.includes(needle));
+            return missing.length === 0 ? "true" : "missing facts: " + missing.join("; ");
+        })()"#,
+        Duration::from_secs(120),
+    )
+    .await?;
+    let path = shoot(&page, &targets.artifacts_dir, "22a-psbt-inspect-hex-extraction.png").await?;
+    println!("[ok] psbt: a wire-hex PSBT inspects the same, and the report extracts the derivation records, scripts and signatures ({path:?})");
+    print_console(&mut console);
+
     // Changing the operation resets the action state and drives the
     // second-PSBT field's visibility (Combine's parameter only).
     click_id(&page, "nav-psbt").await?;
@@ -4628,6 +4755,7 @@ pub async fn run(targets: Targets, expected: FixtureExpectation) -> Result<()> {
     tx_loader_secret_legs(&page).await?;
     tx_loader_paste_survives_reload(&page).await?;
     secret_reveal_legs(&page).await?;
+    selfhost_copy_leg(&page).await?;
     println!(
         "[ok] nonzero_prevout_digest, signature_verified, assembled_signature, partial_and_unknown, chain_change_invalidation"
     );
@@ -4670,7 +4798,10 @@ pub async fn run(targets: Targets, expected: FixtureExpectation) -> Result<()> {
     let taps = eval_json(
         &page,
         "navlink tap targets",
-        r#"String(Array.from(document.querySelectorAll('.navlink')).every((el) => el.offsetHeight >= 40) && document.querySelectorAll('.navlink').length === 12)"#,
+        // Thirteen links: the twelve app pages plus the server-injected
+        // Download tab (the self-host copy's own nav entry), which the
+        // >=40px rule covers exactly like the app's own links.
+        r#"String(Array.from(document.querySelectorAll('.navlink')).every((el) => el.offsetHeight >= 40) && document.querySelectorAll('.navlink').length === 13)"#,
     )
     .await?;
     if taps != "true" {

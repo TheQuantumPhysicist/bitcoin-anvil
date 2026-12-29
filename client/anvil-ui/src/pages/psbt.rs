@@ -86,10 +86,21 @@ pub fn wire(doc: &Document) {
 }
 
 /// The second PSBT's field (label, control, hint) follows the
-/// operation (D-2-3).
+/// operation (D-2-3). The artifact hint names both accepted text
+/// forms under Inspect — the only operation that parses hex — and
+/// stays base64-only otherwise (Combine's conflict refusal and the
+/// edit/finalize doors are base64 engines).
 fn sync_second_field(doc: &Document) {
     let combine = text_of(doc, "psbt-operation") == "Combine";
     crate::dom::set_field_hidden(doc, "psbt-second", !combine);
+    if let Some(hint) = doc.get_element_by_id("psbt-artifact-hint") {
+        let text = if text_of(doc, "psbt-operation") == "Inspect" {
+            "Enter a Base64-encoded PSBT v0 (BIP 174), or its wire encoding in hex."
+        } else {
+            "Enter a Base64-encoded PSBT v0 (BIP 174)."
+        };
+        hint.set_text_content(Some(text));
+    }
 }
 
 fn show_unsupported_version(doc: &Document, field: &str, text: &str) -> bool {
@@ -160,14 +171,10 @@ fn run_operation(doc: &Document) {
             doc,
             "psbt",
             "psbt-artifact",
-            "Review the PSBT text, then inspect again.",
+            "Review the PSBT text (base64 or hex), then inspect again.",
             move |doc| {
                 let profile = anvil_wasm::profile::parse_profile(&profile_id)?;
-                let (report, view) = anvil_wasm::psbt::psbt_inspect_view_typed(
-                    &psbt,
-                    anvil_wasm::psbt::PsbtEncoding::Base64,
-                    profile,
-                )?;
+                let (report, view) = anvil_wasm::psbt::psbt_inspect_text_typed(&psbt, profile)?;
                 let rendered = anvil_wasm::psbt::psbt_inspect_report(&report, &view);
                 route(doc, &view.readiness);
                 Ok(rendered)

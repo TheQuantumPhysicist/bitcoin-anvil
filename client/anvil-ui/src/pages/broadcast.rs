@@ -117,6 +117,11 @@ fn sync_destination_kind(doc: &Document) {
     } else {
         "Destination node (RPC URL)"
     }));
+    element::<HtmlInputElement>(doc, "broadcast-node").set_placeholder(if mempool {
+        "https://mempool.space"
+    } else {
+        "http://localhost:8332"
+    });
     element::<HtmlElement>(doc, "broadcast-node-hint").set_text_content(Some(if mempool {
         "This instance is the destination: the transaction goes there and nowhere else. Enter the instance's base URL, like https://mempool.space (no /api path; Anvil appends it)."
     } else {

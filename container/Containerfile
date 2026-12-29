@@ -1,0 +1,55 @@
+# The Anvil UI server image: Apache httpd serves the page (static,
+# with the COOP/COEP headers the wasm engine requires). The nav's
+# Download tab and the self-host zip are built INTO the image at
+# build time, so the runtime serves only files.
+#
+#   podman build -f container/Containerfile -t anvil-selfhost .   (the product image, from the repo root)
+#   podman run --rm -p 5555:8080 anvil-selfhost
+#
+#   podman build -f container/Containerfile --target e2e -t anvil-e2e-httpd .   (the e2e flavor)
+#
+# The httpd.conf is the image's own, patched by ONE script
+# (build-tools/apache-conf.sh) that package-ui.sh shares. Python
+# appears only in the throwaway pack stage (the zip builder): never
+# in a runtime image.
+
+# The patched stock config, one source of truth.
+FROM docker.io/library/httpd:alpine AS confpatch
+COPY build-tools/apache-conf.sh /tmp/apache-conf.sh
+RUN sh /tmp/apache-conf.sh /usr/local/apache2/conf/httpd.conf
+
+# The site: the Download tab injected into the nav, the self-host
+# zip assembled beside it.
+FROM alpine:3.20 AS pack
+RUN apk add --no-cache zip
+COPY client/anvil-ui/dist/ /site/dist/
+COPY --from=confpatch /usr/local/apache2/conf/httpd.conf /site/httpd.conf
+COPY build-tools/README-selfhost.txt /site/README.txt
+RUN sed -i 's#</nav>#<a class="navlink" href="/anvil-selfhost.zip" download="anvil-selfhost.zip" style="text-decoration:none;display:inline-block">Download copy</a></nav>#' /site/dist/index.html \
+    && cd /site && zip -qr /anvil-selfhost.zip dist httpd.conf README.txt
+
+# The e2e flavor: the same site; the mock API routes proxy to the
+# mock service over the compose network.
+FROM docker.io/library/httpd:alpine AS e2e
+COPY --from=pack /site/dist/ /usr/local/apache2/htdocs/
+COPY --from=pack /anvil-selfhost.zip /usr/local/apache2/htdocs/anvil-selfhost.zip
+COPY --from=confpatch /usr/local/apache2/conf/httpd.conf /usr/local/apache2/conf/httpd.conf
+RUN cat >> /usr/local/apache2/conf/httpd.conf <<'EOF'
+
+# The hermetic mock API (test double; the pages never ship routes).
+# ProxyPassMatch with a pathless target forwards the URI unchanged
+# (the plain ProxyPass prefix map mangles these paths). The backend
+# is the compose service name: the compose network's DNS resolves
+# it; the two services are separate containers by compose design.
+LoadModule proxy_module modules/mod_proxy.so
+LoadModule proxy_http_module modules/mod_proxy_http.so
+ProxyPassMatch ^/mock- http://mock:9090
+ProxyPassReverse /mock- http://mock:9090
+EOF
+
+# The product flavor (the default build): static only. No mocks, no
+# proxy, no other runtime process.
+FROM docker.io/library/httpd:alpine AS product
+COPY --from=pack /site/dist/ /usr/local/apache2/htdocs/
+COPY --from=pack /anvil-selfhost.zip /usr/local/apache2/htdocs/anvil-selfhost.zip
+COPY --from=confpatch /usr/local/apache2/conf/httpd.conf /usr/local/apache2/conf/httpd.conf

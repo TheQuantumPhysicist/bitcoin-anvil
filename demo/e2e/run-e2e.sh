@@ -1,36 +1,42 @@
 #!/bin/bash
-# The anvil-ui e2e runner: chromium image (once) -> pod (CDP + SPA
-# published to the host loopback, ports OS-assigned) -> SPA server ->
-# chromium container carrying the mounted driver, run in the FOREGROUND
-# so its exit code is the driver's. Chrome binds CDP to the container
-# loopback only (modern Chrome refuses non-loopback DevTools binding),
-# so the driver runs INSIDE the chromium container over pod loopback --
-# the FerroFolio technique, pod edition.
+# The anvil-ui e2e runner. The STACK is defined in compose.yaml (the
+# mock API, the httpd site image, the chromium driver container --
+# separate containers on the compose network: the driver reaches the
+# site at the httpd service name, httpd reaches the mock the same
+# way). This script only
+# orchestrates: the driver build, the image builds, the readiness
+# poll, then the chromium service's run -- its exit code is the
+# driver's. Chrome binds CDP to the container loopback only (modern
+# Chrome refuses non-loopback DevTools binding), so the driver runs
+# INSIDE the chromium container -- the FerroFolio technique, pod
+# edition.
 set -euo pipefail
 
 SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
 REPO_DIR=$(cd "$SCRIPT_DIR/../.." && pwd)
-POD=(podman --url unix:///run/user/501/podman/podman.sock)
-POD_NAME=anvil-e2e
-CDP_CONTAINER_PORT=9222
-SPA_CONTAINER_PORT=8080
+
+# podman-compose shells out to plain `podman`; the env var carries
+# the socket-based connection the repo's podman setup requires.
+export CONTAINER_HOST="unix:///run/user/501/podman/podman.sock"
+
+COMPOSE=(podman compose -f "$SCRIPT_DIR/compose.yaml")
+CHROMIUM_IMAGE=anvil-e2e-chromium
+
+# The host port for the site (default 5555; override when taken).
+SPA_HOST_PORT="${ANVIL_E2E_SPA_PORT:-5555}"
+export ANVIL_E2E_SPA_PORT="$SPA_HOST_PORT"
 
 RUN_ID=$(date -u +%Y%m%dT%H%M%SZ)
 ARTIFACTS="$SCRIPT_DIR/artifacts/$RUN_ID"
 mkdir -p "$ARTIFACTS"
+export ANVIL_E2E_ARTIFACTS="$ARTIFACTS"
 
 BUILD_WEB="${ANVIL_E2E_BUILD_WEB:-$REPO_DIR/client/anvil-ui/dist}"
 DRIVER_BIN="$SCRIPT_DIR/driver/target/debug/anvil-e2e-driver"
 
 fail() { echo "run-e2e.sh: $*" >&2; exit 1; }
 
-read_port() {
-  # `podman port` prints lines like `127.0.0.1:44371`; take the last
-  # colon-separated field (the port).
-  "${POD[@]}" port "$1" "$2/tcp" | head -n 1 | awk -F: '{print $NF}' | tr -d '[:space:]'
-}
-
-cleanup() { "${POD[@]}" pod rm -f "$POD_NAME" >/dev/null 2>&1 || true; }
+cleanup() { "${COMPOSE[@]}" down >/dev/null 2>&1 || true; }
 trap cleanup EXIT
 
 # The built app must exist (trunk build --release produces it).
@@ -43,55 +49,46 @@ cargo build --manifest-path "$SCRIPT_DIR/driver/Cargo.toml"
 [ -x "$DRIVER_BIN" ] || fail "driver binary missing at $DRIVER_BIN"
 
 # Chromium image, built once.
-"${POD[@]}" image exists anvil-e2e-chromium >/dev/null 2>&1 || \
-  "${POD[@]}" build -t anvil-e2e-chromium "$SCRIPT_DIR/chromium/"
+podman image exists "$CHROMIUM_IMAGE" >/dev/null 2>&1 || \
+  podman build -t "$CHROMIUM_IMAGE" "$SCRIPT_DIR/chromium/"
 
-# The pod: both endpoints published to the host loopback for the
-# operator (ports OS-assigned and read back below).
-"${POD[@]}" pod create --name "$POD_NAME" \
-  -p "127.0.0.1::$CDP_CONTAINER_PORT" \
-  -p "127.0.0.1::$SPA_CONTAINER_PORT"
+# The stack's image: built with podman directly (the compose build
+# path has proven flaky with the target key); the image name matches
+# the compose service's, so `compose up` picks it up. The dist COPY
+# layer is checksum-cached, so an unchanged tree is a no-op rebuild.
+podman build --target e2e -t anvil-e2e-httpd \
+  -f "$REPO_DIR/container/Containerfile" "$REPO_DIR"
 
-# The SPA server: a plain static file server over the mounted build,
-# with the cross-origin isolation headers the wasm bridge's worker
-# pool requires (see spa-server.py) and the mock Esplora the fill
-# legs' fetch pass drives.
-"${POD[@]}" run -d --pod "$POD_NAME" --name anvil-e2e-spa \
-  -v "$BUILD_WEB:/srv:ro" \
-  -v "$SCRIPT_DIR/spa-server.py:/spa-server.py:ro" \
-  docker.io/library/python:3.12-slim \
-  python3 /spa-server.py "$SPA_CONTAINER_PORT" /srv
+# The mock + the site, up in the pod.
+"${COMPOSE[@]}" up -d mock httpd
 
-# Wait for the SPA endpoint (the loopback-published proxy accepts TCP
-# before the backend listens; poll real content instead).
+# Wait for the SPA endpoint AND the mock behind it (poll real
+# content through the published port: the page is up AND the proxy
+# reaches the mock).
 spa_ready=0
 for _ in $(seq 1 60); do
-  if curl -fsS "http://127.0.0.1:$(read_port anvil-e2e-spa $SPA_CONTAINER_PORT 2>/dev/null || echo 0)/index.html" >/dev/null 2>&1; then
+  if curl -fsS "http://127.0.0.1:$SPA_HOST_PORT/index.html" >/dev/null 2>&1 \
+     && curl -fsS "http://127.0.0.1:$SPA_HOST_PORT/mock-esplora/_count" >/dev/null 2>&1; then
     spa_ready=1
     break
   fi
   sleep 1
 done
-[ "$spa_ready" = 1 ] || fail "SPA endpoint never came up"
+[ "$spa_ready" = 1 ] || fail "SPA endpoint or its mock never came up on 127.0.0.1:$SPA_HOST_PORT"
 
-# Chromium + the mounted driver, foreground: the entrypoint launches
+echo "[spa] the served app (with the Download tab): http://127.0.0.1:$SPA_HOST_PORT/"
+
+# The chromium service in the foreground: the entrypoint launches
 # headless Chromium on the container loopback, waits for the CDP
 # endpoint, then runs the driver; its exit code is ours.
-"${POD[@]}" run --rm --pod "$POD_NAME" --name anvil-e2e-chromium \
-  -e CDP_PORT="$CDP_CONTAINER_PORT" \
-  -e SPA_URL="http://127.0.0.1:${SPA_CONTAINER_PORT}/" \
-  -e ARTIFACTS_DIR=/artifacts \
-  -e FIXTURE_TX=/fixtures/tx-decode/signed-mainnet.json \
-  -e FIXTURE_QR=/fixtures-qr/seed-qr-words-12.png \
-  -e FIXTURE_QR_CONTROL=/fixtures-qr/no-qr-control.png \
-  -v "$REPO_DIR/demo/fixtures:/fixtures:ro" \
-  -v "$REPO_DIR/demo/e2e/fixtures:/fixtures-qr:ro" \
-  -v "$SCRIPT_DIR/driver/target/debug:/driver:ro" \
-  -v "$SCRIPT_DIR/chromium/entrypoint.sh:/entrypoint.sh:ro" \
-  -v "$ARTIFACTS:/artifacts" \
-  anvil-e2e-chromium
-read_port() {
-  # `podman port` prints lines like `127.0.0.1:44371`; take the last
-  # colon-separated field (the port).
-  "${POD[@]}" port "$1" "$2/tcp" | head -n 1 | awk -F: '{print $NF}' | tr -d '[:space:]'
-}
+rc=0
+"${COMPOSE[@]}" run --rm chromium || rc=$?
+
+# Evidence for a failed run: both services' logs beside the driver's
+# artifacts, then propagate the driver's exit code.
+if [ "$rc" -ne 0 ]; then
+  for svc in mock httpd; do
+    "${COMPOSE[@]}" logs "$svc" > "$ARTIFACTS/$svc.log" 2>&1 || true
+  done
+fi
+exit "$rc"

@@ -1,0 +1,5 @@
+# Keep the build context to the paths the Containerfile copies.
+*
+!client/anvil-ui/dist
+!build-tools/apache-conf.sh
+!build-tools/README-selfhost.txt

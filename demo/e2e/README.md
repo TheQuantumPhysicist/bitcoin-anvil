@@ -35,4 +35,4 @@ surface in the log).
 The app is the trunk build of `client/anvil-ui` (`trunk build --release`
 from that directory); the e2e consumes its `dist/` output, served with
 the cross-origin isolation headers the wasm bridge's worker pool
-requires (see spa-server.py).
+requires (the e2e image's patched httpd.conf).

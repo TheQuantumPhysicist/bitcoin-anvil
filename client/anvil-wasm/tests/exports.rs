@@ -15,7 +15,7 @@ use anvil_wasm::key::{key_wif_inspect_typed, key_wif_report};
 use anvil_wasm::profile::{chain_profiles_typed, parse_profile};
 use anvil_wasm::psbt::{
     PsbtEncoding, psbt_edit_add_output_typed, psbt_edit_report, psbt_finalizability_typed,
-    psbt_inspect_report, psbt_inspect_view_typed,
+    psbt_inspect_report, psbt_inspect_text_typed, psbt_inspect_view_typed,
 };
 use anvil_wasm::report::{BadgeKind, InspectionReport};
 use anvil_wasm::script::{
@@ -796,6 +796,91 @@ fn psbt_inspect_reports_inputs_and_outputs() {
         evidence_row_value(&shaped, "Output #0", "Address"),
         spend_address
     );
+    // The missing-for-signing rows fold into the input's own group:
+    // an unfinalizable input's requirements are readable next to the
+    // facts it already carries.
+    assert_eq!(
+        evidence_row_value(&shaped, "Input #0", "Input type"),
+        "Unknown"
+    );
+    assert!(shaped
+        .evidence
+        .iter()
+        .find(|group| group.label == "Input #0")
+        .unwrap()
+        .rows
+        .iter()
+        .any(|row| row.label == "Missing for signing"));
+}
+
+/// The committed BIP 174 P2SH-P2WSH multisig vector, in wire hex: one
+/// input carrying its redeem + witness scripts, a partial signature,
+/// and two derivation records — the richest map facts the inspection
+/// surface can be pinned against.
+const BIP174_MULTISIG_HEX: &str = "70736274ff0100550200000001279a2323a5dfb51fc45f220fa58b0fc13e1e3342792a85d7e36cd6333b5cbc390000000000ffffffff01a05aea0b000000001976a914ffe9c0061097cc3b636f2cb0460fa4fc427d2b4588ac0000000000010120955eea0b0000000017a9146345200f68d189e1adc0df1c4d16ea8f14c0dbeb87220203b1341ccba7683b6af4f1238cd6e97e7167d569fac47f1e48d47541844355bd4646304302200424b58effaaa694e1559ea5c93bbfd4a89064224055cdf070b6771469442d07021f5c8eb0fea6516d60b8acb33ad64ede60e8785bfb3aa94b99bdf86151db9a9a010104220020771fd18ad459666dd49f3d564e3dbc42f4c84774e360ada16816a8ed488d5681010547522103b1341ccba7683b6af4f1238cd6e97e7167d569fac47f1e48d47541844355bd462103de55d1e1dac805e3f8a58c1fbf9b94c02f3dbaafe127fefca4995f26f82083bd52ae220603b1341ccba7683b6af4f1238cd6e97e7167d569fac47f1e48d47541844355bd4610b4a6ba67000000800000008004000080220603de55d1e1dac805e3f8a58c1fbf9b94c02f3dbaafe127fefca4995f26f82083bd10b4a6ba670000008000000080050000800000";
+
+#[test]
+fn psbt_inspect_extracts_the_maps_facts() {
+    // The fixture is wire hex: the both-forms door parses it without
+    // any conversion first.
+    let (report, view) =
+        psbt_inspect_text_typed(BIP174_MULTISIG_HEX, ChainProfile::Mainnet).unwrap();
+    let shaped = psbt_inspect_report(&report, &view);
+    assert_report_shape(&shaped);
+    assert_eq!(row_value(&shaped, "Inputs"), "1");
+    // Every fact the input map carries is rendered in its group: the
+    // exact spend, the redeem + witness scripts, the derivation
+    // records with their master fingerprints, and the signature count.
+    let input0 = shaped
+        .evidence
+        .iter()
+        .find(|group| group.label == "Input #0")
+        .expect("the first input gets its own group");
+    let derivation = input0
+        .rows
+        .iter()
+        .find(|row| row.label.contains("Derivation path"))
+        .expect("the input's derivation records render");
+    assert!(derivation.value.starts_with("0'/0'/4' "));
+    assert!(derivation.label.contains("b4a6ba67"));
+    assert_eq!(
+        evidence_row_value(&shaped, "Input #0", "Partial signatures"),
+        "1"
+    );
+    assert!(
+        input0.rows.iter().any(|row| row.label == "Witness script"),
+        "the witness script renders"
+    );
+    assert!(
+        input0.rows.iter().any(|row| row.label == "Redeem script"),
+        "the redeem script renders"
+    );
+    assert_eq!(
+        evidence_row_value(&shaped, "Input #0", "Spends"),
+        "39bc5c3b33d66ce3d7852a7942331e3ec10f8ba50f225fc41fb5dfa523239a27:0"
+    );
+}
+
+#[test]
+fn psbt_inspect_text_door_parses_base64_and_hex() {
+    let base64 = anvil_psbt::to_base64(&anvil_psbt::parse_hex(BIP174_MULTISIG_HEX).unwrap());
+    let (hex_report, hex_view) =
+        psbt_inspect_text_typed(BIP174_MULTISIG_HEX, ChainProfile::Mainnet).unwrap();
+    let (base64_report, base64_view) =
+        psbt_inspect_text_typed(&base64, ChainProfile::Mainnet).unwrap();
+    // One PSBT in either text form: the same unsigned transaction and
+    // the same readiness, and the canonical base64 both ways.
+    assert_eq!(
+        base64_report.global.txid, hex_report.global.txid,
+        "both encodings inspect to the same transaction"
+    );
+    assert_eq!(base64_view.readiness, hex_view.readiness);
+    assert_eq!(base64_view.canonical_base64, hex_view.canonical_base64);
+    // The loser of the try-order surfaces the base64 refusal so the
+    // user sees the PSBT-text guidance, not an empty error.
+    let error = psbt_inspect_text_typed("not a psbt", ChainProfile::Mainnet)
+        .expect_err("garbage is refused");
+    assert!(error.to_string().contains("PSBT"));
 }
 
 #[test]

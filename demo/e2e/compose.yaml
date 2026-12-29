@@ -1,0 +1,39 @@
+# The e2e stack: the mock API (9090, network-internal only), the
+# site (8080, published to the host loopback, default 5555), and the
+# chromium driver container. run-e2e.sh orchestrates (the driver
+# build, the readiness poll, the artifacts dir); this file defines
+# the wiring. The services are separate containers on the compose
+# network: httpd reaches the mock by the service name, the driver
+# reaches the site the same way, and the CDP endpoint stays on the
+# chromium container's own loopback.
+services:
+  mock:
+    image: docker.io/library/python:3.12-slim
+    volumes:
+      - ./mock-server.py:/mock-server.py:ro
+    command: ["python3", "/mock-server.py", "9090"]
+
+  httpd:
+    build:
+      context: ../..
+      dockerfile: container/Containerfile
+      target: e2e
+    image: anvil-e2e-httpd
+    ports:
+      - "127.0.0.1:${ANVIL_E2E_SPA_PORT:-5555}:8080"
+
+  chromium:
+    image: anvil-e2e-chromium
+    environment:
+      CDP_PORT: "9222"
+      SPA_URL: "http://httpd:8080/"
+      ARTIFACTS_DIR: /artifacts
+      FIXTURE_TX: /fixtures/tx-decode/signed-mainnet.json
+      FIXTURE_QR: /fixtures-qr/seed-qr-words-12.png
+      FIXTURE_QR_CONTROL: /fixtures-qr/no-qr-control.png
+    volumes:
+      - ../../demo/fixtures:/fixtures:ro
+      - ./fixtures:/fixtures-qr:ro
+      - ./driver/target/debug:/driver:ro
+      - ./chromium/entrypoint.sh:/entrypoint.sh:ro
+      - ${ANVIL_E2E_ARTIFACTS}:/artifacts

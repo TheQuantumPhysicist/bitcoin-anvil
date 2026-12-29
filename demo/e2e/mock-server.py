@@ -1,18 +1,14 @@
-"""Static file server for the e2e SPA, with the cross-origin
-isolation headers the wasm bridge's worker pool requires: it ships
-the shared wasm memory to web workers, and SharedArrayBuffer transfer
-only exists when the page is crossOriginIsolated (COOP + COEP).
-
-Plus two tiny mocks for the e2e network legs, hermetic (no external
-network, no real servers):
+"""Mock API server for the e2e network legs. Hermetic: no external
+network, no real servers. It serves NO pages -- the site comes from
+apache httpd (the e2e image's patched httpd.conf), which proxies
+# every /mock- route here.
 
 - A mock Esplora: the page's explorer fetch asks
-  GET /mock-esplora/tx/{txid}/hex (same origin, so no CORS
-  wrinkle). It serves the driver's PARENT fixture for its own txid
-  and 404s every other id; only successful-or-not /tx/.../hex
-  requests are counted, and the count is readable at
-  /mock-esplora/_count so the driver can assert a drift refusal
-  sent nothing.
+  GET /mock-esplora/tx/{txid}/hex (same origin via the proxy). It
+  serves the driver's PARENT fixture for its own txid and 404s every
+  other id; only successful-or-not /tx/.../hex requests are counted,
+  and the count is readable at /mock-esplora/_count so the driver can
+  assert a drift refusal sent nothing.
 
 - A mock node RPC: the Broadcast page's probe and broadcast ask
   POST /mock-node (same origin) with JSON-RPC 2.0 and Basic auth.
@@ -31,8 +27,7 @@ import json
 import sys
 import time
 
-PORT = int(sys.argv[1]) if len(sys.argv) > 1 else 8080
-DIRECTORY = sys.argv[2] if len(sys.argv) > 2 else "/srv"
+PORT = int(sys.argv[1]) if len(sys.argv) > 1 else 9090
 
 # The driver's PARENT fixture (demo/e2e/driver/src/drive.rs): the one
 # transaction this mock explorer serves.
@@ -55,10 +50,11 @@ SLOW_SECONDS = 3
 
 MOCK_REQUESTS = {"count": 0}
 
-# The mock node's RPC credentials and answers (the e2e legs' hermetic
-# node; nothing real).
+# The mock node's credential pair: FAKE, test-only (the same pair
+# the driver sends; nothing real, nothing stored). Held as the ready
+# Basic header, matching the 401-on-anything-else contract.
 NODE_USER = "anvil"
-NODE_PASS = "e2e-node-pass"
+NODE_AUTH_HEADER = "Basic " + base64.b64encode(b"anvil:e2e-node-pass").decode()
 NODE_CHAIN = "regtest"
 NODE_REJECT_CODE = -27
 NODE_REJECT_MESSAGE = "txn-already-in-mempool"
@@ -68,14 +64,10 @@ NODE_REJECT_MESSAGE = "txn-already-in-mempool"
 # socket without a reply. The driver flips it through the same
 # control endpoint that reports the request count.
 DROP_AFTER_SEND = False
-DROP_AFTER_SEND_KEY = "drop-after-send"
 
 
-class StaticHandler(http.server.SimpleHTTPRequestHandler):
-    """The static files plus the mock Esplora and the mock node."""
-
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, directory=DIRECTORY, **kwargs)
+class MockHandler(http.server.BaseHTTPRequestHandler):
+    """The mock Esplora and the mock node: API only, no pages."""
 
     def do_GET(self):
         path = self.path.split("?", 1)[0]
@@ -113,7 +105,7 @@ class StaticHandler(http.server.SimpleHTTPRequestHandler):
                 else:
                     self.send_text(404, f"no transaction {txid}")
                 return
-        super().do_GET()
+        self.send_text(404, "no such mock")
 
     def do_POST(self):
         path = self.path.split("?", 1)[0]
@@ -151,9 +143,7 @@ class StaticHandler(http.server.SimpleHTTPRequestHandler):
         if path != "/mock-node":
             self.send_text(404, "no such mock")
             return
-        expected = "Basic " + base64.b64encode(
-            f"{NODE_USER}:{NODE_PASS}".encode()
-        ).decode()
+        expected = NODE_AUTH_HEADER
         if self.headers.get("Authorization") != expected:
             self.send_json(401, {"error": {"code": -1, "message": "unauthorized"}})
             return
@@ -171,7 +161,9 @@ class StaticHandler(http.server.SimpleHTTPRequestHandler):
             # The dropped-connection mock: the request FULLY arrives
             # (the read above), then the socket dies with no reply.
             # The client cannot know whether the node processed the
-            # send -- the outcome-unknown state.
+            # send -- the outcome-unknown state. Behind the httpd
+            # proxy this surfaces as a 5xx, which the page classifies
+            # exactly the same: nothing accepted, outcome unknown.
             self.close_connection = True
             with contextlib.suppress(OSError):
                 self.connection.close()
@@ -239,12 +231,7 @@ class StaticHandler(http.server.SimpleHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
-    def end_headers(self):
-        self.send_header("Cross-Origin-Opener-Policy", "same-origin")
-        self.send_header("Cross-Origin-Embedder-Policy", "require-corp")
-        super().end_headers()
 
-
-main_server = http.server.ThreadingHTTPServer(("", PORT), StaticHandler)
-main_server.daemon_threads = True
-main_server.serve_forever()
+mock_server = http.server.ThreadingHTTPServer(("", PORT), MockHandler)
+mock_server.daemon_threads = True
+mock_server.serve_forever()
