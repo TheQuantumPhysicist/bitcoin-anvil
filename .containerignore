@@ -2,4 +2,4 @@
 *
 !client/anvil-ui/dist
 !build-tools/apache-conf.sh
-!build-tools/README-selfhost.txt
+!build-tools/make-standalone.py

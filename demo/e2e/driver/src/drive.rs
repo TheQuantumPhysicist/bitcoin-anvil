@@ -1999,33 +1999,35 @@ async fn secret_reveal_legs(page: &Page) -> Result<()> {
     Ok(())
 }
 
-/// The self-host copy: the served page carries the nav's Download
-/// tab, and the zip endpoint answers a real zip (the PK magic) whose
-/// members include the app's index.html and the release server.
+/// The self-host copy: the served page carries the right-aligned
+/// "Download this tool" nav tab, and the zip endpoint answers
+/// a real zip (the PK magic) whose members include the app's
+/// index.html and the release server.
 async fn selfhost_copy_leg(page: &Page) -> Result<()> {
     wait_until_js(
         page,
         "the download tab sits in the nav",
-        r#"String(Boolean(document.querySelector('a.navlink[href="/anvil-selfhost.zip"]')))"#,
+        r#"(() => { const a = document.querySelector('a.navlink[href=\"/anvil.html\"]'); if (!a) return "no tab"; if (a.textContent !== "Download this tool") return "tab label is " + a.textContent; if (getComputedStyle(a).marginLeft === "0px") return "tab not right-aligned"; return "true"; })()"#,
         Duration::from_secs(30),
     )
     .await?;
-    // The fetch is asynchronous; stage its verdict on the window and
-    // poll it (the evaluate call does not await promises).
+    // The download must be ONE self-contained file: no external
+    // asset references, the wasm inlined as bytes (a double-click
+    // on a file origin gets nothing else).
     eval_json(
         page,
-        "the self-host zip probe starts",
-        r#"window.__zipState = "pending"; fetch("/anvil-selfhost.zip").then(r => r.arrayBuffer()).then(b => { const a = new Uint8Array(b); window.__zipState = String(a[0] === 80 && a[1] === 75); }).catch(() => window.__zipState = "error"); "started""#,
+        "the standalone download probe starts",
+        r#"window.__standaloneState = "pending"; fetch("/anvil.html").then(r => r.text()).then(t => { const missing = [('script type="module"', t.includes('<script type="module"')), ('external src', t.includes('src="/') && !t.includes('src="data:')), ('inline wasm', !t.includes('WebAssembly.Module(WASM_BYTES)'))].filter(x => x[1]).map(x => x[0]); window.__standaloneState = missing.length === 0 ? "true" : "missing: " + missing.join("; "); }).catch(() => window.__standaloneState = "error"); "started""#,
     )
     .await?;
     wait_until_js(
         page,
-        "the self-host zip answers a real zip",
-        r#"String(window.__zipState)"#,
+        "the download is one self-contained file",
+        r#"String(window.__standaloneState)"#,
         Duration::from_secs(30),
     )
     .await?;
-    println!("[ok] selfhost: the nav carries the Download tab; the zip endpoint returns a real zip of the app");
+    println!("[ok] selfhost: the nav carries the right-aligned self-host tab; the download is one self-contained file");
     Ok(())
 }
 
@@ -4756,6 +4758,32 @@ async fn tick_cleartext_if_shown(page: &Page) -> Result<bool> {
     tx_loader_paste_survives_reload(&page).await?;
     secret_reveal_legs(&page).await?;
     selfhost_copy_leg(&page).await?;
+    // THE DOUBLE-CLICK PROOF: the downloaded file, opened from a
+    // file origin, must boot the whole app (no module fetches, no
+    // wasm fetch — everything rides in the one file). Then back to
+    // the app for the legs that follow.
+    let file_goto = NavigateParams::builder()
+        .url("file:///site/anvil.html".to_string())
+        .build()
+        .map_err(anyhow::Error::msg)
+        .context("building file goto params")?;
+    bounded("loading the file:// standalone", STEP_TIMEOUT, page.goto(file_goto)).await?;
+    wait_until_js(
+        &page,
+        "the standalone boots from a double-click",
+        r#"String(document.body.dataset.boot === 'ready' && document.querySelector('#chain-profile').options.length === 6 && getComputedStyle(document.getElementById('boot-curtain')).display === 'none')"#,
+        Duration::from_secs(120),
+    )
+    .await?;
+    let path = shoot(&page, &targets.artifacts_dir, "22b-standalone-double-click-boots.png").await?;
+    println!("[ok] standalone: the downloaded file boots the whole app from a plain double-click ({path:?})");
+    let back_goto = NavigateParams::builder()
+        .url(targets.spa_url.clone())
+        .build()
+        .map_err(anyhow::Error::msg)
+        .context("building the back goto params")?;
+    bounded("returning to the app", STEP_TIMEOUT, page.goto(back_goto)).await?;
+    wait_until_js(&page, "app boots again after the file leg", "String(document.body.dataset.boot === 'ready')", STEP_TIMEOUT).await?;
     println!(
         "[ok] nonzero_prevout_digest, signature_verified, assembled_signature, partial_and_unknown, chain_change_invalidation"
     );

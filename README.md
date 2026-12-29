@@ -59,10 +59,9 @@
 
 ### Packaging the UI
 
-- Script: `build-tools/package-ui.sh` (needs bash, python3, and trunk on the dev machine; no container -- the wasm is prebuilt into the package).
-- It runs `trunk build --release` from `client/anvil-ui` (trunk compiles the wasm-bindgen bin for `wasm32-unknown-unknown`; same invocation as the client gate's wasm half), then assembles `build-tools/out/anvil-ui-<version>-<date>/` containing: `dist/` (the built site), `serve.py` (a self-contained copy of the COOP/COEP static server, `demo/e2e/spa-server.py` without the e2e mock explorer; default port 8000, overridable as argv), `README.txt`, and a `SHA256SUMS` of the package contents.
-- It zips the folder with `python3 -m zipfile` (no `zip` binary) and prints the zip path plus the zip's sha256. Missing trunk or a failed build fails loudly with a nonzero exit.
-- Running a package: any OS with Python 3 -- unzip, `python3 serve.py`, open `http://127.0.0.1:8000`. The server supplies the cross-origin isolation headers the wasm requires; opening `index.html` from `file://` does not work (same reason `demo/e2e/spa-server.py` exists).
+- Script: `build-tools/make-standalone.py` (python3, standard library only), or the same step inside the container image's pack stage.
+- It reads the built `dist/` (run `trunk build --release` from `client/anvil-ui` first) and inlines every asset -- the stylesheet, the wasm-bindgen loader (rewritten to a classic script with no imports or top-level await), and the wasm itself as one base64 literal, instantiated synchronously from bytes -- into ONE `anvil.html`, verifies the result carries no external references, and prints the path with its sha256.
+- Running a package: download `anvil.html` from the site's "Download this tool" tab (or build it as above) and double-click it. Browsers refuse module scripts and wasm fetches from `file://` origins, which is why the copy must be one file with nothing to fetch; no server, no config file, no install.
 
 ## Test
 

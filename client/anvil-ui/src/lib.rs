@@ -126,6 +126,9 @@ mod tests {
         ));
         assert!(has("Anvil didn't finish starting. Reload to try again."));
         assert!(has(
+            r#"<span class="boot-reason" id="boot-fail-reason"></span>"#
+        ));
+        assert!(has(
             "body[data-boot=\"failed\"] .boot-retry { display: inline-flex;"
         ));
         assert!(has("height: 40px;"));
@@ -146,8 +149,19 @@ mod tests {
         assert!(!has("<main id=\"main\" inert"));
         assert!(!has("<footer id=\"footer\" inert"));
         let glue = SERVED.rsplit("<script>").next().unwrap_or("");
-        assert!(glue.contains("document.body.dataset.boot === 'pending'"));
+        assert!(glue.contains("document.body.dataset.boot !== 'pending'"));
         assert!(glue.contains("getElementById('boot-retry').focus()"));
+        // The failure carries the error's own one-line reason (the
+        // glue's error/rejection listeners fill it; the timeout
+        // names its own).
+        assert!(glue.contains("if (reason && !line.textContent) line.textContent = reason;"));
+        assert!(glue.contains("markBootFailed('the application script failed to load')"));
+        assert!(glue.contains("markBootFailed('the application did not finish starting within 30 seconds')"));
+
+        // A module that dies loading or running flips the failure
+        // before the 30s timeout (the listener rides the module's
+        // own element, so a genuine boot failure is never masked).
+        assert!(glue.contains("addEventListener('error'"));
         assert!(!glue.contains("'ready'"));
     }
 }

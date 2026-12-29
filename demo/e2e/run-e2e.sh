@@ -48,6 +48,13 @@ trap cleanup EXIT
 cargo build --manifest-path "$SCRIPT_DIR/driver/Cargo.toml"
 [ -x "$DRIVER_BIN" ] || fail "driver binary missing at $DRIVER_BIN"
 
+# The single-file standalone (the double-click copy): built on the
+# host from the same dist/ the image packs, so the file:// leg runs
+# the artifact a user actually downloads. compose mounts this path.
+mkdir -p "$SCRIPT_DIR/out"
+python3 "$REPO_DIR/build-tools/make-standalone.py" "$BUILD_WEB" "$SCRIPT_DIR/out/anvil.html" \
+  || fail "the standalone build failed"
+
 # Chromium image, built once.
 podman image exists "$CHROMIUM_IMAGE" >/dev/null 2>&1 || \
   podman build -t "$CHROMIUM_IMAGE" "$SCRIPT_DIR/chromium/"

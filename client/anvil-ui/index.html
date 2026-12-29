@@ -45,6 +45,7 @@
 }
 .boot-wait { margin-top: 12px; font-size: 14px; line-height: 20px; color: #9BA6B2; }
 .boot-fail-text { display: none; margin-top: 12px; font-size: 14px; line-height: 20px; color: #9BA6B2; }
+.boot-reason { display: none; margin-top: 8px; font-size: 12px; line-height: 18px; color: #9BA6B2; max-width: 560px; overflow-wrap: break-word; }
 .boot-retry {
   display: none;
   height: 40px;
@@ -62,6 +63,7 @@
 body[data-boot="failed"] .boot-spinner,
 body[data-boot="failed"] .boot-wait { display: none; }
 body[data-boot="failed"] .boot-fail-text { display: block; }
+body[data-boot="failed"] .boot-reason { display: block; }
 body[data-boot="failed"] .boot-retry { display: inline-flex; align-items: center; }
 body[data-boot="ready"] #boot-curtain { display: none; }
 /* The spinner rotates only where motion is welcome; reduced motion
@@ -97,6 +99,7 @@ body[data-boot="ready"] #boot-curtain { display: none; }
     <span class="boot-spinner" aria-hidden="true"></span>
     <span class="boot-wait">Starting Anvil…</span>
     <span class="boot-fail-text">Anvil didn't finish starting. Reload to try again.</span>
+    <span class="boot-reason" id="boot-fail-reason"></span>
     <button type="button" id="boot-retry" class="boot-retry" onclick="location.reload()">Retry</button>
   </div>
 </div>
@@ -1115,12 +1118,23 @@ body[data-boot="ready"] #boot-curtain { display: none; }
      and Retry enter. The Retry button reloads (its own inline
      handler: the failure path depends on no script state). -->
 <script>
-  setTimeout(() => {
-    if (document.body.dataset.boot === 'pending') {
-      document.body.dataset.boot = 'failed';
-      document.getElementById('boot-retry').focus();
-    }
-  }, 30000);
+  // The boot glue: the honest failure surface only (the app's logic
+  // lives in the wasm). A module that fails to load or run fails
+  // before the wasm's own boot would; anything else fails on the
+  // timeout. The failure carries the error's own one-line reason
+  // (the curtain names what happened, never a dump).
+  var markBootFailed = function (reason) {
+    if (document.body.dataset.boot !== 'pending') return;
+    document.body.dataset.boot = 'failed';
+    var line = document.getElementById('boot-fail-reason');
+    if (reason && !line.textContent) line.textContent = reason;
+    document.getElementById('boot-retry').focus();
+  };
+  var bootModule = document.querySelector('script[type="module"]');
+  if (bootModule) bootModule.addEventListener('error', function () { markBootFailed('the application script failed to load'); });
+  window.addEventListener('error', function (e) { markBootFailed(e && e.message ? e.message : ''); });
+  window.addEventListener('unhandledrejection', function (e) { markBootFailed(e && e.reason ? String(e.reason) : ''); });
+  setTimeout(function () { markBootFailed('the application did not finish starting within 30 seconds'); }, 30000);
 </script>
 </body>
 </html>

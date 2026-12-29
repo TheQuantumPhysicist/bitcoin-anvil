@@ -34,6 +34,7 @@ services:
     volumes:
       - ../../demo/fixtures:/fixtures:ro
       - ./fixtures:/fixtures-qr:ro
+      - ./out:/site:ro
       - ./driver/target/debug:/driver:ro
       - ./chromium/entrypoint.sh:/entrypoint.sh:ro
       - ${ANVIL_E2E_ARTIFACTS}:/artifacts
